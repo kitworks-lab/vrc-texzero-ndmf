@@ -6,6 +6,7 @@ Builds/
 Logs/
 UserSettings/
 *.csproj
+!tests/TexZero.Core.Tests/TexZero.Core.Tests.csproj
 *.sln
 .vs/
 bin/

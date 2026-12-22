@@ -1,0 +1,17 @@
+{
+    "name": "KitWorks.TexZero.Runtime",
+    "rootNamespace": "KitWorks.TexZero",
+    "references": [
+        "KitWorks.TexZero.Core",
+        "nadena.dev.ndmf.runtime"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

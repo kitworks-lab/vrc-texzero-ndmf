@@ -1,0 +1,22 @@
+{
+    "name": "KitWorks.TexZero.Editor",
+    "rootNamespace": "KitWorks.TexZero.Editor",
+    "references": [
+        "KitWorks.TexZero.Core",
+        "KitWorks.TexZero.Runtime",
+        "nadena.dev.ndmf",
+        "nadena.dev.ndmf.runtime",
+        "lilToon.Editor"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
