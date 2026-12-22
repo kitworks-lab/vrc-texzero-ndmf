@@ -110,5 +110,48 @@ Packages/com.kitworks.texzero/
    - `TinyNeuralMLP`: fixed `8 -> 12 -> 8 -> 4` topology (62 `float4` vectors, ~90 ALU ops), deterministic seed, per-material training time cap, and content-hash weight cache.
    - `PackedPaletteShader`: hard `static const` byte limit (`<= 61440` bytes, default `<= 32768` bytes) and `<= 4096` uints to prevent slow FXC/DXC compilation.
 4. **Guaranteed Texture Memory Reduction**:
-   - Every converted slot explicitly sets `material.SetTexture(propName, null)` so the texture reference is completely detached and excluded from the VRChat AssetBundle.
+   - Every converted slot explicitly sets `material.SetTexture(propName, null)` and purges orphaned `m_SavedProperties.m_TexEnvs` references (without affecting active sibling slots that share the same `Texture2D`).
    - Secondary constant masks/maps (`_EmissionMap`, `_EmissionBlendMask`, `_MatCapBlendMask`, `_ShadowStrengthMask`, `_RimColorTex`, `_ShadowColorTex`, etc.) are automatically folded and nulled when constant.
+
+---
+
+## 4. Phase 3 Extensions (High-Fidelity SM 5.0 Block Shaders, Secondary Integration, FX Animator Guard & NDMF Preview)
+
+### Empirical FXC D3D11 SM 5.0 `static const uint4` Limits (Unity `2022.3.22f1`, RTX 3090 Ti)
+Directly measured by importing, compiling, and GPU-rendering SM 5.0 shaders with dynamic indexing into `static const uint4 _Data[N]`:
+
+| `uint4` Count | Constant Size | Unity Import | FXC Compile + GPU Render | Errors / Warnings |
+| ---: | ---: | ---: | ---: | :--- |
+| 512 | 8 KB | 0.27 s | 0.13 s | 0 err / 0 warn |
+| 1,024 | 16 KB | 0.27 s | 0.09 s | 0 err / 0 warn |
+| 2,048 | 32 KB | 0.27 s | 0.30 s | 0 err / 0 warn |
+| 2,560 | 40 KB | 0.23 s | 0.46 s | 0 err / 0 warn |
+| 3,072 | 48 KB | 0.33 s | 0.71 s | 0 err / 0 warn |
+| 3,584 | 56 KB | 0.22 s | 0.69 s | 0 err / 0 warn |
+| 3,840 | 60 KB | 0.25 s | 0.78 s | 0 err / 0 warn |
+
+- Hard safety budget in `BlockBC1Encoder` / `VqBc1Encoder` / `TexZeroBakedShaderGenerator`: **`<= 3,840 uint4` (60 KB)** — leaves 4 KB headroom below D3D11's 64 KB immediate constant buffer (`icb`) ceiling.
+- All main + secondary baked payloads pack into ONE single `static const uint4 _TZ_Blob[TZ_BLOB_UINT4S]` array, guarded by Unity's predefined pass macros (`UNITY_PASS_FORWARDBASE` / `UNITY_PASS_FORWARDADD` / `UNITY_PASS_META` / `UNITY_PASS_SHADOWCASTER`) so Opaque `SHADOW_CASTER` passes never compile or duplicate `_TZ_Blob`.
+- Unused `LIL_FEATURE_*` defines are pruned per material (`ComputeMinimalLilFeatures`), respecting FX Animator Guards so animated feature toggles are never stripped.
+
+### High-Fidelity Runtime Decoders (`TexZeroBlockCommon.hlsl`)
+- **`BlockBC1Shader`**: 4×4 BC1/DXT1 runtime GPU decode (128×128 = 8 KB, 256×256 = 32 KB), supporting 4-color opaque, 1-bit punchthrough alpha, optional 4-bit smooth alpha plane, Active-UV tight crop, and compile-time 1-sample (`TZ_STATIC_1SAMPLE`, default for low ALU) or 4-sample Bilinear filtering.
+- **`VqBc1Shader`**: Vector-quantized 4×4 BC1 dictionary (variance-weighted LBG-TSVQ splitting), achieving 256×256 (~13 KB) and **512×512** (D=1024, 10-bit indices = 28 KB; D=2048, 11-bit = 38 KB) at 0.00 MB VRAM.
+- **`Auto` Priority (VRAM × ALU optimal)**: `SolidColor` → `Parametric2DGS` / `VertexColorBake` → 1-sample `BlockBC1Shader` / `VqBc1Shader` (`TinyNeuralMLP` excluded from `Auto` due to higher ALU cost, kept available for manual selection).
+
+### Verified `jp.lilxyzw.liltoon` 2.4.1 Secondary Bake Hooks
+All hooks verified directly against `lil_common_frag.hlsl`, `lil_common_vert.hlsl`, `lil_pass_forward_normal.hlsl`, and `lil_pass_meta.hlsl`:
+- `_AlphaMask` → `OVERRIDE_ALPHAMASK` (Forward + ShadowCaster alpha pass, 4-bit grayscale)
+- `_BumpMap` → `OVERRIDE_NORMAL_1ST` (Forward/ForwardAdd, 2-channel XY 4/8-bpc packed normal with DXT5nm auto-unpack at bake time & `z = sqrt(saturate(1 - dot(xy, xy)))` reconstruction)
+- `_EmissionMap` & `_EmissionBlendMask` → `OVERRIDE_EMISSION_1ST` (Forward + Meta, BC1 RGB + 4-bit mask)
+- `_ShadowStrengthMask` & `_ShadowColorTex` → `OVERRIDE_SHADOW` (Forward/ForwardAdd)
+- `_OutlineWidthMask` → `LIL_CUSTOM_VERTEX_OS` injecting 4-bit mask into `input.color.r` with `_OutlineVertexR2Width = 1` on the cloned material (omitting `LIL_FEATURE_OutlineWidthMask` so the Texture2D is never sampled)
+- `_RimColorTex` → `OVERRIDE_RIMLIGHT`, `_MatCapBlendMask` → `OVERRIDE_MATCAP`, `_BacklightColorTex` → `OVERRIDE_BACKLIGHT`
+
+### FX Animator Guard (`TexZeroAnimationGuard` + `TexZeroGuardPolicy`)
+- Recursively scans `VRCAvatarDescriptor` (`baseAnimationLayers` + `specialAnimationLayers`), child `Animator`s, and `ModularAvatarMergeAnimator` (via safe reflection) across all `AnimatorStateMachine` sub-machines, `BlendTree`s, and `AnimatorOverrideController`s.
+- Protects: `m_Materials.Array.data[i]` PPtr swaps (`KeepTexture`), `material.*_ST` / `_ScrollRotate` UV animations (forbids `VertexColorBake` & Active-UV crop), and animated property curves (`_Color`, `_EmissionColor`, `_UseBumpMap`, `_BumpScale`, etc.) — while allowing `_MainTex` → `SolidColor` even when `_Color` is animated because `_TZ_SolidColor` stays separate from `_Color`.
+
+### NDMF 1.14.8 Real-Time Preview (`TexZeroPreviewFilter : IRenderFilter`)
+- Registered via `.PreviewingWith(new TexZeroPreviewFilter())` with a persistent `TogglablePreviewNode` (`com.kitworks.texzero/preview`).
+- Shares `TexZeroEncodingCache` & read-only `TexZeroBakedShaderCache`; NEVER generates `.shader` files or invokes `AssetDatabase.Refresh()` during preview; destroys all temporary cloned `Material` and `Mesh` objects in `IRenderFilterNode.Dispose()`.

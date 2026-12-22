@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using KitWorks.TexZero.Core;
 using UnityEditor;
 using UnityEngine;
@@ -17,6 +18,11 @@ namespace KitWorks.TexZero.Editor
         public long OriginalTextureBytes;
         public long FinalTextureBytes;
         public int FoldedSecondarySlots;
+        public int BakedSecondarySlots;
+        public int ReducedOrStrippedSecondarySlots;
+        public bool UsedActiveUvCrop;
+        public bool GuardTriggered;
+        public string GuardSummary;
         public double MeasuredPsnrDb;
         public double MeasuredSsim;
         public double EncodeTimeMs;
@@ -34,9 +40,86 @@ namespace KitWorks.TexZero.Editor
         public long UniqueAvatarFinalBytes;
         public int ConvertedMaterials;
         public int TotalAddedTriangles;
+        public int GuardedMaterials;
+        public int ScannedAnimatorControllers;
+        public int ScannedAnimationClips;
 
         public long SavedBytes => Math.Max(0L, TotalOriginalBytes - TotalFinalBytes);
         public long UniqueAvatarSavedBytes => Math.Max(0L, UniqueAvatarOriginalBytes - UniqueAvatarFinalBytes);
+    }
+
+    public sealed class TexZeroSecondarySlotPlan
+    {
+        public string PropertyName;
+        public Texture2D Texture;
+        public string ContentHash;
+        public bool IsNormalMap;
+        public bool IsEmission;
+        public bool IsColorBc1;
+        public bool IsMask4Bit;
+        public int TargetResolution;
+    }
+
+    public sealed class TexZeroMaterialBakePlan
+    {
+        public Material SourceMaterial;
+        public LilToonRenderVariant RenderVariant;
+        public Texture2D MainTex;
+        public string MainTexHash;
+        public TexZeroMode RequestedMainMode;
+        public TexZeroMode EffectiveMainMode;
+        public BakedMainEncodingKind BakedMainKind;
+        public bool PaletteBilinear;
+        public bool OutlineSharesMain;
+        public UvCropRect MainUvCrop;
+        public TexZeroSecondaryMaskPolicy MaskPolicy;
+        public TexZeroEmissionPolicy EmissionPolicy;
+        public TexZeroNormalPolicy NormalPolicy;
+        public TexZeroMaterialGuardInfo Guard;
+        public bool RespectGuard;
+        public string GuardNote;
+        public string AutoReason;
+        public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
+        public readonly List<TexZeroSecondarySlotPlan> BakedSecondarySlots = new List<TexZeroSecondarySlotPlan>();
+        public string CompositeBakeHash;
+
+        public bool NeedsBakedBlobShader =>
+            BakedMainKind != BakedMainEncodingKind.KeepTexture || BakedSecondarySlots.Count > 0;
+    }
+
+    /// <summary>
+    /// Shared in-memory cache for fast NDMF build &amp; real-time IRenderFilter preview.
+    /// Avoids re-encoding identical textures (2DGS / TinyMLP / Solid) across preview refreshes.
+    /// </summary>
+    public static class TexZeroEncodingCache
+    {
+        private static readonly Dictionary<string, Gaussian2DResult> GaussianCache = new Dictionary<string, Gaussian2DResult>();
+        private static readonly Dictionary<string, SolidColorResult> SolidCache = new Dictionary<string, SolidColorResult>();
+
+        public static Gaussian2DResult GetOrEncodeGaussian2D(string hash, RgbaImage img, int count, int refineSteps)
+        {
+            string key = $"{hash}_{count}_{refineSteps}";
+            if (GaussianCache.TryGetValue(key, out Gaussian2DResult cached)) return cached;
+            Gaussian2DResult res = Gaussian2DEncoder.Encode(img, count, refineSteps);
+            GaussianCache[key] = res;
+            return res;
+        }
+
+        public static SolidColorResult GetOrEncodeSolid(string hash, RgbaImage img, float maxErr)
+        {
+            string key = $"{hash}_{maxErr:F4}";
+            if (SolidCache.TryGetValue(key, out SolidColorResult cached)) return cached;
+            SolidColorResult res = SolidColorEncoder.Encode(img, maxErr);
+            SolidCache[key] = res;
+            return res;
+        }
+
+        public static void Clear()
+        {
+            GaussianCache.Clear();
+            SolidCache.Clear();
+            TinyNeuralMlpEncoder.ClearCache();
+        }
     }
 
     public static class TexZeroMaterialConverter
@@ -45,37 +128,298 @@ namespace KitWorks.TexZero.Editor
         {
             public readonly string TexProp;
             public readonly string ColorOrFloatProp;
+            public readonly string FeatureToggleProp;
             public readonly bool IsColor;
             public readonly bool IsShadowColorTex;
+            public readonly bool IsAlphaMask;
+            public readonly bool SupportsBlobBake;
 
-            public SecondarySlotSpec(string texProp, string pairedProp, bool isColor, bool isShadowColorTex = false)
+            public SecondarySlotSpec(
+                string texProp,
+                string pairedProp,
+                bool isColor,
+                string featureToggleProp = null,
+                bool isShadowColorTex = false,
+                bool isAlphaMask = false,
+                bool supportsBlobBake = false)
             {
                 TexProp = texProp;
                 ColorOrFloatProp = pairedProp;
+                FeatureToggleProp = featureToggleProp;
                 IsColor = isColor;
                 IsShadowColorTex = isShadowColorTex;
+                IsAlphaMask = isAlphaMask;
+                SupportsBlobBake = supportsBlobBake;
             }
         }
 
-        private static readonly SecondarySlotSpec[] SecondarySlots =
+        private static readonly SecondarySlotSpec[] SecondaryMaskSlots =
         {
-            new SecondarySlotSpec("_EmissionMap", "_EmissionColor", isColor: true),
-            new SecondarySlotSpec("_EmissionBlendMask", "_EmissionBlend", isColor: false),
-            new SecondarySlotSpec("_MatCapBlendMask", "_MatCapBlend", isColor: false),
-            new SecondarySlotSpec("_MatCap2ndBlendMask", "_MatCap2ndBlend", isColor: false),
-            new SecondarySlotSpec("_ShadowStrengthMask", "_ShadowStrength", isColor: false),
-            new SecondarySlotSpec("_RimColorTex", "_RimColor", isColor: true),
-            new SecondarySlotSpec("_BacklightColorTex", "_BacklightColor", isColor: true),
-            new SecondarySlotSpec("_OutlineTex", "_OutlineColor", isColor: true),
-            new SecondarySlotSpec("_OutlineWidthMask", "_OutlineWidth", isColor: false),
-            new SecondarySlotSpec("_SmoothnessTex", "_Smoothness", isColor: false),
-            new SecondarySlotSpec("_MetallicGlossMap", "_Metallic", isColor: false),
-            new SecondarySlotSpec("_ShadowColorTex", "_ShadowColor", isColor: true, isShadowColorTex: true)
+            new SecondarySlotSpec("_AlphaMask", "_AlphaMaskValue", isColor: false, featureToggleProp: "_AlphaMaskMode", isAlphaMask: true, supportsBlobBake: true),
+            new SecondarySlotSpec("_EmissionBlendMask", "_EmissionBlend", isColor: false, featureToggleProp: "_UseEmission", supportsBlobBake: true),
+            new SecondarySlotSpec("_MatCapBlendMask", "_MatCapBlend", isColor: false, featureToggleProp: "_UseMatCap", supportsBlobBake: true),
+            new SecondarySlotSpec("_MatCap2ndBlendMask", "_MatCap2ndBlend", isColor: false, featureToggleProp: "_UseMatCap2nd", supportsBlobBake: false),
+            new SecondarySlotSpec("_ShadowStrengthMask", "_ShadowStrength", isColor: false, featureToggleProp: "_UseShadow", supportsBlobBake: true),
+            new SecondarySlotSpec("_ShadowBorderMask", "_ShadowBorder", isColor: false, featureToggleProp: "_UseShadow", supportsBlobBake: false),
+            new SecondarySlotSpec("_ShadowBlurMask", "_ShadowBlur", isColor: false, featureToggleProp: "_UseShadow", supportsBlobBake: false),
+            new SecondarySlotSpec("_ShadowColorTex", "_ShadowColor", isColor: true, featureToggleProp: "_UseShadow", isShadowColorTex: true, supportsBlobBake: true),
+            new SecondarySlotSpec("_Shadow2ndColorTex", "_Shadow2ndColor", isColor: true, featureToggleProp: "_UseShadow", isShadowColorTex: true, supportsBlobBake: false),
+            new SecondarySlotSpec("_Shadow3rdColorTex", "_Shadow3rdColor", isColor: true, featureToggleProp: "_UseShadow", isShadowColorTex: true, supportsBlobBake: false),
+            new SecondarySlotSpec("_RimColorTex", "_RimColor", isColor: true, featureToggleProp: "_UseRim", supportsBlobBake: true),
+            new SecondarySlotSpec("_RimShadeMask", "_RimShadeBorder", isColor: false, featureToggleProp: "_UseRimShade", supportsBlobBake: false),
+            new SecondarySlotSpec("_BacklightColorTex", "_BacklightColor", isColor: true, featureToggleProp: "_UseBacklight", supportsBlobBake: true),
+            new SecondarySlotSpec("_OutlineTex", "_OutlineColor", isColor: true, featureToggleProp: null, supportsBlobBake: false),
+            new SecondarySlotSpec("_OutlineWidthMask", "_OutlineWidth", isColor: false, featureToggleProp: null, supportsBlobBake: true),
+            new SecondarySlotSpec("_SmoothnessTex", "_Smoothness", isColor: false, featureToggleProp: "_UseReflection", supportsBlobBake: false),
+            new SecondarySlotSpec("_MetallicGlossMap", "_Metallic", isColor: false, featureToggleProp: "_UseReflection", supportsBlobBake: false),
+            new SecondarySlotSpec("_ReflectionColorTex", "_ReflectionColor", isColor: true, featureToggleProp: "_UseReflection", supportsBlobBake: false)
         };
 
         /// <summary>
+        /// Builds the deterministic pre-bake / conversion plan for a material, incorporating
+        /// Auto mode analysis, Active-UV tight crop, Secondary slot policies, and FX Animator Guards.
+        /// </summary>
+        public static TexZeroMaterialBakePlan BuildBakePlan(
+            Material srcMat,
+            TexZeroAvatarOptimizer optimizer,
+            TexZeroMaterialRule rule,
+            List<(Renderer renderer, int submeshIndex)> users,
+            TexZeroMaterialGuardInfo guard = null)
+        {
+            var plan = new TexZeroMaterialBakePlan
+            {
+                SourceMaterial = srcMat,
+                RenderVariant = TexZeroShaderResolver.ClassifyVariant(srcMat),
+                Guard = guard,
+                RespectGuard = optimizer.RespectAnimatorGuards && (rule == null || !rule.IgnoreAnimatorGuard),
+                MainUvCrop = UvCropRect.Full
+            };
+
+            optimizer.ResolveSecondaryPoliciesForMaterial(rule, out plan.MaskPolicy, out plan.EmissionPolicy, out plan.NormalPolicy);
+            TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(optimizer.QualityPreset);
+            AutoThresholds thresholds = optimizer.BuildAutoThresholds();
+            TexZeroPaletteFilterMode filterPref = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
+            plan.RequestedMainMode = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
+
+            Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
+            plan.MainTex = mainTex;
+            plan.OutlineSharesMain = mainTex != null && srcMat.HasProperty("_OutlineTex") && srcMat.GetTexture("_OutlineTex") == mainTex;
+
+            bool hasMeshUsers = users != null && users.Count > 0;
+            TexZeroMode effectiveMain = plan.RequestedMainMode;
+
+            if (mainTex == null)
+            {
+                effectiveMain = TexZeroMode.KeepTexture;
+            }
+            else
+            {
+                RgbaImage analysisImg = TexZeroTextureReader.ReadRgbaImage(mainTex, 256);
+                if (analysisImg == null)
+                {
+                    effectiveMain = TexZeroMode.KeepTexture;
+                }
+                else
+                {
+                    plan.MainTexHash = analysisImg.ComputeContentHashHex();
+                    ImageAnalysisMetrics metrics = ImageAnalyzer.Analyze(analysisImg, mainTex.width, mainTex.height);
+                    plan.PaletteBilinear = ResolvePaletteBilinear(filterPref, metrics);
+
+                    if (effectiveMain == TexZeroMode.Auto)
+                    {
+                        if (optimizer.IsDelicateProtectedMaterial(srcMat, mainTex))
+                        {
+                            effectiveMain = TexZeroMode.KeepTexture;
+                            plan.AutoReason = optimizer.OptimizationProfile + " protected delicate part (" + mainTex.name + ")";
+                        }
+                        else
+                        {
+                            AutoModeDecision dec = ImageAnalyzer.DecideAutoMode(
+                                analysisImg, mainTex.width, mainTex.height, hasMeshUsers, thresholds,
+                                TexZeroTextureReader.InferMemoryFormat(mainTex), mainTex.mipmapCount > 1);
+                            effectiveMain = dec.RecommendedMode;
+                            plan.AutoReason = "Auto -> " + effectiveMain + " (" + dec.Reason + ")";
+                        }
+                    }
+                }
+            }
+
+            // Apply FX Animator Guard constraints to MainTex
+            effectiveMain = TexZeroGuardPolicy.ApplyMainTexGuard(
+                effectiveMain, plan.Guard, plan.RespectGuard, out bool disableUvCrop, out string guardNote);
+            plan.GuardNote = guardNote;
+            plan.EffectiveMainMode = effectiveMain;
+
+            if (effectiveMain == TexZeroMode.BlockBC1Shader) plan.BakedMainKind = BakedMainEncodingKind.BlockBC1;
+            else if (effectiveMain == TexZeroMode.VqBc1Shader) plan.BakedMainKind = BakedMainEncodingKind.VqBc1;
+            else if (effectiveMain == TexZeroMode.PackedPaletteShader) plan.BakedMainKind = BakedMainEncodingKind.PackedPalette;
+            else plan.BakedMainKind = BakedMainEncodingKind.KeepTexture;
+
+            // For high-resolution 256px BlockBC1 / 512px VQ-BC1, Auto defaults to low-ALU 1-sample (Nearest)
+            // while Bilinear (4-sample) remains available via explicit filter selection!
+            if (filterPref == TexZeroPaletteFilterMode.Auto &&
+                (plan.BakedMainKind == BakedMainEncodingKind.BlockBC1 || plan.BakedMainKind == BakedMainEncodingKind.VqBc1))
+            {
+                plan.PaletteBilinear = false;
+            }
+
+            // Compute Active-UV Tight Crop when eligible (for BlockBC1 / VQ-BC1 / PackedPalette)
+            ResolvedProfilePolicies profilePol = optimizer.ResolveProfilePolicies();
+            if (profilePol.EnableActiveUvCrop && !disableUvCrop && hasMeshUsers &&
+                (plan.BakedMainKind == BakedMainEncodingKind.BlockBC1 || plan.BakedMainKind == BakedMainEncodingKind.VqBc1))
+            {
+                bool hasScrollRotate = srcMat.HasProperty("_MainTex_ScrollRotate") && srcMat.GetVector("_MainTex_ScrollRotate").sqrMagnitude > 1e-6f;
+                Vector2 mainScale = srcMat.HasProperty("_MainTex") ? srcMat.GetTextureScale("_MainTex") : Vector2.one;
+                Vector2 mainOff = srcMat.HasProperty("_MainTex") ? srcMat.GetTextureOffset("_MainTex") : Vector2.zero;
+                bool identitySt = Mathf.Approximately(mainScale.x, 1f) && Mathf.Approximately(mainScale.y, 1f) &&
+                                  Mathf.Approximately(mainOff.x, 0f) && Mathf.Approximately(mainOff.y, 0f);
+                if (!hasScrollRotate && identitySt)
+                {
+                    List<Float2> activeUvs = TexZeroTextureReader.ExtractActiveSubmeshUvs(users);
+                    int targetRes = plan.BakedMainKind == BakedMainEncodingKind.VqBc1 ? preset.VqBc1Resolution : preset.BlockBc1Resolution;
+                    plan.MainUvCrop = UvCropRect.ComputeFromUvs(activeUvs, targetRes);
+                }
+            }
+
+            // Plan secondary slots eligible for BakeToShader / BakeToPackedNormal
+            // (Skip secondary baking if material swap guard triggered, or if Main uses fixed shader modes Solid/2DGS/MLP/VCol)
+            bool mainUsesFixedNonBlob =
+                effectiveMain == TexZeroMode.SolidColor ||
+                effectiveMain == TexZeroMode.Parametric2DGS ||
+                effectiveMain == TexZeroMode.TinyNeuralMLP ||
+                effectiveMain == TexZeroMode.VertexColorBake;
+
+            bool allowSecondaryBlobBake = !(plan.RespectGuard && plan.Guard != null && plan.Guard.HasMaterialSwap);
+
+            // If Main is a fixed shader mode AND we have BakeToShader secondary slots, upgrade Main to BlockBC1
+            // so everything packs cleanly into ONE SM5.0 blob shader (only if MainTex exists and mode wasn't explicitly fixed).
+            if (mainUsesFixedNonBlob && allowSecondaryBlobBake && plan.RequestedMainMode == TexZeroMode.Auto &&
+                HasAnyBakeableNonConstantSecondary(srcMat, plan, thresholds.SolidMaxAbsError))
+            {
+                plan.EffectiveMainMode = TexZeroMode.BlockBC1Shader;
+                plan.BakedMainKind = BakedMainEncodingKind.BlockBC1;
+                mainUsesFixedNonBlob = false;
+            }
+
+            if (allowSecondaryBlobBake && !mainUsesFixedNonBlob)
+            {
+                CollectBakeableSecondarySlots(srcMat, plan, preset, thresholds.SolidMaxAbsError);
+            }
+
+            plan.ActiveFeatures = ComputeMinimalLilFeatures(srcMat, plan);
+            plan.CompositeBakeHash = ComputeCompositeBakeHash(plan, optimizer.QualityPreset);
+            return plan;
+        }
+
+        /// <summary>
+        /// Prunes unused LIL_FEATURE_* defines from pre-baked shaders based on the source material's active toggles,
+        /// assigned textures, baked secondary slots, and FX Animator Guards (minimizing compiled shader variants &amp; ALU).
+        /// </summary>
+        private static BakedLilFeatureMask ComputeMinimalLilFeatures(Material mat, TexZeroMaterialBakePlan plan)
+        {
+            BakedLilFeatureMask f = BakedLilFeatureMask.None;
+            TexZeroMaterialGuardInfo g = plan.RespectGuard ? plan.Guard : null;
+            bool anim(string p) => g != null && g.IsPropertyAnimated(p);
+            bool hasTex(string p) => mat.HasProperty(p) && mat.GetTexture(p) != null;
+            bool isBaked(string p)
+            {
+                for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
+                    if (plan.BakedSecondarySlots[i].PropertyName == p) return true;
+                return false;
+            }
+
+            if ((mat.HasProperty("_MainTex_ScrollRotate") && mat.GetVector("_MainTex_ScrollRotate").sqrMagnitude > 1e-6f) || anim("_MainTex_ScrollRotate"))
+                f |= BakedLilFeatureMask.AnimateMainUv;
+
+            if (mat.HasProperty("_MainTexHSVG"))
+            {
+                Vector4 hsvg = mat.GetVector("_MainTexHSVG");
+                if (Mathf.Abs(hsvg.x) > 1e-4f || Mathf.Abs(hsvg.y - 1f) > 1e-4f || Mathf.Abs(hsvg.z - 1f) > 1e-4f || Mathf.Abs(hsvg.w - 1f) > 1e-4f || anim("_MainTexHSVG"))
+                    f |= BakedLilFeatureMask.MainToneCorrection;
+            }
+            if ((mat.HasProperty("_MainGradationStrength") && mat.GetFloat("_MainGradationStrength") > 1e-4f) || anim("_MainGradationStrength"))
+                f |= BakedLilFeatureMask.MainGradationMap;
+
+            if (IsFeatureActive(mat, "_AlphaMaskMode") || isBaked("_AlphaMask") || anim("_AlphaMaskMode"))
+                f |= BakedLilFeatureMask.AlphaMask;
+
+            if (IsFeatureActive(mat, "_UseShadow") || anim("_UseShadow"))
+            {
+                f |= BakedLilFeatureMask.Shadow;
+                if ((mat.HasProperty("_Shadow3rdColor") && mat.GetColor("_Shadow3rdColor").a > 1e-4f) || anim("_Shadow3rdColor"))
+                    f |= BakedLilFeatureMask.Shadow3rd;
+                if (hasTex("_ShadowStrengthMask") || isBaked("_ShadowStrengthMask")) f |= BakedLilFeatureMask.ShadowStrengthMask;
+                if (hasTex("_ShadowBorderMask")) f |= BakedLilFeatureMask.ShadowBorderMask;
+                if (hasTex("_ShadowBlurMask")) f |= BakedLilFeatureMask.ShadowBlurMask;
+                if (hasTex("_ShadowColorTex") || hasTex("_Shadow2ndColorTex") || hasTex("_Shadow3rdColorTex") || isBaked("_ShadowColorTex"))
+                    f |= BakedLilFeatureMask.ShadowColorTex;
+            }
+
+            if (IsFeatureActive(mat, "_UseRimShade") || anim("_UseRimShade")) f |= BakedLilFeatureMask.RimShade;
+            if (IsFeatureActive(mat, "_UseBacklight") || anim("_UseBacklight"))
+            {
+                f |= BakedLilFeatureMask.Backlight;
+                if (hasTex("_BacklightColorTex") || isBaked("_BacklightColorTex")) f |= BakedLilFeatureMask.BacklightColorTex;
+            }
+
+            if (IsFeatureActive(mat, "_UseReflection") || anim("_UseReflection"))
+            {
+                f |= BakedLilFeatureMask.Reflection;
+                if (hasTex("_SmoothnessTex")) f |= BakedLilFeatureMask.SmoothnessTex;
+                if (hasTex("_MetallicGlossMap")) f |= BakedLilFeatureMask.MetallicGlossMap;
+                if (hasTex("_ReflectionColorTex")) f |= BakedLilFeatureMask.ReflectionColorTex;
+            }
+
+            if (IsFeatureActive(mat, "_UseMatCap") || anim("_UseMatCap"))
+            {
+                f |= BakedLilFeatureMask.MatCap;
+                if (hasTex("_MatCapTex")) f |= BakedLilFeatureMask.MatCapTex;
+                if (hasTex("_MatCapBlendMask") || isBaked("_MatCapBlendMask")) f |= BakedLilFeatureMask.MatCapBlendMask;
+            }
+
+            if (IsFeatureActive(mat, "_UseRim") || anim("_UseRim"))
+            {
+                f |= BakedLilFeatureMask.RimLight;
+                if (hasTex("_RimColorTex") || isBaked("_RimColorTex")) f |= BakedLilFeatureMask.RimColorTex;
+            }
+
+            bool willStripEmission = plan.EmissionPolicy == TexZeroEmissionPolicy.Strip &&
+                TexZeroGuardPolicy.CanStripFeatureToggle(g, plan.RespectGuard, "_UseEmission", "_EmissionColor");
+            if (!willStripEmission && (IsFeatureActive(mat, "_UseEmission") || anim("_UseEmission")))
+            {
+                f |= BakedLilFeatureMask.Emission1st;
+                if (hasTex("_EmissionMap") || isBaked("_EmissionMap")) f |= BakedLilFeatureMask.EmissionMap;
+                if (hasTex("_EmissionBlendMask") || isBaked("_EmissionBlendMask")) f |= BakedLilFeatureMask.EmissionBlendMask;
+            }
+
+            bool willStripBump = plan.NormalPolicy == TexZeroNormalPolicy.StripToFlat &&
+                TexZeroGuardPolicy.CanStripFeatureToggle(g, plan.RespectGuard, "_UseBumpMap", "_BumpScale");
+            if (!willStripBump && (IsFeatureActive(mat, "_UseBumpMap") || anim("_UseBumpMap")) && (hasTex("_BumpMap") || isBaked("_BumpMap")))
+            {
+                f |= BakedLilFeatureMask.Normal1st | BakedLilFeatureMask.BumpMap;
+            }
+
+            bool hasOutline = plan.RenderVariant == LilToonRenderVariant.OpaqueOutline ||
+                              plan.RenderVariant == LilToonRenderVariant.CutoutOutline ||
+                              plan.RenderVariant == LilToonRenderVariant.TransparentOutline;
+            if (hasOutline)
+            {
+                if (hasTex("_OutlineTex") || plan.OutlineSharesMain) f |= BakedLilFeatureMask.OutlineTex;
+                if (mat.HasProperty("_OutlineTexHSVG"))
+                {
+                    Vector4 hsvg = mat.GetVector("_OutlineTexHSVG");
+                    if (Mathf.Abs(hsvg.x) > 1e-4f || Mathf.Abs(hsvg.y - 1f) > 1e-4f || Mathf.Abs(hsvg.z - 1f) > 1e-4f || Mathf.Abs(hsvg.w - 1f) > 1e-4f)
+                        f |= BakedLilFeatureMask.OutlineToneCorrection;
+                }
+                if (hasTex("_OutlineWidthMask") && !isBaked("_OutlineWidthMask")) f |= BakedLilFeatureMask.OutlineWidthMask;
+            }
+
+            return f;
+        }
+
+        /// <summary>
         /// Applies TexZero optimization to a cloned material (and optionally bakes vertex colors onto target meshes).
-        /// Never mutates original textures or invokes AssetDatabase.Refresh().
+        /// NEVER generates .shader files or calls AssetDatabase.Refresh()!
         /// </summary>
         public static TexZeroMaterialReportEntry ConvertClonedMaterial(
             Material clonedMat,
@@ -83,163 +427,224 @@ namespace KitWorks.TexZero.Editor
             TexZeroMaterialRule rule,
             List<(Renderer renderer, int submeshIndex)> users,
             Dictionary<Mesh, Mesh> meshReplacements,
-            Action<UnityEngine.Object, UnityEngine.Object> onAssetReplaced)
+            Action<UnityEngine.Object, UnityEngine.Object> onAssetReplaced,
+            TexZeroMaterialGuardInfo guard = null,
+            bool isPreviewMode = false)
         {
             var entry = new TexZeroMaterialReportEntry
             {
                 MaterialName = clonedMat.name,
                 OriginalShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>",
-                RenderVariant = TexZeroShaderResolver.ClassifyVariant(clonedMat)
+                RenderVariant = TexZeroShaderResolver.ClassifyVariant(clonedMat),
+                OriginalTextureBytes = MeasureMaterialTextureBytes(clonedMat)
             };
 
-            TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(optimizer.QualityPreset);
-            AutoThresholds thresholds = optimizer.BuildAutoThresholds();
-            TexZeroMode requested = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
-            bool foldSecondary = rule != null ? rule.FoldConstantSecondarySlots : optimizer.FoldConstantSecondarySlots;
-            TexZeroPaletteFilterMode filterPref = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
-            entry.RequestedMode = requested;
+            TexZeroMaterialBakePlan plan = BuildBakePlan(clonedMat, optimizer, rule, users, guard);
+            entry.RequestedMode = plan.RequestedMainMode;
+            entry.UsedActiveUvCrop = plan.MainUvCrop.IsCropped;
 
-            // Measure total unique texture memory referenced by this material before conversion
-            long origBytes = MeasureMaterialTextureBytes(clonedMat);
-            entry.OriginalTextureBytes = origBytes;
-
-            // Step 1: Fold constant secondary texture slots (purely multiplicative or transparent shadow tex)
-            if (foldSecondary)
+            if (plan.RespectGuard && plan.Guard != null && plan.Guard.HasAnyGuard)
             {
-                entry.FoldedSecondarySlots = FoldConstantSecondaryTextures(clonedMat, thresholds.SolidMaxAbsError);
+                entry.GuardTriggered = true;
+                entry.GuardSummary = plan.Guard.BuildSummaryLabel();
             }
 
-            // Step 2: Process _MainTex
-            Texture2D mainTex = clonedMat.HasProperty("_MainTex") ? clonedMat.GetTexture("_MainTex") as Texture2D : null;
-            if (mainTex == null)
+            if (plan.RespectGuard && plan.Guard != null && plan.Guard.HasMaterialSwap)
             {
                 entry.AppliedMode = TexZeroMode.KeepTexture;
                 entry.ResultShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>";
                 entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
-                entry.Note = "No _MainTex assigned.";
+                entry.Note = plan.GuardNote ?? "Protected by Animator Guard (material swap)";
                 return entry;
+            }
+
+            TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(optimizer.QualityPreset);
+            AutoThresholds thresholds = optimizer.BuildAutoThresholds();
+            var notes = new List<string>();
+            if (!string.IsNullOrEmpty(plan.AutoReason)) notes.Add(plan.AutoReason);
+            if (!string.IsNullOrEmpty(plan.GuardNote)) notes.Add(plan.GuardNote);
+
+            // Step 1: Check if a Pre-Baked Unified Blob Shader (BlockBC1 / VQ-BC1 / PackedPalette / Secondary-Blob) applies
+            bool usedBakedBlobShader = false;
+            var bakedSecondaryProps = new HashSet<string>(StringComparer.Ordinal);
+
+            if (plan.NeedsBakedBlobShader)
+            {
+                Shader bakedShader = FindPreBakedShader(optimizer, plan);
+                if (bakedShader != null)
+                {
+                    usedBakedBlobShader = true;
+                    Texture2D mainTex = plan.MainTex;
+                    bool detachMain = plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && mainTex != null;
+
+                    if (detachMain)
+                        DetachMainTexAndDuplicates(clonedMat, mainTex, plan.OutlineSharesMain);
+
+                    TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, bakedShader);
+                    if (clonedMat.HasProperty("_TZ_PaletteFilter"))
+                        clonedMat.SetFloat("_TZ_PaletteFilter", plan.PaletteBilinear ? 1f : 0f);
+                    if (clonedMat.HasProperty("_TZ_UseForOutline"))
+                        clonedMat.SetFloat("_TZ_UseForOutline", (detachMain && plan.OutlineSharesMain) ? 1f : 0f);
+
+                    if (detachMain)
+                        PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
+
+                    // Detach all secondary textures that were baked into _TZ_Blob!
+                    for (int s = 0; s < plan.BakedSecondarySlots.Count; s++)
+                    {
+                        TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[s];
+                        if (clonedMat.HasProperty(sp.PropertyName))
+                        {
+                            Texture2D secTex = clonedMat.GetTexture(sp.PropertyName) as Texture2D;
+                            clonedMat.SetTexture(sp.PropertyName, null);
+                            if (secTex != null) PurgeSavedTextureReference(clonedMat, sp.PropertyName, secTex);
+                            bakedSecondaryProps.Add(sp.PropertyName);
+                            entry.BakedSecondarySlots++;
+
+                            if (sp.PropertyName == "_OutlineWidthMask" && clonedMat.HasProperty("_OutlineVertexR2Width"))
+                            {
+                                clonedMat.SetFloat("_OutlineVertexR2Width", 1f);
+                            }
+                        }
+                    }
+
+                    entry.AppliedMode = plan.EffectiveMainMode;
+                    entry.ResultShaderName = bakedShader.name;
+                    if (plan.MainUvCrop.IsCropped)
+                        notes.Add($"ActiveUV {plan.MainUvCrop.AreaFraction * 100f:F0}%");
+                    if (entry.BakedSecondarySlots > 0)
+                        notes.Add($"Baked {entry.BakedSecondarySlots} sec slot(s)");
+                }
+                else
+                {
+                    // Missing pre-bake cache -> safe fallback (NEVER generate .shader during NDMF build or preview!)
+                    TexZeroMode fb = optimizer.PackedPaletteMissingFallback;
+                    if (fb == TexZeroMode.PackedPaletteShader || fb == TexZeroMode.BlockBC1Shader ||
+                        fb == TexZeroMode.VqBc1Shader || fb == TexZeroMode.Auto)
+                    {
+                        fb = TexZeroMode.Parametric2DGS;
+                    }
+                    if (!isPreviewMode)
+                    {
+                        Debug.LogWarning(
+                            $"[TexZero] Pre-baked {plan.EffectiveMainMode} shader not found for '{clonedMat.name}' (key={plan.CompositeBakeHash}, variant={plan.RenderVariant}). " +
+                            $"Run 'Pre-Bake Shaders' in TexZeroAvatarOptimizer Inspector. Falling back to {fb}.");
+                    }
+                    entry.UsedFallback = true;
+                    notes.Add($"Missing pre-bake ({plan.EffectiveMainMode}) -> fallback {fb}");
+                    if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture)
+                        plan.EffectiveMainMode = fb;
+                }
+            }
+
+            // Step 2: Process remaining (non-blob-baked) Secondary Slots (FoldConstant / ReduceToScalar / Strip / StripToFlat)
+            ProcessRemainingSecondarySlots(clonedMat, plan, bakedSecondaryProps, thresholds.SolidMaxAbsError, entry, notes);
+
+            // Step 3: If not already converted via pre-baked blob shader, apply fixed-shader MainTex mode
+            if (!usedBakedBlobShader)
+            {
+                ApplyFixedShaderMainMode(clonedMat, optimizer, plan, preset, thresholds, users, meshReplacements, onAssetReplaced, entry, notes);
+            }
+
+            // Step 4: In ExtremeZeroTex, also detach any inactive/orphaned texture slots (e.g. _MatCapTex when _UseMatCap==0)
+            if (optimizer.OptimizationProfile == TexZeroOptimizationProfile.ExtremeZeroTex)
+            {
+                CleanupInactiveTextureSlots(clonedMat, plan, entry);
+            }
+
+            entry.ResultShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>";
+            entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
+            entry.Note = string.Join(" | ", notes);
+            return entry;
+        }
+
+        private static Shader FindPreBakedShader(TexZeroAvatarOptimizer optimizer, TexZeroMaterialBakePlan plan)
+        {
+            Shader s = null;
+            if (optimizer.BakedShaderCache != null)
+            {
+                s = optimizer.BakedShaderCache.FindBakedShader(plan.CompositeBakeHash, plan.RenderVariant);
+                if (s == null && plan.BakedSecondarySlots.Count == 0 &&
+                    plan.BakedMainKind == BakedMainEncodingKind.PackedPalette && !string.IsNullOrEmpty(plan.MainTexHash))
+                {
+                    // Legacy Phase 1/2 cache lookup fallback
+                    s = optimizer.BakedShaderCache.FindBakedShader(plan.MainTexHash, plan.RenderVariant);
+                }
+            }
+            if (s == null)
+            {
+                s = Shader.Find(TexZeroBakedShaderGenerator.BuildShaderName(plan.CompositeBakeHash, plan.RenderVariant));
+            }
+            if (s == null && plan.BakedSecondarySlots.Count == 0 &&
+                plan.BakedMainKind == BakedMainEncodingKind.PackedPalette && !string.IsNullOrEmpty(plan.MainTexHash))
+            {
+                s = Shader.Find(PackedPaletteEncoder.BuildShaderName(plan.MainTexHash, plan.RenderVariant));
+            }
+            return s;
+        }
+
+        private static void ApplyFixedShaderMainMode(
+            Material clonedMat,
+            TexZeroAvatarOptimizer optimizer,
+            TexZeroMaterialBakePlan plan,
+            TexZeroPresetSettings preset,
+            AutoThresholds thresholds,
+            List<(Renderer renderer, int submeshIndex)> users,
+            Dictionary<Mesh, Mesh> meshReplacements,
+            Action<UnityEngine.Object, UnityEngine.Object> onAssetReplaced,
+            TexZeroMaterialReportEntry entry,
+            List<string> notes)
+        {
+            TexZeroMode effectiveMode = plan.EffectiveMainMode;
+            Texture2D mainTex = plan.MainTex;
+
+            if (effectiveMode == TexZeroMode.KeepTexture || mainTex == null)
+            {
+                entry.AppliedMode = TexZeroMode.KeepTexture;
+                entry.MeasuredPsnrDb = 99.99;
+                entry.MeasuredSsim = 1.0;
+                return;
             }
 
             RgbaImage img = TexZeroTextureReader.ReadRgbaImage(mainTex, 256);
             if (img == null)
             {
                 entry.AppliedMode = TexZeroMode.KeepTexture;
-                entry.ResultShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>";
-                entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
-                entry.Note = "Failed to read _MainTex pixels; kept original.";
-                return entry;
+                notes.Add("Failed to read _MainTex");
+                return;
+            }
+
+            Shader fixedShader = TexZeroShaderResolver.FindFixedShader(plan.RenderVariant);
+            if (fixedShader == null)
+            {
+                Debug.LogError($"[TexZero] Fixed shader '{TexZeroShaderResolver.GetFixedShaderName(plan.RenderVariant)}' not found!");
+                entry.AppliedMode = TexZeroMode.KeepTexture;
+                notes.Add("Fixed shader missing");
+                return;
             }
 
             bool hasMeshUsers = users != null && users.Count > 0;
-            ImageAnalysisMetrics imgMetrics = ImageAnalyzer.Analyze(img, mainTex.width, mainTex.height);
-            bool paletteBilinear = ResolvePaletteBilinear(filterPref, imgMetrics);
-            bool outlineSharesMain = clonedMat.HasProperty("_OutlineTex") && clonedMat.GetTexture("_OutlineTex") == mainTex;
-
-            TexZeroMode effectiveMode = requested;
-            if (requested == TexZeroMode.Auto)
-            {
-                if (optimizer.IsDelicateProtectedMaterial(clonedMat, mainTex))
-                {
-                    effectiveMode = TexZeroMode.KeepTexture;
-                    entry.Note = "PracticalAuto protected delicate part (" + mainTex.name + ")";
-                }
-                else
-                {
-                    AutoModeDecision decision = ImageAnalyzer.DecideAutoMode(
-                        img, mainTex.width, mainTex.height, hasMeshUsers, thresholds,
-                        TexZeroTextureReader.InferMemoryFormat(mainTex), mainTex.mipmapCount > 1);
-                    effectiveMode = decision.RecommendedMode;
-                    entry.Note = "Auto -> " + effectiveMode + " (" + decision.Reason + ")";
-                }
-            }
-
-            // PackedPaletteShader requires pre-baked shader in cache (NEVER generate .shader during NDMF build!)
-            if (effectiveMode == TexZeroMode.PackedPaletteShader)
-            {
-                string hash = img.ComputeContentHashHex();
-                Shader bakedShader = optimizer.BakedShaderCache != null
-                    ? optimizer.BakedShaderCache.FindBakedShader(hash, entry.RenderVariant)
-                    : null;
-                if (bakedShader == null)
-                {
-                    string expectedName = PackedPaletteEncoder.BuildShaderName(hash, entry.RenderVariant);
-                    bakedShader = Shader.Find(expectedName);
-                }
-
-                if (bakedShader != null)
-                {
-                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
-                    TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, bakedShader);
-                    if (clonedMat.HasProperty("_TZ_PaletteFilter"))
-                        clonedMat.SetFloat("_TZ_PaletteFilter", paletteBilinear ? 1f : 0f);
-                    if (clonedMat.HasProperty("_TZ_UseForOutline"))
-                        clonedMat.SetFloat("_TZ_UseForOutline", outlineSharesMain ? 1f : 0f);
-                    PurgeSavedTextureReference(clonedMat, mainTex);
-
-                    // Measure quality via matching Core encoder for reporting
-                    PackedPaletteResult eval = PackedPaletteEncoder.Encode(
-                        img, preset.PaletteResolution, preset.PaletteColors, preset.PaletteMaxConstantBytes);
-                    QualityMetrics qm = ImageMetrics.Compute(img, PackedPaletteEncoder.Decode(eval, img.Width, img.Height, paletteBilinear));
-                    entry.AppliedMode = TexZeroMode.PackedPaletteShader;
-                    entry.ResultShaderName = bakedShader.name;
-                    entry.MeasuredPsnrDb = qm.PsnrRgbDb;
-                    entry.MeasuredSsim = qm.Ssim;
-                    entry.EncodeTimeMs = eval.EncodeTimeMs;
-                    entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
-                    if (string.IsNullOrEmpty(entry.Note)) entry.Note = "Used pre-baked PackedPaletteShader (" + hash + ", " + (paletteBilinear ? "Bilinear" : "Nearest") + ")";
-                    return entry;
-                }
-
-                // Missing pre-bake cache -> safe fallback with explicit warning!
-                TexZeroMode fb = optimizer.PackedPaletteMissingFallback;
-                if (fb == TexZeroMode.PackedPaletteShader || fb == TexZeroMode.Auto) fb = TexZeroMode.Parametric2DGS;
-                Debug.LogWarning(
-                    $"[TexZero] Pre-baked PackedPaletteShader not found for material '{clonedMat.name}' (hash={hash}, variant={entry.RenderVariant}). " +
-                    $"Run 'Pre-Bake Packed Palette Shaders' in the TexZeroAvatarOptimizer Inspector. Falling back to {fb}.");
-                entry.UsedFallback = true;
-                entry.Note = "Missing pre-bake cache -> fallback to " + fb;
-                effectiveMode = fb;
-            }
-
-            if (effectiveMode == TexZeroMode.KeepTexture)
-            {
-                entry.AppliedMode = TexZeroMode.KeepTexture;
-                entry.ResultShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>";
-                entry.MeasuredPsnrDb = 99.99;
-                entry.MeasuredSsim = 1.0;
-                entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
-                return entry;
-            }
-
-            Shader fixedShader = TexZeroShaderResolver.FindFixedShader(entry.RenderVariant);
-            if (fixedShader == null)
-            {
-                Debug.LogError($"[TexZero] Fixed shader '{TexZeroShaderResolver.GetFixedShaderName(entry.RenderVariant)}' not found! Keeping original material.");
-                entry.AppliedMode = TexZeroMode.KeepTexture;
-                entry.ResultShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>";
-                entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
-                entry.Note = "Fixed shader missing.";
-                return entry;
-            }
-
-            uint baseFlags = outlineSharesMain ? 2u : 0u;
+            uint baseFlags = plan.OutlineSharesMain ? 2u : 0u;
+            string hash = !string.IsNullOrEmpty(plan.MainTexHash) ? plan.MainTexHash : img.ComputeContentHashHex();
 
             switch (effectiveMode)
             {
                 case TexZeroMode.SolidColor:
                 {
                     var sw = System.Diagnostics.Stopwatch.StartNew();
-                    SolidColorResult solid = SolidColorEncoder.Encode(img, thresholds.SolidMaxAbsError);
+                    SolidColorResult solid = TexZeroEncodingCache.GetOrEncodeSolid(hash, img, thresholds.SolidMaxAbsError);
                     sw.Stop();
                     QualityMetrics qm = ImageMetrics.Compute(img, SolidColorEncoder.Decode(solid, img.Width, img.Height));
 
-                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
+                    // Note: _TZ_SolidColor holds the baked texture color while _Color remains UNCHANGED!
+                    // This guarantees animated _Color curves continue working seamlessly!
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, plan.OutlineSharesMain);
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                     clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.SolidColor);
                     clonedMat.SetFloat("_TZ_Flags", baseFlags);
                     clonedMat.SetFloat("_TZ_ParamCount", 0f);
                     clonedMat.SetColor("_TZ_SolidColor", new Color(solid.Color.X, solid.Color.Y, solid.Color.Z, solid.Color.W));
-                    PurgeSavedTextureReference(clonedMat, mainTex);
+                    PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
 
                     entry.AppliedMode = TexZeroMode.SolidColor;
                     entry.MeasuredPsnrDb = qm.PsnrRgbDb;
@@ -250,17 +655,17 @@ namespace KitWorks.TexZero.Editor
 
                 case TexZeroMode.Parametric2DGS:
                 {
-                    Gaussian2DResult gs = Gaussian2DEncoder.Encode(img, preset.GaussianCount, preset.GaussianRefineSteps);
+                    Gaussian2DResult gs = TexZeroEncodingCache.GetOrEncodeGaussian2D(hash, img, preset.GaussianCount, preset.GaussianRefineSteps);
                     QualityMetrics qm = ImageMetrics.Compute(img, Gaussian2DEncoder.Decode(gs, img.Width, img.Height));
 
-                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, plan.OutlineSharesMain);
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                     clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.Parametric2DGS);
                     clonedMat.SetFloat("_TZ_Flags", baseFlags | (gs.AlphaVaries ? 1u : 0u));
                     clonedMat.SetFloat("_TZ_ParamCount", gs.Count);
                     clonedMat.SetVector("_TZ_BaseColor", ToVec4(gs.BaseColor));
                     WriteParameterBank(clonedMat, gs.PackedVectors);
-                    PurgeSavedTextureReference(clonedMat, mainTex);
+                    PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
 
                     entry.AppliedMode = TexZeroMode.Parametric2DGS;
                     entry.MeasuredPsnrDb = qm.PsnrRgbDb;
@@ -275,14 +680,14 @@ namespace KitWorks.TexZero.Editor
                         img, preset.MlpTrainingResolution, preset.MlpEpochs, preset.MlpMaxTimeMs, useCache: true);
                     QualityMetrics qm = ImageMetrics.Compute(img, TinyNeuralMlpEncoder.Decode(mlp, img.Width, img.Height));
 
-                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, plan.OutlineSharesMain);
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                     clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.TinyNeuralMLP);
                     clonedMat.SetFloat("_TZ_Flags", baseFlags);
                     clonedMat.SetFloat("_TZ_ParamCount", 62f);
                     clonedMat.SetVector("_TZ_BaseColor", ToVec4(mlp.BaseColor));
                     WriteParameterBank(clonedMat, mlp.PackedVectors);
-                    PurgeSavedTextureReference(clonedMat, mainTex);
+                    PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
 
                     entry.AppliedMode = TexZeroMode.TinyNeuralMLP;
                     entry.MeasuredPsnrDb = qm.PsnrRgbDb;
@@ -295,20 +700,19 @@ namespace KitWorks.TexZero.Editor
                 {
                     if (!hasMeshUsers)
                     {
-                        // No mesh renderer attached -> fallback to Parametric2DGS
-                        Gaussian2DResult gs = Gaussian2DEncoder.Encode(img, preset.GaussianCount, preset.GaussianRefineSteps);
+                        Gaussian2DResult gs = TexZeroEncodingCache.GetOrEncodeGaussian2D(hash, img, preset.GaussianCount, preset.GaussianRefineSteps);
                         QualityMetrics qm = ImageMetrics.Compute(img, Gaussian2DEncoder.Decode(gs, img.Width, img.Height));
-                        DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
+                        DetachMainTexAndDuplicates(clonedMat, mainTex, plan.OutlineSharesMain);
                         TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                         clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.Parametric2DGS);
                         clonedMat.SetFloat("_TZ_Flags", baseFlags | (gs.AlphaVaries ? 1u : 0u));
                         clonedMat.SetFloat("_TZ_ParamCount", gs.Count);
                         clonedMat.SetVector("_TZ_BaseColor", ToVec4(gs.BaseColor));
                         WriteParameterBank(clonedMat, gs.PackedVectors);
-                        PurgeSavedTextureReference(clonedMat, mainTex);
+                        PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
                         entry.AppliedMode = TexZeroMode.Parametric2DGS;
                         entry.UsedFallback = true;
-                        entry.Note = "No mesh users for VertexColorBake -> fallback to Parametric2DGS";
+                        notes.Add("No mesh users for VertexColorBake -> 2DGS");
                         entry.MeasuredPsnrDb = qm.PsnrRgbDb;
                         entry.MeasuredSsim = qm.Ssim;
                         entry.EncodeTimeMs = gs.EncodeTimeMs;
@@ -348,12 +752,12 @@ namespace KitWorks.TexZero.Editor
                         evalCount++;
                     }
 
-                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, plan.OutlineSharesMain);
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                     clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.VertexColorBake);
                     clonedMat.SetFloat("_TZ_Flags", baseFlags);
                     clonedMat.SetFloat("_TZ_ParamCount", 0f);
-                    PurgeSavedTextureReference(clonedMat, mainTex);
+                    PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
 
                     entry.AppliedMode = TexZeroMode.VertexColorBake;
                     entry.AddedTriangles = totalAddedTris;
@@ -363,16 +767,409 @@ namespace KitWorks.TexZero.Editor
                     break;
                 }
             }
-
-            entry.ResultShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>";
-            entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
-            return entry;
         }
 
-        /// <summary>
-        /// Writes each of the 64 Vector parameters individually (_TZ_P0.._TZ_P63).
-        /// NEVER uses Material.SetVectorArray so Unity serializes every parameter cleanly into Prefabs & AssetBundles.
-        /// </summary>
+        private static bool HasAnyBakeableNonConstantSecondary(Material mat, TexZeroMaterialBakePlan plan, float constantTol)
+        {
+            if (plan.NormalPolicy == TexZeroNormalPolicy.BakeToPackedNormal &&
+                IsFeatureActive(mat, "_UseBumpMap") &&
+                mat.HasProperty("_BumpMap") && mat.GetTexture("_BumpMap") is Texture2D)
+                return true;
+
+            if (plan.EmissionPolicy == TexZeroEmissionPolicy.BakeToShader &&
+                IsFeatureActive(mat, "_UseEmission") &&
+                mat.HasProperty("_EmissionMap") && mat.GetTexture("_EmissionMap") is Texture2D)
+                return true;
+
+            if (plan.MaskPolicy == TexZeroSecondaryMaskPolicy.BakeToShader)
+            {
+                for (int i = 0; i < SecondaryMaskSlots.Length; i++)
+                {
+                    SecondarySlotSpec spec = SecondaryMaskSlots[i];
+                    if (!spec.SupportsBlobBake || !mat.HasProperty(spec.TexProp)) continue;
+                    if (!IsFeatureActive(mat, spec.FeatureToggleProp)) continue;
+                    if (mat.GetTexture(spec.TexProp) is Texture2D tex)
+                    {
+                        RgbaImage img = TexZeroTextureReader.ReadLinearMaskImage(tex, 64);
+                        if (img != null && !SecondarySlotEncoder.AnalyzeForReduction(img, constantTol).IsConstant)
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static void CollectBakeableSecondarySlots(
+            Material mat,
+            TexZeroMaterialBakePlan plan,
+            TexZeroPresetSettings preset,
+            float constantTol)
+        {
+            // 1. Normal map (_BumpMap)
+            if (plan.NormalPolicy == TexZeroNormalPolicy.BakeToPackedNormal &&
+                IsFeatureActive(mat, "_UseBumpMap") &&
+                mat.HasProperty("_BumpMap") &&
+                mat.GetTexture("_BumpMap") is Texture2D bumpTex)
+            {
+                RgbaImage nImg = TexZeroTextureReader.ReadNormalImage(bumpTex, 128);
+                if (nImg != null)
+                {
+                    plan.BakedSecondarySlots.Add(new TexZeroSecondarySlotPlan
+                    {
+                        PropertyName = "_BumpMap",
+                        Texture = bumpTex,
+                        ContentHash = nImg.ComputeContentHashHex(),
+                        IsNormalMap = true,
+                        TargetResolution = preset.SecondaryNormalResolution
+                    });
+                }
+            }
+
+            // 2. Emission map (_EmissionMap)
+            if (plan.EmissionPolicy == TexZeroEmissionPolicy.BakeToShader &&
+                IsFeatureActive(mat, "_UseEmission") &&
+                mat.HasProperty("_EmissionMap") &&
+                mat.GetTexture("_EmissionMap") is Texture2D emiTex)
+            {
+                RgbaImage eImg = TexZeroTextureReader.ReadRgbaImage(emiTex, 128);
+                if (eImg != null)
+                {
+                    SecondaryScalarReduction red = SecondarySlotEncoder.AnalyzeForReduction(eImg, constantTol);
+                    if (!red.IsConstant || !TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, "_EmissionColor"))
+                    {
+                        plan.BakedSecondarySlots.Add(new TexZeroSecondarySlotPlan
+                        {
+                            PropertyName = "_EmissionMap",
+                            Texture = emiTex,
+                            ContentHash = eImg.ComputeContentHashHex(),
+                            IsEmission = true,
+                            IsColorBc1 = true,
+                            TargetResolution = preset.SecondaryEmissionResolution
+                        });
+                    }
+                }
+            }
+
+            // 3. Masks
+            if (plan.MaskPolicy == TexZeroSecondaryMaskPolicy.BakeToShader)
+            {
+                for (int i = 0; i < SecondaryMaskSlots.Length; i++)
+                {
+                    SecondarySlotSpec spec = SecondaryMaskSlots[i];
+                    if (!spec.SupportsBlobBake || !mat.HasProperty(spec.TexProp)) continue;
+                    if (spec.TexProp == "_OutlineWidthMask" &&
+                        plan.RenderVariant != LilToonRenderVariant.OpaqueOutline &&
+                        plan.RenderVariant != LilToonRenderVariant.CutoutOutline &&
+                        plan.RenderVariant != LilToonRenderVariant.TransparentOutline)
+                        continue;
+
+                    if (!IsFeatureActive(mat, spec.FeatureToggleProp)) continue;
+
+                    Texture2D tex = mat.GetTexture(spec.TexProp) as Texture2D;
+                    if (tex == null) continue;
+
+                    RgbaImage img = spec.IsShadowColorTex
+                        ? TexZeroTextureReader.ReadRgbaImage(tex, 128)
+                        : TexZeroTextureReader.ReadLinearMaskImage(tex, 128);
+                    if (img == null) continue;
+
+                    SecondaryScalarReduction red = SecondarySlotEncoder.AnalyzeForReduction(img, constantTol);
+                    if (red.IsConstant && TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp))
+                        continue; // Constant mask will be folded cleanly to 0 bytes instead of wasting blob space!
+
+                    plan.BakedSecondarySlots.Add(new TexZeroSecondarySlotPlan
+                    {
+                        PropertyName = spec.TexProp,
+                        Texture = tex,
+                        ContentHash = img.ComputeContentHashHex(),
+                        IsColorBc1 = spec.IsShadowColorTex,
+                        IsMask4Bit = !spec.IsShadowColorTex,
+                        TargetResolution = spec.IsAlphaMask
+                            ? Math.Max(96, preset.SecondaryMaskResolution)
+                            : preset.SecondaryMaskResolution
+                    });
+                }
+            }
+        }
+
+        private static void ProcessRemainingSecondarySlots(
+            Material mat,
+            TexZeroMaterialBakePlan plan,
+            HashSet<string> alreadyBakedProps,
+            float constantTol,
+            TexZeroMaterialReportEntry entry,
+            List<string> notes)
+        {
+            // 1. Normal maps (_BumpMap, _Bump2ndMap)
+            ProcessNormalSlot(mat, "_BumpMap", "_UseBumpMap", "_BumpScale", plan, alreadyBakedProps, entry, notes);
+            ProcessNormalSlot(mat, "_Bump2ndMap", "_UseBump2ndMap", "_Bump2ndScale", plan, alreadyBakedProps, entry, notes);
+
+            // 2. Emission maps (_EmissionMap, _Emission2ndMap)
+            ProcessEmissionSlot(mat, "_EmissionMap", "_UseEmission", "_EmissionColor", plan, alreadyBakedProps, constantTol, entry, notes);
+            ProcessEmissionSlot(mat, "_Emission2ndMap", "_UseEmission2nd", "_Emission2ndColor", plan, alreadyBakedProps, constantTol, entry, notes);
+
+            // 3. Secondary masks
+            if (plan.MaskPolicy == TexZeroSecondaryMaskPolicy.KeepTexture) return;
+
+            for (int i = 0; i < SecondaryMaskSlots.Length; i++)
+            {
+                SecondarySlotSpec spec = SecondaryMaskSlots[i];
+                if (alreadyBakedProps.Contains(spec.TexProp)) continue;
+                if (!mat.HasProperty(spec.TexProp)) continue;
+
+                Texture2D tex = mat.GetTexture(spec.TexProp) as Texture2D;
+                if (tex == null) continue;
+
+                // If the feature toggle is OFF (e.g. _UseMatCap == 0) and not animated, detach unused texture safely
+                if (!IsFeatureActive(mat, spec.FeatureToggleProp))
+                {
+                    if (plan.MaskPolicy != TexZeroSecondaryMaskPolicy.KeepTexture &&
+                        TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, spec.FeatureToggleProp, spec.ColorOrFloatProp))
+                    {
+                        mat.SetTexture(spec.TexProp, null);
+                        PurgeSavedTextureReference(mat, spec.TexProp, tex);
+                        entry.ReducedOrStrippedSecondarySlots++;
+                    }
+                    continue;
+                }
+
+                // Skip _OutlineTex if it wasn't shared with _MainTex and policy is only FoldConstantOnly
+                RgbaImage img = spec.IsColor
+                    ? TexZeroTextureReader.ReadRgbaImage(tex, 64)
+                    : TexZeroTextureReader.ReadLinearMaskImage(tex, 64);
+                if (img == null) continue;
+
+                SecondaryScalarReduction red = SecondarySlotEncoder.AnalyzeForReduction(img, constantTol);
+
+                bool allowScalarReduce =
+                    plan.MaskPolicy == TexZeroSecondaryMaskPolicy.ReduceToScalar ||
+                    (plan.MaskPolicy == TexZeroSecondaryMaskPolicy.BakeToShader && !alreadyBakedProps.Contains(spec.TexProp));
+
+                if (!red.IsConstant && !allowScalarReduce) continue;
+
+                if (spec.IsShadowColorTex)
+                {
+                    if (red.MeanColor.W < 0.05f || allowScalarReduce)
+                    {
+                        mat.SetTexture(spec.TexProp, null);
+                        PurgeSavedTextureReference(mat, spec.TexProp, tex);
+                        if (red.IsConstant) entry.FoldedSecondarySlots++;
+                        else entry.ReducedOrStrippedSecondarySlots++;
+                    }
+                    continue;
+                }
+
+                if (spec.IsAlphaMask)
+                {
+                    if (TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, "_AlphaMaskMode", "_AlphaMaskValue"))
+                    {
+                        if (red.MeanRed >= 0.95f)
+                        {
+                            if (mat.HasProperty("_AlphaMaskMode")) mat.SetFloat("_AlphaMaskMode", 0f);
+                        }
+                        else if (mat.HasProperty("_AlphaMaskScale") && mat.HasProperty("_AlphaMaskValue"))
+                        {
+                            float curScale = mat.GetFloat("_AlphaMaskScale");
+                            float curVal = mat.GetFloat("_AlphaMaskValue");
+                            mat.SetFloat("_AlphaMaskValue", Mathf.Clamp01(red.MeanRed * curScale + curVal));
+                            mat.SetFloat("_AlphaMaskScale", 0f);
+                        }
+                        mat.SetTexture(spec.TexProp, null);
+                        PurgeSavedTextureReference(mat, spec.TexProp, tex);
+                        if (red.IsConstant) entry.FoldedSecondarySlots++;
+                        else entry.ReducedOrStrippedSecondarySlots++;
+                    }
+                    else
+                    {
+                        notes.Add("Guard kept _AlphaMask");
+                    }
+                    continue;
+                }
+
+                // Check FX Animator Guard before mutating paired property
+                if (!TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp))
+                {
+                    notes.Add($"Guard blocked folding {spec.TexProp} (animated {spec.ColorOrFloatProp})");
+                    continue;
+                }
+
+                if (spec.IsColor && mat.HasProperty(spec.ColorOrFloatProp))
+                {
+                    Color cur = mat.GetColor(spec.ColorOrFloatProp);
+                    Color mul = new Color(cur.r * red.MeanColor.X, cur.g * red.MeanColor.Y, cur.b * red.MeanColor.Z, cur.a * red.MeanColor.W);
+                    mat.SetColor(spec.ColorOrFloatProp, mul);
+                    mat.SetTexture(spec.TexProp, null);
+                    PurgeSavedTextureReference(mat, spec.TexProp, tex);
+                    if (red.IsConstant) entry.FoldedSecondarySlots++;
+                    else entry.ReducedOrStrippedSecondarySlots++;
+                }
+                else if (!spec.IsColor && mat.HasProperty(spec.ColorOrFloatProp))
+                {
+                    float cur = mat.GetFloat(spec.ColorOrFloatProp);
+                    mat.SetFloat(spec.ColorOrFloatProp, cur * red.MeanRed);
+                    mat.SetTexture(spec.TexProp, null);
+                    PurgeSavedTextureReference(mat, spec.TexProp, tex);
+                    if (red.IsConstant) entry.FoldedSecondarySlots++;
+                    else entry.ReducedOrStrippedSecondarySlots++;
+                }
+            }
+        }
+
+        private static void ProcessNormalSlot(
+            Material mat,
+            string texProp,
+            string useProp,
+            string scaleProp,
+            TexZeroMaterialBakePlan plan,
+            HashSet<string> alreadyBakedProps,
+            TexZeroMaterialReportEntry entry,
+            List<string> notes)
+        {
+            if (alreadyBakedProps.Contains(texProp) || !mat.HasProperty(texProp)) return;
+            Texture2D bumpTex = mat.GetTexture(texProp) as Texture2D;
+            if (bumpTex == null) return;
+
+            bool shouldStrip =
+                plan.NormalPolicy == TexZeroNormalPolicy.StripToFlat ||
+                (plan.NormalPolicy == TexZeroNormalPolicy.BakeToPackedNormal && !alreadyBakedProps.Contains(texProp)) ||
+                (!IsFeatureActive(mat, useProp) && plan.NormalPolicy != TexZeroNormalPolicy.KeepTexture);
+
+            if (!shouldStrip) return;
+
+            if (!TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, scaleProp))
+            {
+                notes.Add($"Guard kept {texProp} (animated {useProp}/{scaleProp})");
+                return;
+            }
+
+            if (mat.HasProperty(useProp)) mat.SetFloat(useProp, 0f);
+            mat.SetTexture(texProp, null);
+            PurgeSavedTextureReference(mat, texProp, bumpTex);
+            entry.ReducedOrStrippedSecondarySlots++;
+        }
+
+        private static void ProcessEmissionSlot(
+            Material mat,
+            string texProp,
+            string useProp,
+            string colorProp,
+            TexZeroMaterialBakePlan plan,
+            HashSet<string> alreadyBakedProps,
+            float constantTol,
+            TexZeroMaterialReportEntry entry,
+            List<string> notes)
+        {
+            if (alreadyBakedProps.Contains(texProp) || !mat.HasProperty(texProp)) return;
+            if (plan.EmissionPolicy == TexZeroEmissionPolicy.KeepTexture) return;
+
+            Texture2D emiTex = mat.GetTexture(texProp) as Texture2D;
+            if (emiTex == null) return;
+
+            if (plan.EmissionPolicy == TexZeroEmissionPolicy.Strip || !IsFeatureActive(mat, useProp))
+            {
+                if (!TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, colorProp))
+                {
+                    notes.Add($"Guard blocked stripping {texProp}");
+                    return;
+                }
+                if (mat.HasProperty(useProp)) mat.SetFloat(useProp, 0f);
+                mat.SetTexture(texProp, null);
+                PurgeSavedTextureReference(mat, texProp, emiTex);
+                entry.ReducedOrStrippedSecondarySlots++;
+                return;
+            }
+
+            RgbaImage img = TexZeroTextureReader.ReadRgbaImage(emiTex, 64);
+            if (img == null) return;
+            SecondaryScalarReduction red = SecondarySlotEncoder.AnalyzeForReduction(img, constantTol);
+
+            bool allowReduce =
+                plan.EmissionPolicy == TexZeroEmissionPolicy.ReduceToScalar ||
+                (plan.EmissionPolicy == TexZeroEmissionPolicy.BakeToShader && !alreadyBakedProps.Contains(texProp));
+
+            if (!red.IsConstant && !allowReduce) return;
+
+            if (!TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, colorProp))
+            {
+                notes.Add($"Guard blocked folding {texProp} (animated {colorProp})");
+                return;
+            }
+
+            if (mat.HasProperty(colorProp))
+            {
+                Color cur = mat.GetColor(colorProp);
+                mat.SetColor(colorProp, new Color(
+                    cur.r * red.MeanColor.X, cur.g * red.MeanColor.Y, cur.b * red.MeanColor.Z, cur.a * red.MeanColor.W));
+            }
+            mat.SetTexture(texProp, null);
+            PurgeSavedTextureReference(mat, texProp, emiTex);
+            if (red.IsConstant) entry.FoldedSecondarySlots++;
+            else entry.ReducedOrStrippedSecondarySlots++;
+        }
+
+        private static void CleanupInactiveTextureSlots(Material mat, TexZeroMaterialBakePlan plan, TexZeroMaterialReportEntry entry)
+        {
+            if (plan.RespectGuard && plan.Guard != null && plan.Guard.HasMaterialSwap) return;
+            string[] props = mat.GetTexturePropertyNames();
+            for (int i = 0; i < props.Length; i++)
+            {
+                string prop = props[i];
+                Texture2D t = mat.GetTexture(prop) as Texture2D;
+                if (t == null) continue;
+
+                // Only detach if slot's parent feature is disabled and not animated
+                string toggle = InferFeatureToggleForSlot(prop);
+                if (!string.IsNullOrEmpty(toggle) && !IsFeatureActive(mat, toggle) &&
+                    TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, toggle, null))
+                {
+                    mat.SetTexture(prop, null);
+                    PurgeSavedTextureReference(mat, prop, t);
+                    entry.ReducedOrStrippedSecondarySlots++;
+                }
+            }
+        }
+
+        private static string InferFeatureToggleForSlot(string texProp)
+        {
+            if (texProp.StartsWith("_MatCap2nd", StringComparison.Ordinal)) return "_UseMatCap2nd";
+            if (texProp.StartsWith("_MatCap", StringComparison.Ordinal)) return "_UseMatCap";
+            if (texProp.StartsWith("_Emission2nd", StringComparison.Ordinal)) return "_UseEmission2nd";
+            if (texProp.StartsWith("_Emission", StringComparison.Ordinal)) return "_UseEmission";
+            if (texProp.StartsWith("_Bump2nd", StringComparison.Ordinal)) return "_UseBump2ndMap";
+            if (texProp.StartsWith("_Bump", StringComparison.Ordinal)) return "_UseBumpMap";
+            if (texProp.StartsWith("_RimShade", StringComparison.Ordinal)) return "_UseRimShade";
+            if (texProp.StartsWith("_Rim", StringComparison.Ordinal)) return "_UseRim";
+            if (texProp.StartsWith("_Backlight", StringComparison.Ordinal)) return "_UseBacklight";
+            if (texProp.StartsWith("_Shadow", StringComparison.Ordinal)) return "_UseShadow";
+            if (texProp == "_SmoothnessTex" || texProp == "_MetallicGlossMap" || texProp == "_ReflectionColorTex") return "_UseReflection";
+            if (texProp == "_AlphaMask") return "_AlphaMaskMode";
+            return null;
+        }
+
+        private static bool IsFeatureActive(Material mat, string toggleProp)
+        {
+            if (string.IsNullOrEmpty(toggleProp)) return true;
+            if (!mat.HasProperty(toggleProp)) return true;
+            return mat.GetFloat(toggleProp) > 0.5f;
+        }
+
+        private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroQualityPreset quality)
+        {
+            var sb = new StringBuilder(256);
+            sb.Append("v3b|").Append((int)plan.BakedMainKind)
+              .Append('|').Append(plan.MainTexHash ?? "none")
+              .Append('|').Append((int)quality)
+              .Append('|').Append(plan.PaletteBilinear ? "B" : "N")
+              .Append('|').Append(((uint)plan.ActiveFeatures).ToString("X8"))
+              .Append('|').Append(plan.MainUvCrop.ToHashTag());
+            for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
+            {
+                TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
+                sb.Append('|').Append(sp.PropertyName).Append(':').Append(sp.ContentHash).Append(':').Append(sp.TargetResolution);
+            }
+            return RgbaImage.ComputeShortSha256Hex(Encoding.UTF8.GetBytes(sb.ToString()));
+        }
+
         private static void WriteParameterBank(Material mat, Float4[] packed)
         {
             for (int i = 0; i < 64; i++)
@@ -380,54 +1177,6 @@ namespace KitWorks.TexZero.Editor
                 Float4 v = (packed != null && i < packed.Length) ? packed[i] : Float4.Zero;
                 mat.SetVector("_TZ_P" + i, new Vector4(v.X, v.Y, v.Z, v.W));
             }
-        }
-
-        private static int FoldConstantSecondaryTextures(Material mat, float maxError)
-        {
-            int folded = 0;
-            for (int i = 0; i < SecondarySlots.Length; i++)
-            {
-                SecondarySlotSpec spec = SecondarySlots[i];
-                if (!mat.HasProperty(spec.TexProp)) continue;
-                Texture2D tex = mat.GetTexture(spec.TexProp) as Texture2D;
-                if (tex == null) continue;
-
-                RgbaImage img = TexZeroTextureReader.ReadRgbaImage(tex, 64);
-                if (img == null) continue;
-
-                SolidColorResult solid = SolidColorEncoder.Encode(img, maxError);
-                if (!solid.WithinTolerance) continue;
-
-                if (spec.IsShadowColorTex)
-                {
-                    // _ShadowColorTex defaults to "black" (0,0,0,0) in lilToon. Only null directly if alpha is effectively 0.
-                    if (solid.Color.W < 0.01f)
-                    {
-                        mat.SetTexture(spec.TexProp, null);
-                        folded++;
-                    }
-                    continue;
-                }
-
-                if (spec.IsColor && mat.HasProperty(spec.ColorOrFloatProp))
-                {
-                    Color cur = mat.GetColor(spec.ColorOrFloatProp);
-                    Color mul = new Color(cur.r * solid.Color.X, cur.g * solid.Color.Y, cur.b * solid.Color.Z, cur.a * solid.Color.W);
-                    mat.SetColor(spec.ColorOrFloatProp, mul);
-                    mat.SetTexture(spec.TexProp, null);
-                    folded++;
-                }
-                else if (!spec.IsColor && mat.HasProperty(spec.ColorOrFloatProp))
-                {
-                    // Scalar mask uses R channel (or luminance if near-gray)
-                    float v = solid.Color.X;
-                    float cur = mat.GetFloat(spec.ColorOrFloatProp);
-                    mat.SetFloat(spec.ColorOrFloatProp, cur * v);
-                    mat.SetTexture(spec.TexProp, null);
-                    folded++;
-                }
-            }
-            return folded;
         }
 
         public static bool ResolvePaletteBilinear(TexZeroPaletteFilterMode pref, ImageAnalysisMetrics metrics)
@@ -445,11 +1194,7 @@ namespace KitWorks.TexZero.Editor
             if (outlineSharesMain && mat.HasProperty("_OutlineTex")) mat.SetTexture("_OutlineTex", null);
         }
 
-        /// <summary>
-        /// Purges orphaned m_SavedProperties.m_TexEnvs entries (e.g. lilToon's hidden _BaseMap/_BaseColorMap)
-        /// that still reference a detached Texture2D so Unity AssetBundles fully drop the texture.
-        /// </summary>
-        private static void PurgeSavedTextureReference(Material mat, Texture2D detachedTex)
+        private static void PurgeSavedTextureReference(Material mat, string detachedPropName, Texture2D detachedTex)
         {
             if (mat == null || detachedTex == null) return;
             using (var so = new SerializedObject(mat))
@@ -460,8 +1205,13 @@ namespace KitWorks.TexZero.Editor
                 for (int i = texEnvs.arraySize - 1; i >= 0; i--)
                 {
                     SerializedProperty elem = texEnvs.GetArrayElementAtIndex(i);
+                    string propName = elem.FindPropertyRelative("first")?.stringValue;
                     SerializedProperty texProp = elem.FindPropertyRelative("second.m_Texture");
-                    if (texProp != null && texProp.objectReferenceValue == detachedTex)
+                    // Only purge the exact detached slot OR orphaned properties not present on the active shader
+                    bool isTargetOrOrphan = string.IsNullOrEmpty(propName)
+                                         || string.Equals(propName, detachedPropName, StringComparison.Ordinal)
+                                         || !mat.HasProperty(propName);
+                    if (isTargetOrOrphan && texProp != null && texProp.objectReferenceValue == detachedTex)
                     {
                         texProp.objectReferenceValue = null;
                         changed = true;
@@ -601,16 +1351,13 @@ namespace KitWorks.TexZero.Editor
             }
 
             for (int sm = 0; sm < m.subMeshCount; sm++)
-            {
                 g.SubmeshTriangles.Add(m.GetTriangles(sm));
-            }
             return g;
         }
 
         private static Mesh ToUnityMesh(MeshGeometryData g, Mesh template)
         {
-            var m = new Mesh();
-            m.name = template.name + "_TexZeroVCol";
+            var m = new Mesh { name = template.name + "_TexZeroVCol" };
             int n = g.Positions.Count;
             if (n > 65535) m.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
 
@@ -660,9 +1407,7 @@ namespace KitWorks.TexZero.Editor
 
             m.subMeshCount = g.SubmeshTriangles.Count;
             for (int sm = 0; sm < g.SubmeshTriangles.Count; sm++)
-            {
                 m.SetTriangles(g.SubmeshTriangles[sm], sm);
-            }
 
             for (int bs = 0; bs < g.BlendShapes.Count; bs++)
             {

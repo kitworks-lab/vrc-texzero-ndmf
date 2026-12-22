@@ -91,7 +91,6 @@ namespace KitWorks.TexZero.Core
                 if (a > maxA) maxA = a;
                 if (a > 0.05f && a < 0.95f) hasMidAlpha = true;
 
-                // 4-bit per channel quantization for robust palette/color-count estimation
                 int qr = Math.Max(0, Math.Min(15, (int)Math.Round(r * 15f)));
                 int qg = Math.Max(0, Math.Min(15, (int)Math.Round(g * 15f)));
                 int qb = Math.Max(0, Math.Min(15, (int)Math.Round(b * 15f)));
@@ -99,7 +98,6 @@ namespace KitWorks.TexZero.Core
                 uniqueColors.Add((qa << 12) | (qr << 8) | (qg << 4) | qb);
             }
 
-            // Gradient / high-frequency energy
             double gradSum = 0.0;
             int sharpEdges = 0;
             int gradCount = 0;
@@ -161,58 +159,81 @@ namespace KitWorks.TexZero.Core
                 reason = "Near-constant color (std=" + m.StdDevRgb.ToString("F4") + ", maxDev=" + m.MaxAbsColorDeviation.ToString("F4") + ")";
                 estPsnr = 50.0;
             }
+            else if (m.HighFrequencyEnergy >= thresholds.KeepMinHighFreqEnergy)
+            {
+                chosen = TexZeroMode.KeepTexture;
+                reason = "Extreme high-frequency noise (HF=" + m.HighFrequencyEnergy.ToString("F4") + ") — preserve original texture";
+                estPsnr = 99.99;
+            }
             else if (m.QuantizedUniqueColors <= thresholds.PaletteMaxUniqueColors && m.SharpEdgeFraction >= thresholds.PaletteMinSharpEdgeFraction)
             {
-                if (thresholds.AllowPackedPaletteInAuto)
+                if (thresholds.AllowBlockShadersInAuto)
+                {
+                    chosen = TexZeroMode.BlockBC1Shader;
+                    reason = "Crisp graphic/logo (" + m.QuantizedUniqueColors + " colors, edges=" + (m.SharpEdgeFraction * 100f).ToString("F1") + "%) -> low-ALU 1-sample BlockBC1";
+                    estPsnr = 38.0;
+                }
+                else if (hasMesh && thresholds.AllowVertexColorInAuto)
+                {
+                    chosen = TexZeroMode.VertexColorBake;
+                    reason = "Limited palette with crisp edges (using VertexColorBake)";
+                    estPsnr = 28.0;
+                }
+                else if (thresholds.AllowPackedPaletteInAuto)
                 {
                     chosen = TexZeroMode.PackedPaletteShader;
                     reason = "Limited palette (" + m.QuantizedUniqueColors + " colors) with crisp edges (" + (m.SharpEdgeFraction * 100f).ToString("F1") + "%)";
                     estPsnr = 34.0;
                 }
-                else if (hasMesh && thresholds.AllowVertexColorInAuto)
-                {
-                    chosen = TexZeroMode.VertexColorBake;
-                    reason = "Limited palette with crisp edges (packed palette disabled; using VertexColorBake)";
-                    estPsnr = 28.0;
-                }
                 else
                 {
-                    chosen = TexZeroMode.TinyNeuralMLP;
-                    reason = "Limited palette with crisp edges (fallback to TinyNeuralMLP)";
+                    chosen = TexZeroMode.Parametric2DGS;
+                    reason = "Limited palette fallback to lightweight Parametric2DGS";
                     estPsnr = 26.0;
                 }
             }
             else if (m.HighFrequencyEnergy <= thresholds.SmoothMaxHighFreqEnergy)
             {
-                chosen = TexZeroMode.Parametric2DGS;
-                reason = "Smooth tonal distribution (HF=" + m.HighFrequencyEnergy.ToString("F4") + ")";
-                estPsnr = 35.0;
-            }
-            else if (m.HighFrequencyEnergy <= thresholds.MlpMaxHighFreqEnergy)
-            {
-                if (m.QuantizedUniqueColors <= 16 && hasMesh && thresholds.AllowVertexColorInAuto)
+                if (thresholds.AllowBlockShadersInAuto && m.SharpEdgeFraction >= 0.008f)
                 {
-                    chosen = TexZeroMode.VertexColorBake;
-                    reason = "Flat multi-region cel coloring (" + m.QuantizedUniqueColors + " colors) well suited to VertexColorBake";
-                    estPsnr = 30.0;
+                    chosen = TexZeroMode.BlockBC1Shader;
+                    reason = "Smooth texture with subtle detail seams (HF=" + m.HighFrequencyEnergy.ToString("F4") + ") -> BlockBC1";
+                    estPsnr = 39.0;
                 }
                 else
                 {
-                    chosen = TexZeroMode.TinyNeuralMLP;
-                    reason = "Moderate detail / cel-shaded gradient (HF=" + m.HighFrequencyEnergy.ToString("F4") + ")";
-                    estPsnr = 29.0;
+                    chosen = TexZeroMode.Parametric2DGS;
+                    reason = "Smooth tonal distribution (HF=" + m.HighFrequencyEnergy.ToString("F4") + ")";
+                    estPsnr = 35.0;
                 }
             }
-            else if (m.HighFrequencyEnergy >= thresholds.KeepMinHighFreqEnergy)
+            else if (thresholds.AllowBlockShadersInAuto)
             {
-                chosen = TexZeroMode.KeepTexture;
-                reason = "High-frequency fine detail (HF=" + m.HighFrequencyEnergy.ToString("F4") + ") — preserve original texture";
-                estPsnr = 99.99;
+                // Medium-to-high detail avatar textures (plaid sleeves, hair strands, costume, face) -> 512x512 1-sample VQ-BC1!
+                if (m.HighFrequencyEnergy >= 0.045f || m.SharpEdgeFraction >= 0.025f || m.SourceWidth >= 1024)
+                {
+                    chosen = TexZeroMode.VqBc1Shader;
+                    reason = "Detailed avatar texture (HF=" + m.HighFrequencyEnergy.ToString("F4") + ") -> 512px 1-sample VQ-BC1";
+                    estPsnr = 34.0;
+                }
+                else
+                {
+                    chosen = TexZeroMode.BlockBC1Shader;
+                    reason = "Moderate detail (HF=" + m.HighFrequencyEnergy.ToString("F4") + ") -> 256px 1-sample BlockBC1";
+                    estPsnr = 36.0;
+                }
+            }
+            else if (hasMesh && thresholds.AllowVertexColorInAuto && m.QuantizedUniqueColors <= 24)
+            {
+                chosen = TexZeroMode.VertexColorBake;
+                reason = "Flat multi-region cel coloring (" + m.QuantizedUniqueColors + " colors) -> VertexColorBake";
+                estPsnr = 30.0;
             }
             else
             {
-                chosen = thresholds.AllowPackedPaletteInAuto ? TexZeroMode.PackedPaletteShader : TexZeroMode.TinyNeuralMLP;
-                reason = "Structured mid-high detail (HF=" + m.HighFrequencyEnergy.ToString("F4") + ")";
+                // TinyNeuralMLP is intentionally excluded from Auto due to higher ALU cost (available for manual selection).
+                chosen = thresholds.AllowPackedPaletteInAuto ? TexZeroMode.PackedPaletteShader : TexZeroMode.Parametric2DGS;
+                reason = "Structured mid-high detail (HF=" + m.HighFrequencyEnergy.ToString("F4") + ") -> low-ALU " + chosen;
                 estPsnr = 27.0;
             }
 

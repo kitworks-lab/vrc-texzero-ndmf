@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Security.Cryptography;
 
 namespace KitWorks.TexZero.Core
@@ -11,7 +12,9 @@ namespace KitWorks.TexZero.Core
         Parametric2DGS = 3,
         TinyNeuralMLP = 4,
         VertexColorBake = 5,
-        PackedPaletteShader = 6
+        PackedPaletteShader = 6,
+        BlockBC1Shader = 7,
+        VqBc1Shader = 8
     }
 
     public enum TexZeroQualityPreset
@@ -31,8 +34,33 @@ namespace KitWorks.TexZero.Core
     public enum TexZeroOptimizationProfile
     {
         PracticalAuto = 0,
-        AggressiveZeroTex = 1,
-        Custom = 2
+        ExtremeZeroTex = 1,
+        Custom = 2,
+        HighCompression = 3
+    }
+
+    public enum TexZeroSecondaryMaskPolicy
+    {
+        KeepTexture = 0,
+        FoldConstantOnly = 1,
+        ReduceToScalar = 2,
+        BakeToShader = 3
+    }
+
+    public enum TexZeroEmissionPolicy
+    {
+        KeepTexture = 0,
+        FoldConstantOnly = 1,
+        ReduceToScalar = 2,
+        BakeToShader = 3,
+        Strip = 4
+    }
+
+    public enum TexZeroNormalPolicy
+    {
+        KeepTexture = 0,
+        StripToFlat = 1,
+        BakeToPackedNormal = 2
     }
 
     public enum TextureMemoryFormat
@@ -98,6 +126,105 @@ namespace KitWorks.TexZero.Core
     }
 
     /// <summary>
+    /// Normalized [0,1]x[0,1] Active-UV bounding rectangle used to eliminate unused UV atlas margins
+    /// and boost effective texel density in runtime block shaders.
+    /// </summary>
+    public readonly struct UvCropRect
+    {
+        public readonly float UMin;
+        public readonly float VMin;
+        public readonly float UMax;
+        public readonly float VMax;
+
+        public UvCropRect(float uMin, float vMin, float uMax, float vMax)
+        {
+            UMin = uMin;
+            VMin = vMin;
+            UMax = uMax;
+            VMax = vMax;
+        }
+
+        public static UvCropRect Full => new UvCropRect(0f, 0f, 1f, 1f);
+
+        public float Width => Math.Max(1e-4f, UMax - UMin);
+        public float Height => Math.Max(1e-4f, VMax - VMin);
+        public float AreaFraction => Width * Height;
+        public bool IsCropped => UMin > 0.001f || VMin > 0.001f || UMax < 0.999f || VMax < 0.999f;
+
+        /// <summary>
+        /// Shader remap parameters: (uMin, vMin, 1/width, 1/height).
+        /// </summary>
+        public Float4 ToShaderRemapVector()
+        {
+            return new Float4(UMin, VMin, 1f / Width, 1f / Height);
+        }
+
+        public Float2 RemapUv(float u, float v)
+        {
+            if (!IsCropped)
+            {
+                return new Float2(u - (float)Math.Floor(u), v - (float)Math.Floor(v));
+            }
+            float wu = u - (float)Math.Floor(u);
+            float wv = v - (float)Math.Floor(v);
+            float ru = (wu - UMin) / Width;
+            float rv = (wv - VMin) / Height;
+            if (ru < 0f) ru = 0f; else if (ru > 1f) ru = 1f;
+            if (rv < 0f) rv = 0f; else if (rv > 1f) rv = 1f;
+            return new Float2(ru, rv);
+        }
+
+        public string ToHashTag()
+        {
+            if (!IsCropped) return "full";
+            int a = (int)Math.Round(UMin * 1000f);
+            int b = (int)Math.Round(VMin * 1000f);
+            int c = (int)Math.Round(UMax * 1000f);
+            int d = (int)Math.Round(VMax * 1000f);
+            return $"{a}_{b}_{c}_{d}";
+        }
+
+        /// <summary>
+        /// Computes a safe Active-UV crop rect from submesh UVs.
+        /// Automatically disables cropping if UVs wrap/tile outside [0,1] or if savings are negligible (&gt; 85% area).
+        /// </summary>
+        public static UvCropRect ComputeFromUvs(IReadOnlyList<Float2> uvs, int targetResolution = 256, float maxAreaFraction = 0.85f)
+        {
+            if (uvs == null || uvs.Count == 0) return Full;
+
+            float minU = float.MaxValue, maxU = float.MinValue;
+            float minV = float.MaxValue, maxV = float.MinValue;
+
+            for (int i = 0; i < uvs.Count; i++)
+            {
+                float u = uvs[i].X;
+                float v = uvs[i].Y;
+                if (float.IsNaN(u) || float.IsNaN(v) || float.IsInfinity(u) || float.IsInfinity(v))
+                    return Full;
+                // Wrapping / UDIM UVs cannot be safely cropped
+                if (u < -0.02f || u > 1.02f || v < -0.02f || v > 1.02f)
+                    return Full;
+                if (u < minU) minU = u;
+                if (u > maxU) maxU = u;
+                if (v < minV) minV = v;
+                if (v > maxV) maxV = v;
+            }
+
+            if (minU >= maxU || minV >= maxV) return Full;
+
+            float pad = Math.Max(0.008f, 2f / Math.Max(32, targetResolution));
+            minU = Math.Max(0f, minU - pad);
+            minV = Math.Max(0f, minV - pad);
+            maxU = Math.Min(1f, maxU + pad);
+            maxV = Math.Min(1f, maxV + pad);
+
+            if (maxU - minU < 0.05f || maxV - minV < 0.05f) return Full;
+            var rect = new UvCropRect(minU, minV, maxU, maxV);
+            return rect.AreaFraction <= maxAreaFraction ? rect : Full;
+        }
+    }
+
+    /// <summary>
     /// Engine-independent RGBA image stored in perceptual sRGB [0, 1].
     /// Row-major bottom-to-top (y = 0 corresponds to UV v = 0), matching Unity Texture2D.GetPixels().
     /// </summary>
@@ -146,7 +273,6 @@ namespace KitWorks.TexZero.Core
 
         public Float4 SampleBilinear(float u, float v)
         {
-            // Wrap repeat UV to [0, 1)
             u = u - (float)Math.Floor(u);
             v = v - (float)Math.Floor(v);
 
@@ -235,9 +361,26 @@ namespace KitWorks.TexZero.Core
             return dst;
         }
 
+        public RgbaImage CropAndResizeBilinear(UvCropRect crop, int newWidth, int newHeight)
+        {
+            if (!crop.IsCropped) return ResizeBilinear(newWidth, newHeight);
+            var dst = new RgbaImage(newWidth, newHeight);
+            float uMin = crop.UMin, vMin = crop.VMin;
+            float cw = crop.Width, ch = crop.Height;
+            for (int y = 0; y < newHeight; y++)
+            {
+                float v = vMin + ((y + 0.5f) / newHeight) * ch;
+                for (int x = 0; x < newWidth; x++)
+                {
+                    float u = uMin + ((x + 0.5f) / newWidth) * cw;
+                    dst.SetPixel(x, y, SampleBilinearClamped(u, v));
+                }
+            }
+            return dst;
+        }
+
         public string ComputeContentHashHex()
         {
-            // Hash on a canonical 64x64 quantized grid for fast deterministic caching.
             RgbaImage small = (Width <= 64 && Height <= 64) ? this : ResizeBilinear(64, 64);
             var bytes = new byte[8 + small.Width * small.Height * 4];
             bytes[0] = (byte)(Width & 0xFF);
@@ -254,6 +397,11 @@ namespace KitWorks.TexZero.Core
                 else if (v > 1f) v = 1f;
                 bytes[offset + i] = (byte)Math.Round(v * 255f);
             }
+            return ComputeShortSha256Hex(bytes);
+        }
+
+        public static string ComputeShortSha256Hex(byte[] bytes)
+        {
             using (var sha = SHA256.Create())
             {
                 byte[] hash = sha.ComputeHash(bytes);
@@ -333,6 +481,7 @@ namespace KitWorks.TexZero.Core
         public float MlpMaxHighFreqEnergy = 0.095f;
         public float KeepMinHighFreqEnergy = 0.135f;
         public bool AllowPackedPaletteInAuto = true;
+        public bool AllowBlockShadersInAuto = true;
         public bool AllowVertexColorInAuto = true;
     }
 
@@ -348,6 +497,15 @@ namespace KitWorks.TexZero.Core
         public int PaletteResolution;
         public int PaletteColors;
         public int PaletteMaxConstantBytes;
+
+        // High-Fidelity SM5.0 Block Shaders (empirically verified 0 err/0 warn up to 60 KB = 3840 uint4)
+        public int BlockBc1Resolution;
+        public int VqBc1Resolution;
+        public int VqBc1DictSize;
+        public int ShaderMaxConstantBytes;
+        public int SecondaryMaskResolution;
+        public int SecondaryEmissionResolution;
+        public int SecondaryNormalResolution;
 
         public static TexZeroPresetSettings ForPreset(TexZeroQualityPreset preset)
         {
@@ -365,7 +523,14 @@ namespace KitWorks.TexZero.Core
                         VertexColorErrorThreshold = 0.08f,
                         PaletteResolution = 32,
                         PaletteColors = 16,
-                        PaletteMaxConstantBytes = 16384
+                        PaletteMaxConstantBytes = 16384,
+                        BlockBc1Resolution = 128,
+                        VqBc1Resolution = 256,
+                        VqBc1DictSize = 512,
+                        ShaderMaxConstantBytes = 40960,
+                        SecondaryMaskResolution = 64,
+                        SecondaryEmissionResolution = 64,
+                        SecondaryNormalResolution = 48
                     };
                 case TexZeroQualityPreset.High:
                     return new TexZeroPresetSettings
@@ -379,7 +544,14 @@ namespace KitWorks.TexZero.Core
                         VertexColorErrorThreshold = 0.03f,
                         PaletteResolution = 64,
                         PaletteColors = 64,
-                        PaletteMaxConstantBytes = 32768
+                        PaletteMaxConstantBytes = 32768,
+                        BlockBc1Resolution = 256,
+                        VqBc1Resolution = 512,
+                        VqBc1DictSize = 2048,
+                        ShaderMaxConstantBytes = 61440,
+                        SecondaryMaskResolution = 128,
+                        SecondaryEmissionResolution = 128,
+                        SecondaryNormalResolution = 96
                     };
                 case TexZeroQualityPreset.Balanced:
                 default:
@@ -394,7 +566,14 @@ namespace KitWorks.TexZero.Core
                         VertexColorErrorThreshold = 0.05f,
                         PaletteResolution = 64,
                         PaletteColors = 32,
-                        PaletteMaxConstantBytes = 24576
+                        PaletteMaxConstantBytes = 24576,
+                        BlockBc1Resolution = 256,
+                        VqBc1Resolution = 512,
+                        VqBc1DictSize = 1024,
+                        ShaderMaxConstantBytes = 61440,
+                        SecondaryMaskResolution = 96,
+                        SecondaryEmissionResolution = 128,
+                        SecondaryNormalResolution = 64
                     };
             }
         }

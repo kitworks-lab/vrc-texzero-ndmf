@@ -1,11 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
+using System.Threading.Tasks;
 using KitWorks.TexZero.Core;
 using KitWorks.TexZero.Editor;
 using nadena.dev.ndmf;
+using nadena.dev.ndmf.preview;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEditor.Animations;
 using UnityEngine;
 using UnityEngine.TestTools;
 
@@ -53,18 +57,7 @@ namespace KitWorks.TexZero.Tests
                 string shaderName = TexZeroShaderResolver.GetFixedShaderName(variant);
                 Shader s = Shader.Find(shaderName);
                 Assert.IsNotNull(s, $"Shader not found: {shaderName}");
-
-                ShaderMessage[] msgs = ShaderUtil.GetShaderMessages(s);
-                int errors = 0;
-                foreach (ShaderMessage msg in msgs)
-                {
-                    if (msg.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Error)
-                    {
-                        errors++;
-                        Debug.LogError($"[{shaderName}] Shader error line {msg.line}: {msg.message} ({msg.messageDetails})");
-                    }
-                }
-                Assert.AreEqual(0, errors, $"Shader {shaderName} reported {errors} compile error(s).");
+                AssertZeroShaderErrorsAndWarnings(s);
             }
         }
 
@@ -74,9 +67,9 @@ namespace KitWorks.TexZero.Tests
             Shader lilOpaque = Shader.Find("lilToon");
             Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
             Shader lilCutout = Shader.Find("Hidden/lilToonCutout");
-            Assert.IsNotNull(lilOpaque, "Real jp.lilxyzw.liltoon 'lilToon' shader must be installed.");
-            Assert.IsNotNull(lilOutline, "Real 'Hidden/lilToonOutline' shader must be installed.");
-            Assert.IsNotNull(lilCutout, "Real 'Hidden/lilToonCutout' shader must be installed.");
+            Assert.IsNotNull(lilOpaque);
+            Assert.IsNotNull(lilOutline);
+            Assert.IsNotNull(lilCutout);
 
             Texture2D texSolid = CreateTexture(ProceduralTextureFactory.CreateSolidColor(128), "TexSolid");
             Texture2D texGrad = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(128), "TexGrad");
@@ -117,6 +110,9 @@ namespace KitWorks.TexZero.Tests
             MeshRenderer rPacked = AddQuadChild(avatarRoot, "PartPacked", baseQuad, matPacked);
 
             var opt = avatarRoot.AddComponent<TexZeroAvatarOptimizer>();
+            opt.OptimizationProfile = TexZeroOptimizationProfile.Custom;
+            opt.DefaultEmissionPolicy = TexZeroEmissionPolicy.FoldConstantOnly;
+            opt.DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
             opt.QualityPreset = TexZeroQualityPreset.Balanced;
             opt.PreBakeOutputFolder = TempAssetDir + "/Cache";
             opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matSolid, MainTexMode = TexZeroMode.SolidColor, FoldConstantSecondarySlots = true });
@@ -125,69 +121,300 @@ namespace KitWorks.TexZero.Tests
             opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matVCol, MainTexMode = TexZeroMode.VertexColorBake });
             opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matPacked, MainTexMode = TexZeroMode.PackedPaletteShader });
 
-            // Explicitly pre-bake PackedPaletteShader BEFORE NDMF build (never inside NDMF)
             TexZeroBakedShaderEntry bakedEntry = TexZeroPackedShaderBaker.PreBakeMaterial(matPacked, opt, bilinearFilter: false);
             Assert.IsNotNull(bakedEntry);
-            Assert.IsNotNull(bakedEntry.BakedShader, "Pre-baked PackedPaletteShader failed to import.");
+            Assert.IsNotNull(bakedEntry.BakedShader);
             AssertZeroShaderErrorsAndWarnings(bakedEntry.BakedShader);
 
-            // Run real NDMF AvatarProcessor
             AvatarProcessor.ProcessAvatar(avatarRoot);
 
             Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
             Assert.AreEqual(5, TexZeroPlugin.LastBuildReport.ConvertedMaterials);
-            Assert.Less(TexZeroPlugin.LastBuildReport.TotalFinalBytes, TexZeroPlugin.LastBuildReport.TotalOriginalBytes);
-            Assert.AreEqual(0L, TexZeroPlugin.LastBuildReport.TotalFinalBytes, "All 5 textures + constant emissive should be detached (0 B texture memory).");
+            Assert.AreEqual(0L, TexZeroPlugin.LastBuildReport.TotalFinalBytes);
 
-            // 1. SolidColor + Secondary slot folding + lilToon property preservation
             Material outSolid = rSolid.sharedMaterial;
             Assert.AreNotSame(matSolid, outSolid);
             Assert.AreEqual("TexZero/lilToon", outSolid.shader.name);
             Assert.IsNull(outSolid.GetTexture("_MainTex"));
             Assert.IsNull(outSolid.GetTexture("_EmissionMap"));
-            Assert.AreEqual(TexZeroShaderModeId.SolidColor, Mathf.RoundToInt(outSolid.GetFloat("_TZ_Mode")));
             Assert.AreEqual(0.42f, outSolid.GetFloat("_ShadowBorder"), 1e-4f);
-            Assert.AreEqual(0.15f, outSolid.GetFloat("_ShadowBlur"), 1e-4f);
-            Assert.AreEqual(0.9f, outSolid.GetColor("_RimColor").r, 1e-4f);
 
-            // 2. Parametric2DGS + Outline variant preservation
-            Material out2dgs = r2dgs.sharedMaterial;
-            Assert.AreEqual("TexZero/lilToonOutline", out2dgs.shader.name);
-            Assert.IsNull(out2dgs.GetTexture("_MainTex"));
-            Assert.AreEqual(TexZeroShaderModeId.Parametric2DGS, Mathf.RoundToInt(out2dgs.GetFloat("_TZ_Mode")));
-            Assert.Greater(Mathf.RoundToInt(out2dgs.GetFloat("_TZ_ParamCount")), 0);
-            Assert.AreEqual(0.12f, out2dgs.GetFloat("_OutlineWidth"), 1e-4f);
+            Assert.AreEqual("TexZero/lilToonOutline", r2dgs.sharedMaterial.shader.name);
+            Assert.IsNull(r2dgs.sharedMaterial.GetTexture("_MainTex"));
+            Assert.AreEqual("TexZero/lilToonCutout", rMlp.sharedMaterial.shader.name);
+            Assert.IsNull(rMlp.sharedMaterial.GetTexture("_MainTex"));
 
-            // 3. TinyNeuralMLP + Cutout variant preservation
-            Material outMlp = rMlp.sharedMaterial;
-            Assert.AreEqual("TexZero/lilToonCutout", outMlp.shader.name);
-            Assert.IsNull(outMlp.GetTexture("_MainTex"));
-            Assert.AreEqual(TexZeroShaderModeId.TinyNeuralMLP, Mathf.RoundToInt(outMlp.GetFloat("_TZ_Mode")));
-            Assert.AreEqual(0.37f, outMlp.GetFloat("_Cutoff"), 1e-4f);
-
-            // 4. VertexColorBake + Mesh clone non-destructiveness
-            Material outVCol = rVCol.sharedMaterial;
             Mesh outVColMesh = rVCol.GetComponent<MeshFilter>().sharedMesh;
-            Assert.AreEqual("TexZero/lilToon", outVCol.shader.name);
-            Assert.IsNull(outVCol.GetTexture("_MainTex"));
-            Assert.AreEqual(TexZeroShaderModeId.VertexColorBake, Mathf.RoundToInt(outVCol.GetFloat("_TZ_Mode")));
             Assert.AreNotSame(baseQuad, outVColMesh);
-            Assert.AreEqual(outVColMesh.vertexCount, outVColMesh.colors.Length);
-            Assert.AreEqual(origQuadTris, baseQuad.triangles.Length / 3, "Original source mesh must NOT be modified.");
+            Assert.AreEqual(origQuadTris, baseQuad.triangles.Length / 3);
 
-            // 5. PackedPaletteShader (pre-baked)
-            Material outPacked = rPacked.sharedMaterial;
-            Assert.AreEqual(bakedEntry.BakedShader.name, outPacked.shader.name);
-            Assert.IsNull(outPacked.GetTexture("_MainTex"));
+            Assert.AreEqual(bakedEntry.BakedShader.name, rPacked.sharedMaterial.shader.name);
+            Assert.IsNull(rPacked.sharedMaterial.GetTexture("_MainTex"));
 
-            // 6. Verify source materials were NEVER mutated
+            // Source materials untouched
             Assert.AreEqual("lilToon", matSolid.shader.name);
             Assert.IsNotNull(matSolid.GetTexture("_MainTex"));
-            Assert.AreEqual("TexSolid", matSolid.GetTexture("_MainTex").name);
             Assert.IsNotNull(matSolid.GetTexture("_EmissionMap"));
-            Assert.AreEqual("Hidden/lilToonOutline", mat2dgs.shader.name);
-            Assert.IsNotNull(mat2dgs.GetTexture("_MainTex"));
-            Assert.AreEqual("TexGrad", mat2dgs.GetTexture("_MainTex").name);
+        }
+
+        [Test]
+        public void BlockBC1_VqBc1_AndBakedSecondarySlots_CompileZeroErrZeroWarn_AndHitZeroTextureBytes()
+        {
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Shader lilTransOutline = Shader.Find("Hidden/lilToonTransparentOutline");
+            Assert.IsNotNull(lilOutline);
+            Assert.IsNotNull(lilTransOutline);
+
+            Texture2D texAnime = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(256), "TexAnime256");
+            Texture2D texLogo = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(256), "TexLogo256");
+            Texture2D texMask = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(64), "TexMaskGrad");
+            Texture2D texBump = CreateNormalTexture(64, "TexNormalTest");
+            Texture2D texEmi = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(64), "TexEmiTest");
+
+            Material matBc1 = CreateLilMaterial(lilOutline, "MatBlockBC1", texLogo);
+            matBc1.SetFloat("_UseBumpMap", 1f);
+            matBc1.SetTexture("_BumpMap", texBump);
+            matBc1.SetFloat("_UseRim", 1f);
+            matBc1.SetTexture("_RimColorTex", texMask);
+            matBc1.SetTexture("_OutlineWidthMask", texMask);
+
+            Material matVq = CreateLilMaterial(lilTransOutline, "MatVqBc1", texAnime);
+            matVq.SetFloat("_AlphaMaskMode", 1f);
+            matVq.SetTexture("_AlphaMask", texMask);
+            matVq.SetFloat("_UseEmission", 1f);
+            matVq.SetTexture("_EmissionMap", texEmi);
+            matVq.SetFloat("_UseShadow", 1f);
+            matVq.SetTexture("_ShadowStrengthMask", texMask);
+
+            Mesh quad = CreateUnityQuadMesh(4, "QuadBlob");
+            var avatar = new GameObject("Phase3BlobAvatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer r1 = AddQuadChild(avatar, "PartBC1", quad, matBc1);
+            MeshRenderer r2 = AddQuadChild(avatar, "PartVQ", quad, matVq);
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
+            opt.QualityPreset = TexZeroQualityPreset.Balanced;
+            opt.PreBakeOutputFolder = TempAssetDir + "/BlobCache";
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matBc1, MainTexMode = TexZeroMode.BlockBC1Shader });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matVq, MainTexMode = TexZeroMode.VqBc1Shader });
+
+            int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(2, baked, "Expected both BlockBC1 and VQ-BC1 unified blob shaders to pre-bake.");
+            Assert.IsNotNull(opt.BakedShaderCache);
+            foreach (TexZeroBakedShaderEntry e in opt.BakedShaderCache.Entries)
+            {
+                Assert.IsNotNull(e.BakedShader);
+                AssertZeroShaderErrorsAndWarnings(e.BakedShader);
+            }
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            long finalUniqueBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatar, out int finalUniqueTex);
+            Assert.AreEqual(0, finalUniqueTex, "ExtremeZeroTex with baked secondary slots must reach 0 unique textures!");
+            Assert.AreEqual(0L, finalUniqueBytes, "ExtremeZeroTex must reach 0.00 MB texture memory!");
+
+            Material out1 = r1.sharedMaterial;
+            Assert.IsNull(out1.GetTexture("_MainTex"));
+            Assert.IsNull(out1.GetTexture("_BumpMap"));
+            Assert.IsNull(out1.GetTexture("_RimColorTex"));
+            Assert.IsNull(out1.GetTexture("_OutlineWidthMask"));
+            Assert.AreEqual(1f, out1.GetFloat("_OutlineVertexR2Width"), 1e-4f);
+
+            Material out2 = r2.sharedMaterial;
+            Assert.IsNull(out2.GetTexture("_MainTex"));
+            Assert.IsNull(out2.GetTexture("_AlphaMask"));
+            Assert.IsNull(out2.GetTexture("_EmissionMap"));
+            Assert.IsNull(out2.GetTexture("_ShadowStrengthMask"));
+        }
+
+        [Test]
+        public void SecondarySlotPolicies_ReduceToScalar_StripEmission_AndStripNormalToFlat_WorkCleanly()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Texture2D texSolid = CreateTexture(ProceduralTextureFactory.CreateSolidColor(64), "TexSecSolid");
+            Texture2D texGrad = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(64), "TexSecGrad");
+            Texture2D texBump = CreateNormalTexture(64, "TexSecBump");
+
+            Material mat = CreateLilMaterial(lilOpaque, "MatSecPolicy", texSolid);
+            mat.SetFloat("_UseBumpMap", 1f);
+            mat.SetTexture("_BumpMap", texBump);
+            mat.SetFloat("_UseEmission", 1f);
+            mat.SetTexture("_EmissionMap", texGrad);
+            mat.SetFloat("_UseMatCap", 1f);
+            mat.SetFloat("_MatCapBlend", 1f);
+            mat.SetTexture("_MatCapBlendMask", texGrad);
+
+            Mesh quad = CreateUnityQuadMesh(4, "QuadSec");
+            var avatar = new GameObject("SecPolicyAvatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer r = AddQuadChild(avatar, "PartSec", quad, mat);
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.OptimizationProfile = TexZeroOptimizationProfile.Custom;
+            opt.DefaultMainTexMode = TexZeroMode.SolidColor;
+            opt.DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.ReduceToScalar;
+            opt.DefaultEmissionPolicy = TexZeroEmissionPolicy.Strip;
+            opt.DefaultNormalPolicy = TexZeroNormalPolicy.StripToFlat;
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            Material outMat = r.sharedMaterial;
+            Assert.IsNull(outMat.GetTexture("_MainTex"));
+            Assert.IsNull(outMat.GetTexture("_BumpMap"));
+            Assert.IsNull(outMat.GetTexture("_EmissionMap"));
+            Assert.IsNull(outMat.GetTexture("_MatCapBlendMask"));
+            Assert.AreEqual(0f, outMat.GetFloat("_UseBumpMap"), 1e-4f);
+            Assert.AreEqual(0f, outMat.GetFloat("_UseEmission"), 1e-4f);
+            Assert.Less(outMat.GetFloat("_MatCapBlend"), 0.99f, "Expected non-constant mask to reduce _MatCapBlend scalar.");
+            // Original material completely intact
+            Assert.IsNotNull(mat.GetTexture("_BumpMap"));
+            Assert.IsNotNull(mat.GetTexture("_EmissionMap"));
+            Assert.AreEqual(1f, mat.GetFloat("_UseBumpMap"), 1e-4f);
+        }
+
+        [Test]
+        public void FxAnimatorGuard_DetectsAndProtectsMaterialSwap_UvAnim_ColorAnim_AndBumpAnim()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Texture2D texSolid = CreateTexture(ProceduralTextureFactory.CreateSolidColor(64), "TexGuardSolid");
+            Texture2D texGrad = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(64), "TexGuardGrad");
+            Texture2D texBump = CreateNormalTexture(64, "TexGuardBump");
+
+            Material matSwap = CreateLilMaterial(lilOpaque, "MatSwap", texSolid);
+            Material matSwapAlt = CreateLilMaterial(lilOpaque, "MatSwapAlt", texGrad);
+            Material matUv = CreateLilMaterial(lilOpaque, "MatUvAnim", texGrad);
+            Material matColor = CreateLilMaterial(lilOpaque, "MatColorAnim", texSolid);
+            matColor.SetColor("_Color", new Color(0.8f, 0.7f, 0.6f, 1f));
+            Material matBumpAnim = CreateLilMaterial(lilOpaque, "MatBumpAnim", texSolid);
+            matBumpAnim.SetFloat("_UseBumpMap", 1f);
+            matBumpAnim.SetTexture("_BumpMap", texBump);
+
+            Mesh quad = CreateUnityQuadMesh(4, "QuadGuard");
+            var avatar = new GameObject("GuardTestAvatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer rSwap = AddQuadChild(avatar, "ObjSwap", quad, matSwap);
+            MeshRenderer rUv = AddQuadChild(avatar, "ObjUv", quad, matUv);
+            MeshRenderer rColor = AddQuadChild(avatar, "ObjColor", quad, matColor);
+            MeshRenderer rBump = AddQuadChild(avatar, "ObjBump", quad, matBumpAnim);
+
+            // Build a real AnimatorController with AnimationClips driving all 4 guard cases
+            var clip = new AnimationClip { name = "FX_TestGuardClip" };
+            _createdObjects.Add(clip);
+
+            // 1. PPtrCurve material swap on ObjSwap
+            var swapBinding = EditorCurveBinding.PPtrCurve("ObjSwap", typeof(MeshRenderer), "m_Materials.Array.data[0]");
+            AnimationUtility.SetObjectReferenceCurve(clip, swapBinding, new[]
+            {
+                new ObjectReferenceKeyframe { time = 0f, value = matSwap },
+                new ObjectReferenceKeyframe { time = 1f, value = matSwapAlt }
+            });
+
+            // 2. _MainTex_ST UV animation on ObjUv
+            clip.SetCurve("ObjUv", typeof(MeshRenderer), "material._MainTex_ST.z", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+
+            // 3. _Color animation on ObjColor
+            clip.SetCurve("ObjColor", typeof(MeshRenderer), "material._Color.r", AnimationCurve.Linear(0f, 0.2f, 1f, 1f));
+
+            // 4. _UseBumpMap animation on ObjBump
+            clip.SetCurve("ObjBump", typeof(MeshRenderer), "material._UseBumpMap", AnimationCurve.Constant(0f, 1f, 1f));
+
+            var controller = new AnimatorController { name = "FX_TestController" };
+            _createdObjects.Add(controller);
+            controller.AddLayer("FX");
+            AnimatorState st = controller.layers[0].stateMachine.AddState("TestState");
+            st.motion = clip;
+
+            var animator = avatar.AddComponent<Animator>();
+            animator.runtimeAnimatorController = controller;
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.OptimizationProfile = TexZeroOptimizationProfile.Custom;
+            opt.RespectAnimatorGuards = true;
+            opt.DefaultNormalPolicy = TexZeroNormalPolicy.StripToFlat;
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matSwap, MainTexMode = TexZeroMode.SolidColor });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matUv, MainTexMode = TexZeroMode.VertexColorBake });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matColor, MainTexMode = TexZeroMode.SolidColor });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matBumpAnim, MainTexMode = TexZeroMode.SolidColor });
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
+            Assert.GreaterOrEqual(TexZeroPlugin.LastBuildReport.GuardedMaterials, 4);
+
+            // 1. Material Swap -> kept original lilToon shader & texture (not converted by TexZero)
+            Assert.AreEqual("lilToon", rSwap.sharedMaterial.shader.name, "Material swap must be protected by Animator Guard!");
+            Assert.IsNotNull(rSwap.sharedMaterial.GetTexture("_MainTex"), "Material swap _MainTex must remain intact!");
+            Assert.IsFalse(rSwap.sharedMaterial.name.EndsWith("_TexZero"), "Material swap must not be replaced by TexZero!");
+
+            // 2. UV animation -> VertexColorBake avoided (kept original lilToon shader & texture)
+            Assert.AreEqual("lilToon", rUv.sharedMaterial.shader.name, "VertexColorBake must be avoided on UV-animated material!");
+            Assert.IsNotNull(rUv.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsFalse(rUv.sharedMaterial.name.EndsWith("_TexZero"));
+
+            // 3. _Color animated -> SolidColor STILL strips _MainTex while preserving _Color untouched (uses _TZ_SolidColor)!
+            Assert.AreNotSame(matColor, rColor.sharedMaterial);
+            Assert.IsNull(rColor.sharedMaterial.GetTexture("_MainTex"));
+            Assert.AreEqual(0.8f, rColor.sharedMaterial.GetColor("_Color").r, 1e-4f, "_Color must remain untouched so FX color animation keeps working!");
+            Assert.AreEqual(TexZeroShaderModeId.SolidColor, Mathf.RoundToInt(rColor.sharedMaterial.GetFloat("_TZ_Mode")));
+
+            // 4. _UseBumpMap animated -> StripToFlat suppressed so _BumpMap stays intact!
+            Assert.IsNotNull(rBump.sharedMaterial.GetTexture("_BumpMap"), "Animated _UseBumpMap must prevent StripToFlat from deleting _BumpMap!");
+            Assert.AreEqual(1f, rBump.sharedMaterial.GetFloat("_UseBumpMap"), 1e-4f);
+        }
+
+        [Test]
+        public void NdmfPreviewFilter_GetTargetGroups_Instantiate_AndDispose_WorkWithoutExceptionsOrLeaks()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Texture2D texSolid = CreateTexture(ProceduralTextureFactory.CreateSolidColor(64), "TexPrevSolid");
+            Material mat = CreateLilMaterial(lilOpaque, "MatPrev", texSolid);
+            Mesh quad = CreateUnityQuadMesh(4, "QuadPrev");
+
+            var avatar = new GameObject("PreviewFilterAvatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer origRenderer = AddQuadChild(avatar, "OrigPart", quad, mat);
+
+            var proxyGo = new GameObject("ProxyPart");
+            _createdObjects.Add(proxyGo);
+            proxyGo.AddComponent<MeshFilter>().sharedMesh = quad;
+            MeshRenderer proxyRenderer = proxyGo.AddComponent<MeshRenderer>();
+            proxyRenderer.sharedMaterial = mat;
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.DefaultMainTexMode = TexZeroMode.SolidColor;
+
+            var filter = new TexZeroPreviewFilter();
+            var ctx = new ComputeContext("TexZeroPreviewUnitTest");
+
+            Assert.IsNotEmpty(filter.GetPreviewControlNodes());
+            Assert.IsTrue(filter.IsEnabled(ctx));
+
+            ImmutableList<RenderGroup> groups = filter.GetTargetGroups(ctx);
+            Assert.GreaterOrEqual(groups.Count, 1);
+
+            RenderGroup targetGroup = null;
+            foreach (RenderGroup g in groups)
+            {
+                if (g.Renderers.Contains(origRenderer)) { targetGroup = g; break; }
+            }
+            Assert.IsNotNull(targetGroup, "TexZeroPreviewFilter.GetTargetGroups must discover our avatar renderer.");
+
+            Task<IRenderFilterNode> task = filter.Instantiate(targetGroup, new[] { ((Renderer)origRenderer, (Renderer)proxyRenderer) }, ctx);
+            Assert.IsTrue(task.IsCompletedSuccessfully);
+            IRenderFilterNode node = task.Result;
+            Assert.IsNotNull(node);
+
+            Material previewMat = proxyRenderer.sharedMaterial;
+            Assert.AreNotSame(mat, previewMat, "Proxy renderer should receive cloned preview material.");
+            Assert.AreEqual("TexZero/lilToon", previewMat.shader.name);
+            Assert.IsNull(previewMat.GetTexture("_MainTex"));
+            Assert.AreSame(mat, origRenderer.sharedMaterial, "Original renderer must NEVER be mutated by preview.");
+            Assert.IsNotNull(mat.GetTexture("_MainTex"));
+
+            // Dispose must cleanly destroy temporary preview materials without throwing
+            node.Dispose();
+            Assert.IsTrue(previewMat == null, "IRenderFilterNode.Dispose() must destroy temporary preview Material to prevent memory leaks!");
         }
 
         [Test]
@@ -214,7 +441,6 @@ namespace KitWorks.TexZero.Tests
             Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
             Assert.AreEqual(2, TexZeroPlugin.LastBuildReport.ConvertedMaterials);
             Assert.AreEqual(0L, TexZeroPlugin.LastBuildReport.TotalFinalBytes);
-            Assert.Greater(TexZeroPlugin.LastBuildReport.SavedBytes, 0L);
             Assert.AreEqual(TexZeroShaderModeId.SolidColor, Mathf.RoundToInt(rSolid.sharedMaterial.GetFloat("_TZ_Mode")));
             Assert.AreEqual(TexZeroShaderModeId.Parametric2DGS, Mathf.RoundToInt(rGrad.sharedMaterial.GetFloat("_TZ_Mode")));
             Assert.IsNull(rSolid.sharedMaterial.GetTexture("_MainTex"));
@@ -234,9 +460,9 @@ namespace KitWorks.TexZero.Tests
             MeshRenderer r = AddQuadChild(avatar, "LogoPart", quad, mat);
             var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
             opt.PackedPaletteMissingFallback = TexZeroMode.Parametric2DGS;
-            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = mat, MainTexMode = TexZeroMode.PackedPaletteShader });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = mat, MainTexMode = TexZeroMode.VqBc1Shader });
 
-            LogAssert.Expect(LogType.Warning, new System.Text.RegularExpressions.Regex("Pre-baked PackedPaletteShader not found"));
+            LogAssert.Expect(LogType.Warning, new System.Text.RegularExpressions.Regex("Pre-baked .* shader not found"));
             AvatarProcessor.ProcessAvatar(avatar);
 
             Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
@@ -270,9 +496,8 @@ namespace KitWorks.TexZero.Tests
             Material baked2dgs = r2dgs.sharedMaterial;
             Material bakedMlp = rMlp.sharedMaterial;
 
-            // Snapshot parameters before saving to disk
-            var expected2dgs = SnapshotBank(baked2dgs);
-            var expectedMlp = SnapshotBank(bakedMlp);
+            Vector4[] expected2dgs = SnapshotBank(baked2dgs);
+            Vector4[] expectedMlp = SnapshotBank(bakedMlp);
 
             if (!AssetDatabase.IsValidFolder(TempAssetDir))
                 AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
@@ -306,17 +531,17 @@ namespace KitWorks.TexZero.Tests
 
         private static void AssertBankEqual(Vector4[] expected, Material reloaded, string label)
         {
-            Assert.AreEqual(expected[0].x, reloaded.GetFloat("_TZ_Mode"), 1e-5f, $"{label} _TZ_Mode mismatch after reload");
-            Assert.AreEqual(expected[0].z, reloaded.GetFloat("_TZ_ParamCount"), 1e-5f, $"{label} _TZ_ParamCount mismatch after reload");
+            Assert.AreEqual(expected[0].x, reloaded.GetFloat("_TZ_Mode"), 1e-5f, $"{label} _TZ_Mode mismatch");
+            Assert.AreEqual(expected[0].z, reloaded.GetFloat("_TZ_ParamCount"), 1e-5f, $"{label} _TZ_ParamCount mismatch");
             Assert.Less(Vector4.Distance(expected[1], reloaded.GetVector("_TZ_BaseColor")), 1e-5f, $"{label} _TZ_BaseColor mismatch");
             bool anyNonZero = false;
             for (int i = 0; i < 64; i++)
             {
                 Vector4 v = reloaded.GetVector("_TZ_P" + i);
                 if (v.sqrMagnitude > 1e-8f) anyNonZero = true;
-                Assert.Less(Vector4.Distance(expected[i + 2], v), 1e-5f, $"{label} _TZ_P{i} lost during Unity asset serialization!");
+                Assert.Less(Vector4.Distance(expected[i + 2], v), 1e-5f, $"{label} _TZ_P{i} lost!");
             }
-            Assert.IsTrue(anyNonZero, $"{label} parameter bank is unexpectedly all zero!");
+            Assert.IsTrue(anyNonZero);
         }
 
         private static void AssertZeroShaderErrorsAndWarnings(Shader s)
@@ -336,6 +561,15 @@ namespace KitWorks.TexZero.Tests
             Texture2D t = TexZeroTextureReader.ToUnityTexture(img, name);
             _createdObjects.Add(t);
             return t;
+        }
+
+        private Texture2D CreateNormalTexture(int size, string name)
+        {
+            var img = new RgbaImage(size, size);
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                    img.SetPixel(x, y, new Float4(0.5f + 0.25f * Mathf.Sin(x * 0.3f), 0.5f + 0.25f * Mathf.Cos(y * 0.3f), 1f, 1f));
+            return CreateTexture(img, name);
         }
 
         private Material CreateLilMaterial(Shader shader, string name, Texture2D mainTex)

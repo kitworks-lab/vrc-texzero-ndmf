@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using KitWorks.TexZero.Core;
+using UnityEditor;
 using UnityEngine;
 
 namespace KitWorks.TexZero.Editor
@@ -11,7 +13,29 @@ namespace KitWorks.TexZero.Editor
         /// Prefers CPU GetPixels() when readable (works in -batchmode -nographics as well as normal Editor),
         /// falling back to a temporary sRGB RenderTexture blit for non-readable GPU textures.
         /// </summary>
-        public static RgbaImage ReadRgbaImage(Texture2D texture, int maxWorkingSize = 256)
+        public static RgbaImage ReadRgbaImage(Texture2D texture, int maxWorkingSize = 512)
+        {
+            return ReadTextureInternal(texture, maxWorkingSize, linearRead: false, isNormalMap: false);
+        }
+
+        /// <summary>
+        /// Reads a linear grayscale/mask texture without sRGB gamma conversion.
+        /// </summary>
+        public static RgbaImage ReadLinearMaskImage(Texture2D texture, int maxWorkingSize = 256)
+        {
+            return ReadTextureInternal(texture, maxWorkingSize, linearRead: true, isNormalMap: false);
+        }
+
+        /// <summary>
+        /// Reads a Unity Normal Map (handles both DXT5nm swizzled (A=nx, G=ny) and standard RG tangent-space normal maps)
+        /// into normalized [0,1] (R=nx*0.5+0.5, G=ny*0.5+0.5, B=nz*0.5+0.5, A=1).
+        /// </summary>
+        public static RgbaImage ReadNormalImage(Texture2D texture, int maxWorkingSize = 256)
+        {
+            return ReadTextureInternal(texture, maxWorkingSize, linearRead: true, isNormalMap: true);
+        }
+
+        private static RgbaImage ReadTextureInternal(Texture2D texture, int maxWorkingSize, bool linearRead, bool isNormalMap)
         {
             if (texture == null) return null;
 
@@ -19,11 +43,32 @@ namespace KitWorks.TexZero.Editor
             int srcH = texture.height;
             if (srcW <= 0 || srcH <= 0) return null;
 
+            bool isDxt5nm = false;
+            if (isNormalMap)
+            {
+                string path = AssetDatabase.GetAssetPath(texture);
+                bool importerNormal = false;
+                if (!string.IsNullOrEmpty(path))
+                {
+                    var importer = AssetImporter.GetAtPath(path) as TextureImporter;
+                    if (importer != null && importer.textureType == TextureImporterType.NormalMap)
+                        importerNormal = true;
+                }
+                if (importerNormal &&
+                    (texture.format == TextureFormat.DXT5 ||
+                     texture.format == TextureFormat.DXT5Crunched ||
+                     texture.format == TextureFormat.BC7))
+                {
+                    isDxt5nm = true;
+                }
+            }
+
+            RgbaImage raw;
             if (texture.isReadable)
             {
                 Color[] cols = texture.GetPixels();
-                var full = new RgbaImage(srcW, srcH);
-                float[] dst = full.Pixels;
+                raw = new RgbaImage(srcW, srcH);
+                float[] dst = raw.Pixels;
                 for (int i = 0; i < cols.Length; i++)
                 {
                     int o = i * 4;
@@ -34,51 +79,129 @@ namespace KitWorks.TexZero.Editor
                 }
                 if (srcW > maxWorkingSize || srcH > maxWorkingSize)
                 {
-                    int targetW = Math.Min(srcW, maxWorkingSize);
-                    int targetH = Math.Min(srcH, maxWorkingSize);
-                    return full.ResizeBilinear(targetW, targetH);
+                    raw = raw.ResizeBilinear(Math.Min(srcW, maxWorkingSize), Math.Min(srcH, maxWorkingSize));
                 }
-                return full;
             }
-
-            // GPU readback path for non-readable textures
-            int readW = Math.Min(srcW, maxWorkingSize);
-            int readH = Math.Min(srcH, maxWorkingSize);
-
-            RenderTexture prev = RenderTexture.active;
-            RenderTexture rt = RenderTexture.GetTemporary(readW, readH, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
-            try
+            else
             {
-                Graphics.Blit(texture, rt);
-                RenderTexture.active = rt;
-                var tmp = new Texture2D(readW, readH, TextureFormat.RGBA32, false, false);
+                int readW = Math.Min(srcW, maxWorkingSize);
+                int readH = Math.Min(srcH, maxWorkingSize);
+
+                RenderTexture prev = RenderTexture.active;
+                RenderTextureReadWrite rw = linearRead ? RenderTextureReadWrite.Linear : RenderTextureReadWrite.sRGB;
+                RenderTexture rt = RenderTexture.GetTemporary(readW, readH, 0, RenderTextureFormat.ARGB32, rw);
                 try
                 {
-                    tmp.ReadPixels(new Rect(0, 0, readW, readH), 0, 0, false);
-                    tmp.Apply(false, false);
-                    Color[] cols = tmp.GetPixels();
-                    var img = new RgbaImage(readW, readH);
-                    float[] dst = img.Pixels;
-                    for (int i = 0; i < cols.Length; i++)
+                    Graphics.Blit(texture, rt);
+                    RenderTexture.active = rt;
+                    var tmp = new Texture2D(readW, readH, TextureFormat.RGBA32, false, linearRead);
+                    try
                     {
-                        int o = i * 4;
-                        dst[o] = cols[i].r;
-                        dst[o + 1] = cols[i].g;
-                        dst[o + 2] = cols[i].b;
-                        dst[o + 3] = cols[i].a;
+                        tmp.ReadPixels(new Rect(0, 0, readW, readH), 0, 0, false);
+                        tmp.Apply(false, false);
+                        Color[] cols = tmp.GetPixels();
+                        raw = new RgbaImage(readW, readH);
+                        float[] dst = raw.Pixels;
+                        for (int i = 0; i < cols.Length; i++)
+                        {
+                            int o = i * 4;
+                            dst[o] = cols[i].r;
+                            dst[o + 1] = cols[i].g;
+                            dst[o + 2] = cols[i].b;
+                            dst[o + 3] = cols[i].a;
+                        }
                     }
-                    return img;
+                    finally
+                    {
+                        UnityEngine.Object.DestroyImmediate(tmp);
+                    }
                 }
                 finally
                 {
-                    UnityEngine.Object.DestroyImmediate(tmp);
+                    RenderTexture.active = prev;
+                    RenderTexture.ReleaseTemporary(rt);
                 }
             }
-            finally
+
+            if (isNormalMap && raw != null)
             {
-                RenderTexture.active = prev;
-                RenderTexture.ReleaseTemporary(rt);
+                // Auto-detect DXT5nm even for runtime-created/untracked textures: DXT5nm has R ~= 1.0 everywhere while A varies
+                float[] p = raw.Pixels;
+                int n = raw.Width * raw.Height;
+                if (!isDxt5nm)
+                {
+                    double sumR = 0, varR = 0, varA = 0, sumA = 0;
+                    for (int i = 0; i < n; i++) { sumR += p[i * 4]; sumA += p[i * 4 + 3]; }
+                    double meanR = sumR / n, meanA = sumA / n;
+                    for (int i = 0; i < n; i++)
+                    {
+                        double dr = p[i * 4] - meanR;
+                        double da = p[i * 4 + 3] - meanA;
+                        varR += dr * dr;
+                        varA += da * da;
+                    }
+                    if (meanR > 0.96 && varR < 1e-4 && varA > 1e-4)
+                        isDxt5nm = true;
+                }
+
+                if (isDxt5nm)
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        int o = i * 4;
+                        float nx01 = p[o + 3];
+                        float ny01 = p[o + 1];
+                        float nx = nx01 * 2f - 1f;
+                        float ny = ny01 * 2f - 1f;
+                        float nz = Mathf.Sqrt(Mathf.Clamp01(1f - nx * nx - ny * ny));
+                        p[o] = nx01;
+                        p[o + 1] = ny01;
+                        p[o + 2] = nz * 0.5f + 0.5f;
+                        p[o + 3] = 1f;
+                    }
+                }
             }
+
+            return raw;
+        }
+
+        /// <summary>
+        /// Extracts all active UV0 coordinates used by the submeshes referencing a given material.
+        /// Used for Active-UV Tight Crop computation.
+        /// </summary>
+        public static List<Float2> ExtractActiveSubmeshUvs(List<(Renderer renderer, int submeshIndex)> users)
+        {
+            var uvs = new List<Float2>();
+            if (users == null || users.Count == 0) return uvs;
+
+            for (int u = 0; u < users.Count; u++)
+            {
+                Renderer r = users[u].renderer;
+                int smIdx = users[u].submeshIndex;
+                Mesh mesh = null;
+                if (r is SkinnedMeshRenderer smr) mesh = smr.sharedMesh;
+                else if (r is MeshRenderer mr)
+                {
+                    var mf = mr.GetComponent<MeshFilter>();
+                    if (mf != null) mesh = mf.sharedMesh;
+                }
+                if (mesh == null || smIdx < 0 || smIdx >= mesh.subMeshCount) continue;
+
+                Vector2[] meshUvs = mesh.uv;
+                if (meshUvs == null || meshUvs.Length == 0) continue;
+
+                int[] tris = mesh.GetTriangles(smIdx);
+                for (int t = 0; t < tris.Length; t++)
+                {
+                    int vIdx = tris[t];
+                    if (vIdx >= 0 && vIdx < meshUvs.Length)
+                    {
+                        Vector2 uv = meshUvs[vIdx];
+                        uvs.Add(new Float2(uv.x, uv.y));
+                    }
+                }
+            }
+            return uvs;
         }
 
         public static Texture2D ToUnityTexture(RgbaImage image, string name = "TexZeroPreview")

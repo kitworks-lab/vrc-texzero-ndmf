@@ -20,7 +20,8 @@ namespace KitWorks.TexZero.Editor
         {
             InPhase(BuildPhase.Optimizing)
                 .BeforePlugin("com.anatawa12.avatar-optimizer")
-                .Run("TexZero Texture-to-Shader Optimization", Execute);
+                .Run("TexZero Texture-to-Shader Optimization", Execute)
+                .PreviewingWith(new TexZeroPreviewFilter());
         }
 
         private static void Execute(BuildContext context)
@@ -37,6 +38,12 @@ namespace KitWorks.TexZero.Editor
 
             var report = new TexZeroBuildReport();
             report.UniqueAvatarOriginalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out _);
+
+            // Scan FX / Gesture / Action / Additive / Base / Special / ModularAvatar animators for safety guards
+            TexZeroAvatarGuardScanResult guardScan = TexZeroAnimationGuard.ScanAvatar(avatarRoot);
+            report.ScannedAnimatorControllers = guardScan.ScannedControllers;
+            report.ScannedAnimationClips = guardScan.ScannedClips;
+
             Renderer[] renderers = avatarRoot.GetComponentsInChildren<Renderer>(true);
 
             // Map each unique lilToon-compatible Material to all (Renderer, submeshIndex) slots referencing it
@@ -82,6 +89,7 @@ namespace KitWorks.TexZero.Editor
             {
                 Material srcMat = orderedMaterials[i];
                 TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(srcMat);
+                TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
 
                 // Clone material non-destructively so source assets are NEVER modified
                 var clonedMat = new Material(srcMat);
@@ -93,14 +101,20 @@ namespace KitWorks.TexZero.Editor
                     rule,
                     materialUsers[srcMat],
                     meshReplacements,
-                    onReplaced);
+                    onReplaced,
+                    guard,
+                    isPreviewMode: false);
 
                 report.Entries.Add(entry);
                 report.TotalOriginalBytes += entry.OriginalTextureBytes;
                 report.TotalFinalBytes += entry.FinalTextureBytes;
                 report.TotalAddedTriangles += entry.AddedTriangles;
+                if (entry.GuardTriggered) report.GuardedMaterials++;
 
-                bool changed = entry.AppliedMode != TexZeroMode.KeepTexture || entry.FoldedSecondarySlots > 0;
+                bool changed = entry.AppliedMode != TexZeroMode.KeepTexture
+                            || entry.FoldedSecondarySlots > 0
+                            || entry.BakedSecondarySlots > 0
+                            || entry.ReducedOrStrippedSecondarySlots > 0;
                 if (changed)
                 {
                     report.ConvertedMaterials++;
@@ -135,12 +149,12 @@ namespace KitWorks.TexZero.Editor
                 }
             }
 
-            report.UniqueAvatarFinalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out _);
+            report.UniqueAvatarFinalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out int finalTexCount);
             LastBuildReport = report;
             Debug.Log(
-                $"[TexZero] Processed {orderedMaterials.Count} lilToon material(s) ({report.ConvertedMaterials} converted). " +
+                $"[TexZero] Processed {orderedMaterials.Count} lilToon material(s) ({report.ConvertedMaterials} converted, {report.GuardedMaterials} guarded across {report.ScannedAnimationClips} clips). " +
                 $"Avatar Unique Texture Memory: {VramEstimator.BytesToMegabytes(report.UniqueAvatarOriginalBytes):F2} MB -> {VramEstimator.BytesToMegabytes(report.UniqueAvatarFinalBytes):F2} MB " +
-                $"(Saved {VramEstimator.BytesToMegabytes(report.UniqueAvatarSavedBytes):F2} MB, +{report.TotalAddedTriangles} tris).");
+                $"({finalTexCount} unique tex, Saved {VramEstimator.BytesToMegabytes(report.UniqueAvatarSavedBytes):F2} MB, +{report.TotalAddedTriangles} tris).");
         }
     }
 }

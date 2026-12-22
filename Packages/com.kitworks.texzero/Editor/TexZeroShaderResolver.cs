@@ -15,7 +15,8 @@ namespace KitWorks.TexZero.Editor
                 || n.StartsWith("Hidden/lilToon", StringComparison.Ordinal)
                 || n.StartsWith("_lil/", StringComparison.Ordinal)
                 || n.StartsWith("TexZero/lilToon", StringComparison.Ordinal)
-                || n.StartsWith("Hidden/TexZero/Packed_", StringComparison.Ordinal);
+                || n.StartsWith("Hidden/TexZero/Packed_", StringComparison.Ordinal)
+                || n.StartsWith("Hidden/TexZero/Baked_", StringComparison.Ordinal);
         }
 
         public static LilToonRenderVariant ClassifyVariant(Material material)

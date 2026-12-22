@@ -279,12 +279,17 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine("        #define TZ_PAL_PPU " + data.PixelsPerUint);
             sb.AppendLine("        #define TZ_PAL_WORDS " + data.PackedPixels.Length);
             sb.AppendLine("        #define TZ_PAL_MASK " + ((1u << data.BitsPerPixel) - 1u) + "u");
+            string arrGuard = lilRender > 0
+                ? "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_SHADOWCASTER) || defined(UNITY_PASS_META)"
+                : "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_META)";
+            sb.AppendLine("        #if " + arrGuard);
             sb.AppendLine("        static const uint _TZ_Palette[TZ_PAL_COUNT] = {");
             AppendUintArray(sb, data.PaletteRgba8);
             sb.AppendLine("        };");
             sb.AppendLine("        static const uint _TZ_Pixels[TZ_PAL_WORDS] = {");
             AppendUintArray(sb, data.PackedPixels);
             sb.AppendLine("        };");
+            sb.AppendLine("        #endif");
             sb.AppendLine("    ENDHLSL");
             sb.AppendLine();
             sb.AppendLine("    SubShader");
@@ -306,8 +311,8 @@ namespace KitWorks.TexZero.Core
             {
                 sb.AppendLine(BuildPassBlock("FORWARD_ADD_OUTLINE", "ForwardAdd", true, "#pragma multi_compile_fragment POINT DIRECTIONAL SPOT POINT_COOKIE DIRECTIONAL_COOKIE\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARDADD\n            #define LIL_OUTLINE", "lil_pass_forward.hlsl", true));
             }
-            sb.AppendLine(BuildShadowCasterPass(false));
-            if (hasOutline) sb.AppendLine(BuildShadowCasterPass(true));
+            sb.AppendLine(BuildShadowCasterPass(false, lilRender > 0));
+            if (hasOutline) sb.AppendLine(BuildShadowCasterPass(true, lilRender > 0));
             sb.AppendLine(BuildMetaPass());
             sb.AppendLine("    }");
             sb.AppendLine("    Fallback \"Unlit/Texture\"");
@@ -368,6 +373,7 @@ namespace KitWorks.TexZero.Core
             HLSLPROGRAM
             #pragma vertex vert
             #pragma fragment frag
+            #define TZ_INCLUDE_PACKED_ARRAYS
             " + pragmas + @"
             #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
@@ -378,10 +384,12 @@ namespace KitWorks.TexZero.Core
         }";
         }
 
-        private static string BuildShadowCasterPass(bool outline)
+        private static string BuildShadowCasterPass(bool outline, bool needsAlphaEval)
         {
             string name = outline ? "SHADOW_CASTER_OUTLINE" : "SHADOW_CASTER";
             string olDef = outline ? "\n            #define LIL_OUTLINE" : "";
+            string arrDef = needsAlphaEval ? "\n            #define TZ_INCLUDE_PACKED_ARRAYS" : "";
+            string packedInc = needsAlphaEval ? "\n            #include \"Packages/com.kitworks.texzero/Shaders/Includes/TexZeroPackedCommon.hlsl\"" : "";
             return
 @"        Pass
         {
@@ -394,11 +402,10 @@ namespace KitWorks.TexZero.Core
             #pragma fragment frag
             #pragma multi_compile_shadowcaster
             #pragma multi_compile_instancing
-            #define LIL_PASS_SHADOWCASTER" + olDef + @"
+            #define LIL_PASS_SHADOWCASTER" + olDef + arrDef + @"
             #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
-            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""
-            #include ""Packages/com.kitworks.texzero/Shaders/Includes/TexZeroPackedCommon.hlsl""
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + packedInc + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_shadowcaster.hlsl""
             ENDHLSL
         }";
@@ -417,6 +424,7 @@ namespace KitWorks.TexZero.Core
             #pragma fragment frag
             #pragma shader_feature EDITOR_VISUALIZATION
             #define LIL_PASS_META
+            #define TZ_INCLUDE_PACKED_ARRAYS
             #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""
@@ -426,7 +434,7 @@ namespace KitWorks.TexZero.Core
         }";
         }
 
-        private static string GetLilToonFeatureDefines()
+        public static string GetLilToonFeatureDefines()
         {
             return
 @"            #define LIL_FEATURE_ANIMATE_MAIN_UV
@@ -470,7 +478,7 @@ namespace KitWorks.TexZero.Core
             #define LIL_OPTIMIZE_USE_VERTEXLIGHT";
         }
 
-        private static string GetMinimalLilToonPropertiesBlock()
+        public static string GetMinimalLilToonPropertiesBlock()
         {
             return
 @"        // Base

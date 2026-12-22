@@ -1,0 +1,607 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
+
+namespace KitWorks.TexZero.Core
+{
+    public enum BakedMainEncodingKind
+    {
+        KeepTexture = 0,
+        PackedPalette = 1,
+        BlockBC1 = 2,
+        VqBc1 = 3
+    }
+
+    [Flags]
+    public enum BakedLilFeatureMask : uint
+    {
+        None = 0,
+        Shadow = 1u << 0,
+        Shadow3rd = 1u << 1,
+        RimShade = 1u << 2,
+        Backlight = 1u << 3,
+        Reflection = 1u << 4,
+        MatCap = 1u << 5,
+        RimLight = 1u << 6,
+        Emission1st = 1u << 7,
+        Normal1st = 1u << 8,
+        AlphaMask = 1u << 9,
+        MainToneCorrection = 1u << 10,
+        MainGradationMap = 1u << 11,
+        AnimateMainUv = 1u << 12,
+        OutlineToneCorrection = 1u << 13,
+        OutlineTex = 1u << 14,
+        OutlineWidthMask = 1u << 15,
+        ShadowStrengthMask = 1u << 16,
+        ShadowBorderMask = 1u << 17,
+        ShadowBlurMask = 1u << 18,
+        ShadowColorTex = 1u << 19,
+        RimColorTex = 1u << 20,
+        BacklightColorTex = 1u << 21,
+        MatCapTex = 1u << 22,
+        MatCapBlendMask = 1u << 23,
+        EmissionMap = 1u << 24,
+        EmissionBlendMask = 1u << 25,
+        SmoothnessTex = 1u << 26,
+        MetallicGlossMap = 1u << 27,
+        ReflectionColorTex = 1u << 28,
+        BumpMap = 1u << 29,
+        All = 0x3FFFFFFFu
+    }
+
+    public sealed class BakedShaderPayload
+    {
+        public string CompositeKey;
+        public LilToonRenderVariant Variant;
+        public BakedMainEncodingKind MainKind;
+        public bool BilinearFilter = false;
+        public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
+        public UvCropRect MainUvCrop = UvCropRect.Full;
+
+        // Main payloads (at most one non-null according to MainKind)
+        public BlockBC1Result MainBlockBc1;
+        public VqBc1Result MainVqBc1;
+        public PackedPaletteResult MainPackedPalette;
+
+        // Optional baked secondary payloads (all packed into the SAME single static const uint4 _TZ_Blob[])
+        public PackedMask4BitResult AlphaMask;
+        public PackedNormal2ChResult BumpMap;
+        public BlockBC1Result EmissionMap;
+        public PackedMask4BitResult EmissionBlendMask;
+        public PackedMask4BitResult ShadowStrengthMask;
+        public BlockBC1Result ShadowColorTex;
+        public PackedMask4BitResult OutlineWidthMask;
+        public PackedMask4BitResult RimColorMask;
+        public PackedMask4BitResult MatCapBlendMask;
+        public PackedMask4BitResult BacklightColorMask;
+    }
+
+    public sealed class GeneratedBlobShaderInfo
+    {
+        public string ShaderName;
+        public string ShaderSource;
+        public int TotalUint4s;
+        public int TotalBytes;
+        public List<string> BakedSlots = new List<string>();
+    }
+
+    /// <summary>
+    /// Generates SM 5.0 lilCustomShader .shader sources with a single unified static const uint4 _TZ_Blob[]
+    /// (strictly <= 3840 uint4 = 60 KB, empirically verified 0 err / 0 warn on Unity 2022.3.22f1 FXC).
+    /// Supports BlockBC1 (128/256px), VQ-BC1 (256/512px), PackedPalette, Active-UV Crop,
+    /// AND baked secondary slots (_AlphaMask, _BumpMap, _EmissionMap, _ShadowStrengthMask, _OutlineWidthMask, etc.).
+    /// </summary>
+    public static class TexZeroBakedShaderGenerator
+    {
+        public const int HardMaxUint4s = BlockBC1Encoder.HardMaxUint4s; // 3840 uint4 = 60 KB
+
+        public static string BuildShaderName(string compositeHash, LilToonRenderVariant variant)
+        {
+            return "Hidden/TexZero/Baked_" + compositeHash + "_" + variant;
+        }
+
+        public static GeneratedBlobShaderInfo Generate(BakedShaderPayload payload)
+        {
+            if (payload == null) throw new ArgumentNullException(nameof(payload));
+
+            var blobWords = new List<uint>(8192);
+            var defines = new StringBuilder(1024);
+            var bakedSlots = new List<string>();
+
+            // Helper: align blobWords to 4-uint (uint4) boundary and append uint[] returning start word & uint4 offset
+            Func<uint[], (int wordOff, int u4Off)> appendAligned = words =>
+            {
+                while ((blobWords.Count & 3) != 0) blobWords.Add(0u);
+                int wOff = blobWords.Count;
+                int u4Off = wOff >> 2;
+                if (words != null) blobWords.AddRange(words);
+                while ((blobWords.Count & 3) != 0) blobWords.Add(0u);
+                return (wOff, u4Off);
+            };
+
+            // Compile-time 1-sample fast path eliminates 4-tap bilinear ALU & register pressure when Bilinear is OFF
+            if (!payload.BilinearFilter)
+            {
+                defines.AppendLine("        #define TZ_STATIC_1SAMPLE");
+            }
+
+            // 1. Pack MainTex payload
+            if (payload.MainKind == BakedMainEncodingKind.BlockBC1 && payload.MainBlockBc1 != null)
+            {
+                BlockBC1Result bc1 = payload.MainBlockBc1;
+                var (_, u4Off) = appendAligned(bc1.BlockWords);
+                defines.AppendLine("        #define TZ_MAIN_MODE_BC1");
+                defines.AppendLine("        #define TZ_MAIN_BC1_U4_OFF " + u4Off + "u");
+                defines.AppendLine("        #define TZ_MAIN_WIDTH " + bc1.Width);
+                defines.AppendLine("        #define TZ_MAIN_HEIGHT " + bc1.Height);
+                defines.AppendLine("        #define TZ_MAIN_BLOCKS_X " + bc1.BlocksX);
+                if (bc1.HasSmoothAlpha && bc1.AlphaWords != null)
+                {
+                    var (aWordOff, _) = appendAligned(bc1.AlphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + bc1.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + bc1.AlphaHeight + "u");
+                }
+                if (bc1.UvCrop.IsCropped) AppendUvCropDefine(defines, bc1.UvCrop);
+                bakedSlots.Add("_MainTex(BlockBC1 " + bc1.Width + "px)");
+            }
+            else if (payload.MainKind == BakedMainEncodingKind.VqBc1 && payload.MainVqBc1 != null)
+            {
+                VqBc1Result vq = payload.MainVqBc1;
+                var (_, dictU4) = appendAligned(vq.DictBlockWords);
+                var (idxWordOff, _) = appendAligned(vq.PackedIndexWords);
+                defines.AppendLine("        #define TZ_MAIN_MODE_VQBC1");
+                defines.AppendLine("        #define TZ_MAIN_DICT_U4_OFF " + dictU4 + "u");
+                defines.AppendLine("        #define TZ_MAIN_IDX_WORD_OFF " + idxWordOff + "u");
+                defines.AppendLine("        #define TZ_MAIN_WIDTH " + vq.Width);
+                defines.AppendLine("        #define TZ_MAIN_HEIGHT " + vq.Height);
+                defines.AppendLine("        #define TZ_MAIN_BLOCKS_X " + vq.BlocksX);
+                defines.AppendLine("        #define TZ_MAIN_DICT_SIZE " + vq.DictSize);
+                defines.AppendLine("        #define TZ_MAIN_BPI " + vq.BitsPerIndex);
+                defines.AppendLine("        #define TZ_MAIN_IDX_MASK " + ((1u << vq.BitsPerIndex) - 1u) + "u");
+                if (vq.HasSmoothAlpha && vq.AlphaWords != null)
+                {
+                    var (aWordOff, _) = appendAligned(vq.AlphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + vq.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + vq.AlphaHeight + "u");
+                }
+                if (vq.UvCrop.IsCropped) AppendUvCropDefine(defines, vq.UvCrop);
+                bakedSlots.Add("_MainTex(VQ-BC1 " + vq.Width + "px D=" + vq.DictSize + ")");
+            }
+            else if (payload.MainKind == BakedMainEncodingKind.PackedPalette && payload.MainPackedPalette != null)
+            {
+                PackedPaletteResult pal = payload.MainPackedPalette;
+                var (palWordOff, _) = appendAligned(pal.PaletteRgba8);
+                var (pixWordOff, _) = appendAligned(pal.PackedPixels);
+                defines.AppendLine("        #define TZ_MAIN_MODE_PALETTE");
+                defines.AppendLine("        #define TZ_MAIN_PAL_WORD_OFF " + palWordOff + "u");
+                defines.AppendLine("        #define TZ_MAIN_PIX_WORD_OFF " + pixWordOff + "u");
+                defines.AppendLine("        #define TZ_MAIN_WIDTH " + pal.GridWidth);
+                defines.AppendLine("        #define TZ_MAIN_HEIGHT " + pal.GridHeight);
+                defines.AppendLine("        #define TZ_MAIN_PAL_COUNT " + pal.PaletteSize);
+                defines.AppendLine("        #define TZ_MAIN_BPP " + pal.BitsPerPixel);
+                defines.AppendLine("        #define TZ_MAIN_PPU " + pal.PixelsPerUint);
+                defines.AppendLine("        #define TZ_MAIN_PAL_MASK " + ((1u << pal.BitsPerPixel) - 1u) + "u");
+                if (payload.MainUvCrop.IsCropped) AppendUvCropDefine(defines, payload.MainUvCrop);
+                bakedSlots.Add("_MainTex(PackedPal " + pal.GridWidth + "px)");
+            }
+
+            // 2. Pack Secondary Slots
+            if (payload.AlphaMask != null)
+            {
+                var (wOff, _) = appendAligned(payload.AlphaMask.PackedWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_ALPHAMASK");
+                defines.AppendLine("        #define TZ_SEC_ALPHAMASK_WORD_OFF " + wOff + "u");
+                defines.AppendLine("        #define TZ_SEC_ALPHAMASK_W " + payload.AlphaMask.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_ALPHAMASK_H " + payload.AlphaMask.Height + "u");
+                bakedSlots.Add("_AlphaMask(" + payload.AlphaMask.Width + "px)");
+            }
+
+            if (payload.BumpMap != null)
+            {
+                var (wOff, _) = appendAligned(payload.BumpMap.PackedWords);
+                int tpu = payload.BumpMap.BitsPerChannel >= 8 ? 2 : 4;
+                defines.AppendLine("        #define TZ_HAS_SEC_BUMPMAP");
+                defines.AppendLine("        #define TZ_SEC_BUMP_WORD_OFF " + wOff + "u");
+                defines.AppendLine("        #define TZ_SEC_BUMP_W " + payload.BumpMap.Width);
+                defines.AppendLine("        #define TZ_SEC_BUMP_H " + payload.BumpMap.Height);
+                defines.AppendLine("        #define TZ_SEC_BUMP_BPC " + payload.BumpMap.BitsPerChannel);
+                defines.AppendLine("        #define TZ_SEC_BUMP_TPU " + tpu);
+                bakedSlots.Add("_BumpMap(" + payload.BumpMap.Width + "px " + payload.BumpMap.BitsPerChannel + "bpc)");
+            }
+
+            if (payload.EmissionMap != null)
+            {
+                var (_, u4Off) = appendAligned(payload.EmissionMap.BlockWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_EMISSION");
+                defines.AppendLine("        #define TZ_SEC_EMI_U4_OFF " + u4Off + "u");
+                defines.AppendLine("        #define TZ_SEC_EMI_W " + payload.EmissionMap.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_EMI_H " + payload.EmissionMap.Height + "u");
+                defines.AppendLine("        #define TZ_SEC_EMI_BX " + payload.EmissionMap.BlocksX + "u");
+                bakedSlots.Add("_EmissionMap(" + payload.EmissionMap.Width + "px BC1)");
+            }
+
+            if (payload.EmissionBlendMask != null)
+            {
+                var (wOff, _) = appendAligned(payload.EmissionBlendMask.PackedWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_EMISSION_MASK");
+                defines.AppendLine("        #define TZ_SEC_EMIMASK_WORD_OFF " + wOff + "u");
+                defines.AppendLine("        #define TZ_SEC_EMIMASK_W " + payload.EmissionBlendMask.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_EMIMASK_H " + payload.EmissionBlendMask.Height + "u");
+                bakedSlots.Add("_EmissionBlendMask(" + payload.EmissionBlendMask.Width + "px)");
+            }
+
+            if (payload.ShadowStrengthMask != null)
+            {
+                var (wOff, _) = appendAligned(payload.ShadowStrengthMask.PackedWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_SHADOW_STRENGTH");
+                defines.AppendLine("        #define TZ_SEC_SHADSTR_WORD_OFF " + wOff + "u");
+                defines.AppendLine("        #define TZ_SEC_SHADSTR_W " + payload.ShadowStrengthMask.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_SHADSTR_H " + payload.ShadowStrengthMask.Height + "u");
+                bakedSlots.Add("_ShadowStrengthMask(" + payload.ShadowStrengthMask.Width + "px)");
+            }
+
+            if (payload.ShadowColorTex != null)
+            {
+                var (_, u4Off) = appendAligned(payload.ShadowColorTex.BlockWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_SHADOW_COLOR");
+                defines.AppendLine("        #define TZ_SEC_SHADCOL_U4_OFF " + u4Off + "u");
+                defines.AppendLine("        #define TZ_SEC_SHADCOL_W " + payload.ShadowColorTex.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_SHADCOL_H " + payload.ShadowColorTex.Height + "u");
+                defines.AppendLine("        #define TZ_SEC_SHADCOL_BX " + payload.ShadowColorTex.BlocksX + "u");
+                bakedSlots.Add("_ShadowColorTex(" + payload.ShadowColorTex.Width + "px BC1)");
+            }
+
+            bool hasBakedOutlineWidth = payload.OutlineWidthMask != null;
+            if (hasBakedOutlineWidth)
+            {
+                var (wOff, _) = appendAligned(payload.OutlineWidthMask.PackedWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_OUTLINE_WIDTH");
+                defines.AppendLine("        #define TZ_SEC_OLW_WORD_OFF " + wOff + "u");
+                defines.AppendLine("        #define TZ_SEC_OLW_W " + payload.OutlineWidthMask.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_OLW_H " + payload.OutlineWidthMask.Height + "u");
+                bakedSlots.Add("_OutlineWidthMask(" + payload.OutlineWidthMask.Width + "px)");
+            }
+
+            if (payload.RimColorMask != null)
+            {
+                var (wOff, _) = appendAligned(payload.RimColorMask.PackedWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_RIM_COLOR");
+                defines.AppendLine("        #define TZ_SEC_RIM_WORD_OFF " + wOff + "u");
+                defines.AppendLine("        #define TZ_SEC_RIM_W " + payload.RimColorMask.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_RIM_H " + payload.RimColorMask.Height + "u");
+                bakedSlots.Add("_RimColorTex(" + payload.RimColorMask.Width + "px)");
+            }
+
+            if (payload.MatCapBlendMask != null)
+            {
+                var (wOff, _) = appendAligned(payload.MatCapBlendMask.PackedWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_MATCAP_MASK");
+                defines.AppendLine("        #define TZ_SEC_MATCAP_WORD_OFF " + wOff + "u");
+                defines.AppendLine("        #define TZ_SEC_MATCAP_W " + payload.MatCapBlendMask.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_MATCAP_H " + payload.MatCapBlendMask.Height + "u");
+                bakedSlots.Add("_MatCapBlendMask(" + payload.MatCapBlendMask.Width + "px)");
+            }
+
+            if (payload.BacklightColorMask != null)
+            {
+                var (wOff, _) = appendAligned(payload.BacklightColorMask.PackedWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_BACKLIGHT_COLOR");
+                defines.AppendLine("        #define TZ_SEC_BACKLIGHT_WORD_OFF " + wOff + "u");
+                defines.AppendLine("        #define TZ_SEC_BACKLIGHT_W " + payload.BacklightColorMask.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_BACKLIGHT_H " + payload.BacklightColorMask.Height + "u");
+                bakedSlots.Add("_BacklightColorTex(" + payload.BacklightColorMask.Width + "px)");
+            }
+
+            // Ensure non-empty blob
+            if (blobWords.Count == 0) { blobWords.Add(0u); blobWords.Add(0u); blobWords.Add(0u); blobWords.Add(0u); }
+            while ((blobWords.Count & 3) != 0) blobWords.Add(0u);
+
+            int totalUint4s = blobWords.Count >> 2;
+            if (totalUint4s > HardMaxUint4s)
+            {
+                throw new InvalidOperationException(
+                    $"Baked shader blob exceeded SM 5.0 hard constant limit: {totalUint4s} uint4 ({totalUint4s * 16} B) > {HardMaxUint4s} uint4 ({HardMaxUint4s * 16} B).");
+            }
+
+            string shaderName = BuildShaderName(payload.CompositeKey, payload.Variant);
+            int lilRender = (payload.Variant == LilToonRenderVariant.Cutout || payload.Variant == LilToonRenderVariant.CutoutOutline) ? 1
+                          : (payload.Variant == LilToonRenderVariant.Transparent || payload.Variant == LilToonRenderVariant.TransparentOutline) ? 2 : 0;
+            bool hasOutline = payload.Variant == LilToonRenderVariant.OpaqueOutline
+                           || payload.Variant == LilToonRenderVariant.CutoutOutline
+                           || payload.Variant == LilToonRenderVariant.TransparentOutline;
+
+            string tags = lilRender == 0 ? "{\"RenderType\" = \"Opaque\" \"Queue\" = \"Geometry\"}"
+                        : lilRender == 1 ? "{\"RenderType\" = \"TransparentCutout\" \"Queue\" = \"AlphaTest\"}"
+                                         : "{\"RenderType\" = \"Transparent\" \"Queue\" = \"Transparent\"}";
+
+            var sb = new StringBuilder(totalUint4s * 48 + 16384);
+            sb.AppendLine("// Auto-generated by TexZero NDMF Phase 3 Pre-Baker (SM 5.0 Unified uint4 Blob Shader)");
+            sb.AppendLine("// Key: " + payload.CompositeKey + " | Variant: " + payload.Variant + " | Blob: " + totalUint4s + " uint4 (" + (totalUint4s * 16) + " B)");
+            sb.AppendLine("// Baked Slots: " + string.Join(", ", bakedSlots));
+            sb.AppendLine("Shader \"" + shaderName + "\"");
+            sb.AppendLine("{");
+            sb.AppendLine("    Properties");
+            sb.AppendLine("    {");
+            sb.AppendLine(PackedPaletteEncoder.GetMinimalLilToonPropertiesBlock());
+            sb.AppendLine("        [HideInInspector] _TZ_PaletteFilter (\"TexZero Filter Mode\", Int) = " + (payload.BilinearFilter ? "1" : "0"));
+            sb.AppendLine("        [HideInInspector] _TZ_UseForOutline (\"TexZero Outline Reuse\", Float) = 0");
+            sb.AppendLine("    }");
+            sb.AppendLine();
+            bool shadowNeedsBlob = lilRender > 0 || hasBakedOutlineWidth;
+            bool metaNeedsBlob = payload.MainKind != BakedMainEncodingKind.KeepTexture
+                              || payload.EmissionMap != null
+                              || payload.EmissionBlendMask != null;
+            string blobPassGuard;
+            if (shadowNeedsBlob && metaNeedsBlob)
+                blobPassGuard = "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_SHADOWCASTER) || defined(UNITY_PASS_META)";
+            else if (shadowNeedsBlob)
+                blobPassGuard = "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_SHADOWCASTER)";
+            else if (metaNeedsBlob)
+                blobPassGuard = "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_META)";
+            else
+                blobPassGuard = "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD)";
+
+            sb.AppendLine("    HLSLINCLUDE");
+            sb.AppendLine("        #define LIL_RENDER " + lilRender);
+            sb.AppendLine("        #define TZ_BLOB_UINT4S " + totalUint4s);
+            sb.AppendLine("        #if " + blobPassGuard);
+            sb.Append(defines.ToString());
+            sb.AppendLine("        static const uint4 _TZ_Blob[TZ_BLOB_UINT4S] = {");
+            for (int i = 0; i < totalUint4s; i++)
+            {
+                int w = i * 4;
+                sb.Append("            uint4(0x").Append(blobWords[w].ToString("X8")).Append("u, 0x")
+                  .Append(blobWords[w + 1].ToString("X8")).Append("u, 0x")
+                  .Append(blobWords[w + 2].ToString("X8")).Append("u, 0x")
+                  .Append(blobWords[w + 3].ToString("X8")).Append(i + 1 < totalUint4s ? "u)," : "u)").AppendLine();
+            }
+            sb.AppendLine("        };");
+            sb.AppendLine("        #endif");
+            sb.AppendLine("    ENDHLSL");
+            sb.AppendLine();
+            sb.AppendLine("    SubShader");
+            sb.AppendLine("    {");
+            sb.AppendLine("        Tags " + tags);
+            sb.AppendLine("        HLSLINCLUDE");
+            sb.AppendLine(BuildPrunedFeatureDefines(payload.ActiveFeatures, hasBakedOutlineWidth));
+            sb.AppendLine("            #pragma target 5.0");
+            sb.AppendLine("            #pragma fragmentoption ARB_precision_hint_fastest");
+            sb.AppendLine("        ENDHLSL");
+            sb.AppendLine();
+
+            string extraPreInclude = hasBakedOutlineWidth ? "#define LIL_REQUIRE_APP_COLOR\n            " : "";
+
+            sb.AppendLine(BuildPassBlock("FORWARD", "ForwardBase", false,
+                "#pragma multi_compile_fwdbase\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARD",
+                "lil_pass_forward.hlsl", false, extraPreInclude));
+            if (hasOutline)
+            {
+                sb.AppendLine(BuildPassBlock("FORWARD_OUTLINE", "ForwardBase", true,
+                    "#pragma multi_compile_fwdbase\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARD\n            #define LIL_OUTLINE",
+                    "lil_pass_forward.hlsl", false, extraPreInclude));
+            }
+            sb.AppendLine(BuildPassBlock("FORWARD_ADD", "ForwardAdd", false,
+                "#pragma multi_compile_fragment POINT DIRECTIONAL SPOT POINT_COOKIE DIRECTIONAL_COOKIE\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARDADD",
+                "lil_pass_forward.hlsl", true, extraPreInclude));
+            if (hasOutline)
+            {
+                sb.AppendLine(BuildPassBlock("FORWARD_ADD_OUTLINE", "ForwardAdd", true,
+                    "#pragma multi_compile_fragment POINT DIRECTIONAL SPOT POINT_COOKIE DIRECTIONAL_COOKIE\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARDADD\n            #define LIL_OUTLINE",
+                    "lil_pass_forward.hlsl", true, extraPreInclude));
+            }
+            sb.AppendLine(BuildShadowCasterPass(false, lilRender > 0, extraPreInclude));
+            if (hasOutline) sb.AppendLine(BuildShadowCasterPass(true, lilRender > 0 || hasBakedOutlineWidth, extraPreInclude));
+            sb.AppendLine(BuildMetaPass(metaNeedsBlob));
+            sb.AppendLine("    }");
+            sb.AppendLine("    Fallback \"Unlit/Texture\"");
+            sb.AppendLine("    CustomEditor \"lilToon.lilToonInspector\"");
+            sb.AppendLine("}");
+
+            return new GeneratedBlobShaderInfo
+            {
+                ShaderName = shaderName,
+                ShaderSource = sb.ToString().Replace("\r\n", "\n"),
+                TotalUint4s = totalUint4s,
+                TotalBytes = totalUint4s * 16,
+                BakedSlots = bakedSlots
+            };
+        }
+
+        private static void AppendUvCropDefine(StringBuilder defines, UvCropRect crop)
+        {
+            Float4 r = crop.ToShaderRemapVector();
+            defines.AppendLine("        #define TZ_HAS_UV_CROP");
+            defines.AppendLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "        #define TZ_UV_CROP_RECT float4({0:F6}, {1:F6}, {2:F6}, {3:F6})",
+                r.X, r.Y, r.Z, r.W));
+        }
+
+        private static string BuildPrunedFeatureDefines(BakedLilFeatureMask f, bool omitOutlineWidthMaskFeature)
+        {
+            var sb = new StringBuilder(1024);
+            if ((f & BakedLilFeatureMask.AnimateMainUv) != 0) sb.AppendLine("            #define LIL_FEATURE_ANIMATE_MAIN_UV");
+            if ((f & BakedLilFeatureMask.MainToneCorrection) != 0) sb.AppendLine("            #define LIL_FEATURE_MAIN_TONE_CORRECTION");
+            if ((f & BakedLilFeatureMask.MainGradationMap) != 0) sb.AppendLine("            #define LIL_FEATURE_MAIN_GRADATION_MAP");
+            if ((f & BakedLilFeatureMask.AlphaMask) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_ALPHAMASK");
+                sb.AppendLine("            #define LIL_FEATURE_AlphaMask");
+            }
+            if ((f & BakedLilFeatureMask.Shadow) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_SHADOW");
+                sb.AppendLine("            #define LIL_FEATURE_RECEIVE_SHADOW");
+                if ((f & BakedLilFeatureMask.Shadow3rd) != 0) sb.AppendLine("            #define LIL_FEATURE_SHADOW_3RD");
+                if ((f & BakedLilFeatureMask.ShadowStrengthMask) != 0) sb.AppendLine("            #define LIL_FEATURE_ShadowStrengthMask");
+                if ((f & BakedLilFeatureMask.ShadowBorderMask) != 0) sb.AppendLine("            #define LIL_FEATURE_ShadowBorderMask");
+                if ((f & BakedLilFeatureMask.ShadowBlurMask) != 0) sb.AppendLine("            #define LIL_FEATURE_ShadowBlurMask");
+                if ((f & BakedLilFeatureMask.ShadowColorTex) != 0)
+                {
+                    sb.AppendLine("            #define LIL_FEATURE_ShadowColorTex");
+                    sb.AppendLine("            #define LIL_FEATURE_Shadow2ndColorTex");
+                    if ((f & BakedLilFeatureMask.Shadow3rd) != 0) sb.AppendLine("            #define LIL_FEATURE_Shadow3rdColorTex");
+                }
+            }
+            if ((f & BakedLilFeatureMask.RimShade) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_RIMSHADE");
+                sb.AppendLine("            #define LIL_FEATURE_RimShadeMask");
+            }
+            if ((f & BakedLilFeatureMask.Emission1st) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_EMISSION_1ST");
+                if ((f & BakedLilFeatureMask.EmissionMap) != 0) sb.AppendLine("            #define LIL_FEATURE_EmissionMap");
+                if ((f & BakedLilFeatureMask.EmissionBlendMask) != 0) sb.AppendLine("            #define LIL_FEATURE_EmissionBlendMask");
+            }
+            if ((f & BakedLilFeatureMask.Normal1st) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_NORMAL_1ST");
+                if ((f & BakedLilFeatureMask.BumpMap) != 0) sb.AppendLine("            #define LIL_FEATURE_BumpMap");
+            }
+            if ((f & BakedLilFeatureMask.Reflection) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_REFLECTION");
+                if ((f & BakedLilFeatureMask.SmoothnessTex) != 0) sb.AppendLine("            #define LIL_FEATURE_SmoothnessTex");
+                if ((f & BakedLilFeatureMask.MetallicGlossMap) != 0) sb.AppendLine("            #define LIL_FEATURE_MetallicGlossMap");
+                if ((f & BakedLilFeatureMask.ReflectionColorTex) != 0) sb.AppendLine("            #define LIL_FEATURE_ReflectionColorTex");
+            }
+            if ((f & BakedLilFeatureMask.MatCap) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_MATCAP");
+                if ((f & BakedLilFeatureMask.MatCapTex) != 0) sb.AppendLine("            #define LIL_FEATURE_MatCapTex");
+                if ((f & BakedLilFeatureMask.MatCapBlendMask) != 0) sb.AppendLine("            #define LIL_FEATURE_MatCapBlendMask");
+            }
+            if ((f & BakedLilFeatureMask.RimLight) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_RIMLIGHT");
+                if ((f & BakedLilFeatureMask.RimColorTex) != 0) sb.AppendLine("            #define LIL_FEATURE_RimColorTex");
+            }
+            if ((f & BakedLilFeatureMask.Backlight) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_BACKLIGHT");
+                if ((f & BakedLilFeatureMask.BacklightColorTex) != 0) sb.AppendLine("            #define LIL_FEATURE_BacklightColorTex");
+            }
+            if ((f & BakedLilFeatureMask.OutlineToneCorrection) != 0) sb.AppendLine("            #define LIL_FEATURE_OUTLINE_TONE_CORRECTION");
+            sb.AppendLine("            #define LIL_FEATURE_OUTLINE_RECEIVE_SHADOW");
+            if ((f & BakedLilFeatureMask.OutlineTex) != 0) sb.AppendLine("            #define LIL_FEATURE_OutlineTex");
+            if (!omitOutlineWidthMaskFeature && (f & BakedLilFeatureMask.OutlineWidthMask) != 0)
+                sb.AppendLine("            #define LIL_FEATURE_OutlineWidthMask");
+            sb.AppendLine("            #define LIL_OPTIMIZE_APPLY_SHADOW_FA");
+            sb.AppendLine("            #define LIL_OPTIMIZE_USE_FORWARDADD");
+            sb.Append("            #define LIL_OPTIMIZE_USE_VERTEXLIGHT");
+            return sb.ToString();
+        }
+
+        private static string BuildPassBlock(string passName, string lightMode, bool outline, string pragmas, string passInclude, bool isAdd, string extraPreInclude)
+        {
+            string pfx = outline ? "_Outline" : "_";
+            string zWrite = isAdd ? "Off" : "[" + pfx + "ZWrite]";
+            string zTest = isAdd ? "LEqual" : "[" + pfx + "ZTest]";
+            string blend = isAdd
+                ? "[" + pfx + "SrcBlendFA] [" + pfx + "DstBlendFA], Zero One"
+                : "[" + pfx + "SrcBlend] [" + pfx + "DstBlend], [" + pfx + "SrcBlendAlpha] [" + pfx + "DstBlendAlpha]";
+            string blendOp = isAdd
+                ? "[" + pfx + "BlendOpFA], [" + pfx + "BlendOpAlphaFA]"
+                : "[" + pfx + "BlendOp], [" + pfx + "BlendOpAlpha]";
+
+            return
+@"        Pass
+        {
+            Name """ + passName + @"""
+            Tags {""LightMode"" = """ + lightMode + @"""}
+            Stencil
+            {
+                Ref [" + pfx + @"StencilRef]
+                ReadMask [" + pfx + @"StencilReadMask]
+                WriteMask [" + pfx + @"StencilWriteMask]
+                Comp [" + pfx + @"StencilComp]
+                Pass [" + pfx + @"StencilPass]
+                Fail [" + pfx + @"StencilFail]
+                ZFail [" + pfx + @"StencilZFail]
+            }
+            Cull [" + pfx + @"Cull]
+            ZClip [" + pfx + @"ZClip]
+            ZWrite " + zWrite + @"
+            ZTest " + zTest + @"
+            ColorMask [" + pfx + @"ColorMask]
+            Offset [" + pfx + @"OffsetFactor], [" + pfx + @"OffsetUnits]
+            BlendOp " + blendOp + @"
+            Blend " + blend + @"
+            AlphaToMask [" + pfx + @"AlphaToMask]
+
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #define TZ_INCLUDE_BLOB
+            " + pragmas + @"
+            " + extraPreInclude + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""
+            #include ""Packages/com.kitworks.texzero/Shaders/Includes/TexZeroBlockCommon.hlsl""
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/" + passInclude + @"""
+            ENDHLSL
+        }";
+        }
+
+        private static string BuildShadowCasterPass(bool outline, bool needsBlob, string extraPreInclude)
+        {
+            string name = outline ? "SHADOW_CASTER_OUTLINE" : "SHADOW_CASTER";
+            string olDef = outline ? "\n            #define LIL_OUTLINE" : "";
+            string blobDef = needsBlob ? "\n            #define TZ_INCLUDE_BLOB" : "";
+            string blockInclude = needsBlob
+                ? "\n            #include \"Packages/com.kitworks.texzero/Shaders/Includes/TexZeroBlockCommon.hlsl\""
+                : "";
+            string preInc = needsBlob ? extraPreInclude : "";
+            return
+@"        Pass
+        {
+            Name """ + name + @"""
+            Tags {""LightMode"" = ""ShadowCaster""}
+            Offset 1, 1
+            Cull [_Cull]
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile_shadowcaster
+            #pragma multi_compile_instancing
+            #define LIL_PASS_SHADOWCASTER" + olDef + blobDef + @"
+            " + preInc + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_shadowcaster.hlsl""
+            ENDHLSL
+        }";
+        }
+
+        private static string BuildMetaPass(bool needsBlob)
+        {
+            string blobDef = needsBlob ? "\n            #define TZ_INCLUDE_BLOB" : "";
+            string blockInclude = needsBlob
+                ? "\n            #include \"Packages/com.kitworks.texzero/Shaders/Includes/TexZeroBlockCommon.hlsl\""
+                : "";
+            return
+@"        Pass
+        {
+            Name ""META""
+            Tags {""LightMode"" = ""Meta""}
+            Cull Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma shader_feature EDITOR_VISUALIZATION
+            #define LIL_PASS_META" + blobDef + @"
+            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_meta.hlsl""
+            ENDHLSL
+        }";
+        }
+    }
+}

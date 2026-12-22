@@ -10,17 +10,19 @@ namespace KitWorks.TexZero
     {
         public string ContentHash;
         public LilToonRenderVariant Variant;
+        public string EncodingKind = "PackedPalette";
         public int GridWidth;
         public int GridHeight;
         public int PaletteSize;
         public int TotalConstantBytes;
         public bool BilinearFilter;
+        public string BakedSlotsSummary;
         public Shader BakedShader;
     }
 
     /// <summary>
-    /// Stores references to pre-baked PackedPaletteShader assets generated in Editor.
-    /// Read-only during NDMF build (zero dynamic .shader generation or AssetDatabase.Refresh at build time).
+    /// Stores references to pre-baked BlockBC1 / VQ-BC1 / PackedPalette / Secondary-Blob shader assets generated in Editor.
+    /// Read-only during NDMF build and NDMF real-time preview (zero dynamic .shader generation or AssetDatabase.Refresh).
     /// </summary>
     [CreateAssetMenu(menuName = "TexZero/Baked Shader Cache", fileName = "TexZeroBakedShaderCache")]
     public sealed class TexZeroBakedShaderCache : ScriptableObject
@@ -28,6 +30,12 @@ namespace KitWorks.TexZero
         public List<TexZeroBakedShaderEntry> Entries = new List<TexZeroBakedShaderEntry>();
 
         public Shader FindBakedShader(string contentHash, LilToonRenderVariant variant)
+        {
+            TexZeroBakedShaderEntry entry = FindEntry(contentHash, variant);
+            return entry != null ? entry.BakedShader : null;
+        }
+
+        public TexZeroBakedShaderEntry FindEntry(string contentHash, LilToonRenderVariant variant)
         {
             if (string.IsNullOrEmpty(contentHash) || Entries == null) return null;
             for (int i = 0; i < Entries.Count; i++)
@@ -37,7 +45,7 @@ namespace KitWorks.TexZero
                     string.Equals(e.ContentHash, contentHash, StringComparison.OrdinalIgnoreCase) &&
                     e.Variant == variant)
                 {
-                    return e.BakedShader;
+                    return e;
                 }
             }
             return null;

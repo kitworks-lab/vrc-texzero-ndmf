@@ -9,9 +9,9 @@ using UnityEngine;
 namespace KitWorks.TexZero.Editor
 {
     /// <summary>
-    /// Explicit Editor-only pre-baker for PackedPaletteShader assets.
-    /// Generates static const uint[] .shader files into the cache folder and registers them in TexZeroBakedShaderCache.
-    /// NEVER called during NDMF build.
+    /// Explicit Editor-only pre-baker for SM 5.0 BlockBC1, VQ-BC1, PackedPalette, and Secondary-Blob shaders.
+    /// Generates static const uint4[] .shader files into the cache folder and registers them in TexZeroBakedShaderCache.
+    /// NEVER called during NDMF build or NDMF real-time preview.
     /// </summary>
     public static class TexZeroPackedShaderBaker
     {
@@ -23,16 +23,221 @@ namespace KitWorks.TexZero.Editor
             if (material == null) throw new ArgumentNullException(nameof(material));
             if (optimizer == null) throw new ArgumentNullException(nameof(optimizer));
 
-            Texture2D mainTex = material.HasProperty("_MainTex") ? material.GetTexture("_MainTex") as Texture2D : null;
-            if (mainTex == null) return null;
+            TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(material);
+            TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(material, optimizer, rule, null, null);
+            plan.PaletteBilinear = bilinearFilter;
+            if (!plan.NeedsBakedBlobShader && plan.MainTex != null)
+            {
+                plan.EffectiveMainMode = TexZeroMode.PackedPaletteShader;
+                plan.BakedMainKind = BakedMainEncodingKind.PackedPalette;
+            }
+            return PreBakePlan(plan, optimizer);
+        }
 
-            RgbaImage img = TexZeroTextureReader.ReadRgbaImage(mainTex, 256);
-            if (img == null) return null;
+        public static TexZeroBakedShaderEntry PreBakePlan(TexZeroMaterialBakePlan plan, TexZeroAvatarOptimizer optimizer)
+        {
+            if (plan == null) throw new ArgumentNullException(nameof(plan));
+            if (optimizer == null) throw new ArgumentNullException(nameof(optimizer));
+            if (!plan.NeedsBakedBlobShader) return null;
 
-            LilToonRenderVariant variant = TexZeroShaderResolver.ClassifyVariant(material);
             TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(optimizer.QualityPreset);
+            int hardMaxU4 = Math.Min(TexZeroBakedShaderGenerator.HardMaxUint4s, preset.ShaderMaxConstantBytes / 16);
 
-            return PreBakeImage(img, variant, preset, optimizer, bilinearFilter);
+            // Estimate conservative secondary budget reservation so Main + Secondary always fit <= 3840 uint4 (60 KB)
+            int reservedSecU4 = 0;
+            for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
+            {
+                TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
+                if (sp.IsNormalMap) reservedSecU4 += 512;          // up to 8 KB (64x64 8bpc or 96x96 4bpc)
+                else if (sp.IsColorBc1) reservedSecU4 += 512;      // up to 8 KB (128x128 BC1)
+                else reservedSecU4 += 288;                         // up to 4.5 KB (96x96 4-bit mask)
+            }
+            // Never starve MainTex below 2048 uint4 (32 KB) when Main is baked
+            if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && hardMaxU4 - reservedSecU4 < 2048)
+            {
+                reservedSecU4 = Math.Max(0, hardMaxU4 - 2048);
+            }
+
+            int mainBudgetU4 = Math.Max(512, hardMaxU4 - reservedSecU4);
+            var payload = new BakedShaderPayload
+            {
+                CompositeKey = plan.CompositeBakeHash,
+                Variant = plan.RenderVariant,
+                MainKind = plan.BakedMainKind,
+                BilinearFilter = plan.PaletteBilinear,
+                ActiveFeatures = plan.ActiveFeatures,
+                MainUvCrop = plan.MainUvCrop
+            };
+
+            int usedU4 = 0;
+            int gridW = 0, gridH = 0, palCount = 0;
+            string encKind = "SecondaryBlob";
+
+            // 1. Encode MainTex at full working resolution (512px for VQ-BC1, 1024px when Active-UV cropped!)
+            if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
+            {
+                int readRes = plan.MainUvCrop.IsCropped ? 1024 : 512;
+                RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
+                if (mainImg == null) return null;
+
+                if (plan.BakedMainKind == BakedMainEncodingKind.VqBc1)
+                {
+                    VqBc1Result vq = VqBc1Encoder.Encode(
+                        mainImg,
+                        preset.VqBc1Resolution,
+                        preset.VqBc1DictSize,
+                        mainBudgetU4 * 16,
+                        plan.MainUvCrop);
+                    payload.MainVqBc1 = vq;
+                    usedU4 += vq.TotalUint4s;
+                    gridW = vq.Width;
+                    gridH = vq.Height;
+                    palCount = vq.DictSize;
+                    encKind = "VqBc1";
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.BlockBC1)
+                {
+                    BlockBC1Result bc1 = BlockBC1Encoder.Encode(
+                        mainImg,
+                        preset.BlockBc1Resolution,
+                        mainBudgetU4 * 16,
+                        plan.MainUvCrop);
+                    payload.MainBlockBc1 = bc1;
+                    usedU4 += bc1.TotalUint4s;
+                    gridW = bc1.Width;
+                    gridH = bc1.Height;
+                    palCount = bc1.BlocksX * bc1.BlocksY;
+                    encKind = "BlockBC1";
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.PackedPalette)
+                {
+                    RgbaImage cropped = mainImg.CropAndResizeBilinear(plan.MainUvCrop, Math.Min(256, mainImg.Width), Math.Min(256, mainImg.Height));
+                    PackedPaletteResult pal = PackedPaletteEncoder.Encode(
+                        cropped,
+                        preset.PaletteResolution,
+                        preset.PaletteColors,
+                        Math.Min(preset.PaletteMaxConstantBytes, mainBudgetU4 * 16));
+                    payload.MainPackedPalette = pal;
+                    usedU4 += (pal.PaletteRgba8.Length + pal.PackedPixels.Length + 7) / 4;
+                    gridW = pal.GridWidth;
+                    gridH = pal.GridHeight;
+                    palCount = pal.PaletteSize;
+                    encKind = "PackedPalette";
+                }
+            }
+
+            // 2. Encode Secondary Slots into remaining uint4 budget (strictly <= hardMaxU4)
+            int remainingSlots = plan.BakedSecondarySlots.Count;
+            for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
+            {
+                TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
+                int availU4 = Math.Max(0, hardMaxU4 - usedU4 - 16); // 16 uint4 alignment safety margin
+                int slotBudgetU4 = Math.Max(64, availU4 / Math.Max(1, remainingSlots));
+                remainingSlots--;
+                if (availU4 < 64) break;
+
+                if (sp.IsNormalMap && sp.PropertyName == "_BumpMap")
+                {
+                    RgbaImage nImg = TexZeroTextureReader.ReadNormalImage(sp.Texture, 256);
+                    if (nImg != null)
+                    {
+                        int bpc = slotBudgetU4 >= 512 ? 8 : 4;
+                        PackedNormal2ChResult norm = SecondarySlotEncoder.EncodeNormal2Ch(nImg, sp.TargetResolution, bpc, Math.Min(slotBudgetU4, availU4));
+                        payload.BumpMap = norm;
+                        usedU4 += norm.TotalUint4s + 1;
+                    }
+                }
+                else if (sp.IsEmission && sp.PropertyName == "_EmissionMap")
+                {
+                    RgbaImage eImg = TexZeroTextureReader.ReadRgbaImage(sp.Texture, 256);
+                    if (eImg != null)
+                    {
+                        BlockBC1Result emi = BlockBC1Encoder.Encode(eImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16);
+                        payload.EmissionMap = emi;
+                        usedU4 += emi.TotalUint4s + 1;
+                    }
+                }
+                else if (sp.PropertyName == "_ShadowColorTex")
+                {
+                    RgbaImage sImg = TexZeroTextureReader.ReadRgbaImage(sp.Texture, 256);
+                    if (sImg != null)
+                    {
+                        BlockBC1Result sc = BlockBC1Encoder.Encode(sImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16);
+                        payload.ShadowColorTex = sc;
+                        usedU4 += sc.TotalUint4s + 1;
+                    }
+                }
+                else if (sp.IsMask4Bit)
+                {
+                    RgbaImage mImg = TexZeroTextureReader.ReadLinearMaskImage(sp.Texture, 256);
+                    if (mImg != null)
+                    {
+                        PackedMask4BitResult mask = SecondarySlotEncoder.EncodeMask4Bit(sp.PropertyName, mImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4));
+                        AssignMaskToPayload(payload, sp.PropertyName, mask);
+                        usedU4 += mask.TotalUint4s + 1;
+                    }
+                }
+            }
+
+            GeneratedBlobShaderInfo generated = TexZeroBakedShaderGenerator.Generate(payload);
+
+            string outputFolder = string.IsNullOrEmpty(optimizer.PreBakeOutputFolder)
+                ? "Assets/TexZeroCache"
+                : optimizer.PreBakeOutputFolder.TrimEnd('/', '\\');
+            string shaderDir = outputFolder + "/Shaders";
+            EnsureAssetDirectory(shaderDir);
+
+            string shaderAssetPath = $"{shaderDir}/TexZero_Baked_{plan.CompositeBakeHash}_{plan.RenderVariant}.shader";
+            File.WriteAllText(shaderAssetPath, generated.ShaderSource, new UTF8Encoding(false));
+
+            AssetDatabase.ImportAsset(shaderAssetPath, ImportAssetOptions.ForceUpdate);
+            Shader loadedShader = AssetDatabase.LoadAssetAtPath<Shader>(shaderAssetPath);
+            if (loadedShader == null)
+            {
+                AssetDatabase.Refresh();
+                loadedShader = AssetDatabase.LoadAssetAtPath<Shader>(shaderAssetPath);
+            }
+
+            TexZeroBakedShaderCache cache = EnsureCacheAsset(optimizer, outputFolder);
+            var entry = new TexZeroBakedShaderEntry
+            {
+                ContentHash = plan.CompositeBakeHash,
+                Variant = plan.RenderVariant,
+                EncodingKind = encKind,
+                GridWidth = gridW,
+                GridHeight = gridH,
+                PaletteSize = palCount,
+                TotalConstantBytes = generated.TotalBytes,
+                BilinearFilter = plan.PaletteBilinear,
+                BakedSlotsSummary = string.Join(", ", generated.BakedSlots),
+                BakedShader = loadedShader
+            };
+            cache.Upsert(entry);
+
+            // Also upsert under legacy MainTexHash when pure PackedPalette without secondary slots for backward compat
+            if (plan.BakedMainKind == BakedMainEncodingKind.PackedPalette &&
+                plan.BakedSecondarySlots.Count == 0 && !string.IsNullOrEmpty(plan.MainTexHash) &&
+                plan.MainTexHash != plan.CompositeBakeHash)
+            {
+                cache.Upsert(new TexZeroBakedShaderEntry
+                {
+                    ContentHash = plan.MainTexHash,
+                    Variant = plan.RenderVariant,
+                    EncodingKind = encKind,
+                    GridWidth = gridW,
+                    GridHeight = gridH,
+                    PaletteSize = palCount,
+                    TotalConstantBytes = generated.TotalBytes,
+                    BilinearFilter = plan.PaletteBilinear,
+                    BakedSlotsSummary = entry.BakedSlotsSummary,
+                    BakedShader = loadedShader
+                });
+            }
+
+            EditorUtility.SetDirty(cache);
+            EditorUtility.SetDirty(optimizer);
+            AssetDatabase.SaveAssets();
+            return entry;
         }
 
         public static TexZeroBakedShaderEntry PreBakeImage(
@@ -43,10 +248,7 @@ namespace KitWorks.TexZero.Editor
             bool bilinearFilter = false)
         {
             PackedPaletteResult packed = PackedPaletteEncoder.Encode(
-                image,
-                preset.PaletteResolution,
-                preset.PaletteColors,
-                preset.PaletteMaxConstantBytes);
+                image, preset.PaletteResolution, preset.PaletteColors, preset.PaletteMaxConstantBytes);
 
             string outputFolder = string.IsNullOrEmpty(optimizer.PreBakeOutputFolder)
                 ? "Assets/TexZeroCache"
@@ -71,11 +273,13 @@ namespace KitWorks.TexZero.Editor
             {
                 ContentHash = packed.ContentHash,
                 Variant = variant,
+                EncodingKind = "PackedPalette",
                 GridWidth = packed.GridWidth,
                 GridHeight = packed.GridHeight,
                 PaletteSize = packed.PaletteSize,
                 TotalConstantBytes = packed.TotalConstantBytes,
                 BilinearFilter = bilinearFilter,
+                BakedSlotsSummary = "_MainTex(PackedPal)",
                 BakedShader = loadedShader
             };
             cache.Upsert(entry);
@@ -88,50 +292,66 @@ namespace KitWorks.TexZero.Editor
         public static int PreBakeAllEligibleMaterials(TexZeroAvatarOptimizer optimizer)
         {
             if (optimizer == null) return 0;
+
+            TexZeroAvatarGuardScanResult guardScan = TexZeroAnimationGuard.ScanAvatar(optimizer.gameObject);
             Renderer[] renderers = optimizer.GetComponentsInChildren<Renderer>(true);
-            var visited = new HashSet<Material>();
-            AutoThresholds thresholds = optimizer.BuildAutoThresholds();
-            int bakedCount = 0;
+            var materialUsers = new Dictionary<Material, List<(Renderer, int)>>();
+            var orderedMaterials = new List<Material>();
 
             for (int r = 0; r < renderers.Length; r++)
             {
+                if (renderers[r] == null) continue;
                 Material[] mats = renderers[r].sharedMaterials;
                 if (mats == null) continue;
-                for (int i = 0; i < mats.Length; i++)
+                for (int sm = 0; sm < mats.Length; sm++)
                 {
-                    Material m = mats[i];
-                    if (m == null || !visited.Add(m) || !TexZeroShaderResolver.IsLilToonCompatible(m.shader)) continue;
-
-                    TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(m);
-                    TexZeroMode mode = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
-                    bool shouldBake = mode == TexZeroMode.PackedPaletteShader;
-
-                    if (!shouldBake && mode == TexZeroMode.Auto)
+                    Material m = mats[sm];
+                    if (m == null || !TexZeroShaderResolver.IsLilToonCompatible(m.shader)) continue;
+                    if (!materialUsers.TryGetValue(m, out var list))
                     {
-                        Texture2D mainTex = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") as Texture2D : null;
-                        if (mainTex != null && !optimizer.IsDelicateProtectedMaterial(m, mainTex))
-                        {
-                            RgbaImage img = TexZeroTextureReader.ReadRgbaImage(mainTex, 256);
-                            if (img != null)
-                            {
-                                AutoModeDecision dec = ImageAnalyzer.DecideAutoMode(img, mainTex.width, mainTex.height, true, thresholds);
-                                shouldBake = dec.RecommendedMode == TexZeroMode.PackedPaletteShader;
-                            }
-                        }
+                        list = new List<(Renderer, int)>();
+                        materialUsers[m] = list;
+                        orderedMaterials.Add(m);
                     }
-
-                    if (shouldBake)
-                    {
-                        Texture2D mt = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") as Texture2D : null;
-                        ImageAnalysisMetrics am = mt != null ? ImageAnalyzer.Analyze(TexZeroTextureReader.ReadRgbaImage(mt, 128), mt.width, mt.height) : null;
-                        TexZeroPaletteFilterMode fp = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
-                        bool bilinear = TexZeroMaterialConverter.ResolvePaletteBilinear(fp, am);
-                        TexZeroBakedShaderEntry e = PreBakeMaterial(m, optimizer, bilinear);
-                        if (e != null && e.BakedShader != null) bakedCount++;
-                    }
+                    list.Add((renderers[r], sm));
                 }
             }
+
+            int bakedCount = 0;
+            for (int i = 0; i < orderedMaterials.Count; i++)
+            {
+                Material m = orderedMaterials[i];
+                TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(m);
+                TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(m);
+                TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(m, optimizer, rule, materialUsers[m], guard);
+                if (!plan.NeedsBakedBlobShader) continue;
+
+                // Skip if already baked with exact same composite hash & variant
+                if (optimizer.BakedShaderCache != null &&
+                    optimizer.BakedShaderCache.FindBakedShader(plan.CompositeBakeHash, plan.RenderVariant) != null)
+                {
+                    bakedCount++;
+                    continue;
+                }
+
+                TexZeroBakedShaderEntry e = PreBakePlan(plan, optimizer);
+                if (e != null && e.BakedShader != null) bakedCount++;
+            }
             return bakedCount;
+        }
+
+        private static void AssignMaskToPayload(BakedShaderPayload payload, string prop, PackedMask4BitResult mask)
+        {
+            switch (prop)
+            {
+                case "_AlphaMask": payload.AlphaMask = mask; break;
+                case "_EmissionBlendMask": payload.EmissionBlendMask = mask; break;
+                case "_ShadowStrengthMask": payload.ShadowStrengthMask = mask; break;
+                case "_OutlineWidthMask": payload.OutlineWidthMask = mask; break;
+                case "_RimColorTex": payload.RimColorMask = mask; break;
+                case "_MatCapBlendMask": payload.MatCapBlendMask = mask; break;
+                case "_BacklightColorTex": payload.BacklightColorMask = mask; break;
+            }
         }
 
         private static TexZeroBakedShaderCache EnsureCacheAsset(TexZeroAvatarOptimizer optimizer, string outputFolder)
@@ -161,9 +381,7 @@ namespace KitWorks.TexZero.Editor
             {
                 string next = current + "/" + parts[i];
                 if (!AssetDatabase.IsValidFolder(next))
-                {
                     AssetDatabase.CreateFolder(current, parts[i]);
-                }
                 current = next;
             }
         }

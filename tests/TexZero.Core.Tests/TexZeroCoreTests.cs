@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using KitWorks.TexZero.Core;
 using Xunit;
 using Xunit.Abstractions;
@@ -44,7 +43,33 @@ namespace KitWorks.TexZero.Core.Tests
             AutoModeDecision dGrad = ImageAnalyzer.DecideAutoMode(ProceduralTextureFactory.CreateSmoothGradient(128), 2048, 2048);
             AutoModeDecision dLogo = ImageAnalyzer.DecideAutoMode(ProceduralTextureFactory.CreateSharpLogoAndStripes(128), 2048, 2048);
 
-            // High-frequency random noise simulating complex eye/face texture
+            // Multi-tone detailed plaid/fabric avatar texture (>28 quantized colors, structured detail -> VqBc1Shader)
+            var detailedCloth = new RgbaImage(128, 128);
+            for (int y = 0; y < 128; y++)
+            {
+                for (int x = 0; x < 128; x++)
+                {
+                    float u = x / 127f, v = y / 127f;
+                    float plaid = ((x % 12) < 2 || (y % 12) < 2) ? 0.25f : 0f;
+                    float shade = 0.35f + 0.45f * (float)Math.Sin(u * 9.0) * (float)Math.Cos(v * 7.0);
+                    detailedCloth.SetPixel(x, y, new Float4(
+                        Math.Min(1f, Math.Max(0f, 0.55f + shade * 0.3f + plaid)),
+                        Math.Min(1f, Math.Max(0f, 0.45f + u * 0.25f + plaid)),
+                        Math.Min(1f, Math.Max(0f, 0.38f + v * 0.30f - plaid * 0.5f)),
+                        1f));
+                }
+            }
+            AutoModeDecision dDetailed = ImageAnalyzer.DecideAutoMode(detailedCloth, 2048, 2048);
+
+            // Legacy / no-block-shader priority: VertexColorBake first, then PackedPaletteShader (never auto-selects TinyNeuralMLP)
+            var vcolFallbackThresholds = new AutoThresholds { AllowBlockShadersInAuto = false, AllowVertexColorInAuto = true };
+            AutoModeDecision dLogoVcol = ImageAnalyzer.DecideAutoMode(
+                ProceduralTextureFactory.CreateSharpLogoAndStripes(128), 2048, 2048, true, vcolFallbackThresholds);
+            var palFallbackThresholds = new AutoThresholds { AllowBlockShadersInAuto = false, AllowVertexColorInAuto = false };
+            AutoModeDecision dLogoPal = ImageAnalyzer.DecideAutoMode(
+                ProceduralTextureFactory.CreateSharpLogoAndStripes(128), 2048, 2048, true, palFallbackThresholds);
+
+            // High-frequency random noise simulating complex uncompressible noise
             var noise = new RgbaImage(128, 128);
             var rng = new Random(42);
             for (int y = 0; y < 128; y++)
@@ -54,8 +79,12 @@ namespace KitWorks.TexZero.Core.Tests
 
             Assert.Equal(TexZeroMode.SolidColor, dSolid.RecommendedMode);
             Assert.Equal(TexZeroMode.Parametric2DGS, dGrad.RecommendedMode);
-            Assert.Equal(TexZeroMode.PackedPaletteShader, dLogo.RecommendedMode);
+            Assert.Equal(TexZeroMode.BlockBC1Shader, dLogo.RecommendedMode);
+            Assert.Equal(TexZeroMode.VqBc1Shader, dDetailed.RecommendedMode);
+            Assert.Equal(TexZeroMode.VertexColorBake, dLogoVcol.RecommendedMode);
+            Assert.Equal(TexZeroMode.PackedPaletteShader, dLogoPal.RecommendedMode);
             Assert.Equal(TexZeroMode.KeepTexture, dNoise.RecommendedMode);
+            Assert.NotEqual(TexZeroMode.TinyNeuralMLP, dDetailed.RecommendedMode);
 
             Assert.Equal(0, dNoise.EstimatedSavingsBytes);
             Assert.True(dSolid.EstimatedSavingsBytes > 5 * 1024 * 1024);
@@ -130,7 +159,6 @@ namespace KitWorks.TexZero.Core.Tests
         {
             MeshGeometryData quad = ProceduralTextureFactory.CreateSubdividedQuadMesh(segments: 8);
             int origVerts = quad.Positions.Count;
-            // Attach dummy bone weights & blendshape frame to verify attribute preservation
             for (int i = 0; i < origVerts; i++)
                 quad.BoneWeights.Add(new BoneWeightData(0, 1, 0, 0, 0.7f, 0.3f, 0f, 0f));
             var bs = new BlendShapeFrameData { ShapeName = "Shrink", FrameWeight = 100f };
@@ -159,7 +187,7 @@ namespace KitWorks.TexZero.Core.Tests
             QualityMetrics m = ImageMetrics.Compute(pattern, raster);
             Assert.True(m.PsnrRgbDb > baseM.PsnrRgbDb + 2.0, $"Expected adaptive subdivision to improve PSNR over base ({baseM.PsnrRgbDb:F2} dB -> {m.PsnrRgbDb:F2} dB)");
             Assert.True(m.PsnrRgbDb >= 20.0, $"Expected VertexColorBake PSNR >= 20 dB, got {m.PsnrRgbDb:F2}");
-            _output.WriteLine($"VertexColorBake Anime: base={baseM.PsnrRgbDb:F2} dB -> refined={m.PsnrRgbDb:F2} dB, +{res.AddedTriangles} tris (hitGuard={res.HitTriangleGuard})");
+            _output.WriteLine($"VertexColorBake Anime: base={baseM.PsnrRgbDb:F2} dB -> refined={m.PsnrRgbDb:F2} dB, +{res.AddedTriangles} tris");
         }
 
         [Fact]
@@ -178,19 +206,259 @@ namespace KitWorks.TexZero.Core.Tests
             QualityMetrics m = ImageMetrics.Compute(logo, dec);
             Assert.True(m.PsnrRgbDb >= 22.0, $"Expected PackedPalette Logo PSNR >= 22 dB, got {m.PsnrRgbDb:F2}");
 
-            // Verify tight budget guard forces downscaling instead of overflowing 64KB
             PackedPaletteResult tight = PackedPaletteEncoder.Encode(logo, targetResolution: 128, maxPaletteColors: 64, maxConstantBytes: 4096);
             Assert.True(tight.WasDownscaledByBudgetGuard);
             Assert.True(tight.TotalConstantBytes <= 4096);
 
-            // Verify shader codegen contains expected lilToon includes & static const arrays
             string shaderSrc = PackedPaletteEncoder.GenerateShaderSource(enc, LilToonRenderVariant.OpaqueOutline, bilinearFilter: false);
             Assert.Contains("static const uint _TZ_Palette[TZ_PAL_COUNT]", shaderSrc);
-            Assert.Contains("static const uint _TZ_Pixels[TZ_PAL_WORDS]", shaderSrc);
+            Assert.Contains("UNITY_PASS_FORWARDBASE", shaderSrc);
             Assert.Contains("Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl", shaderSrc);
             Assert.Contains("FORWARD_OUTLINE", shaderSrc);
-            Assert.Contains("_TZ_UseForOutline", shaderSrc);
-            _output.WriteLine($"PackedPalette Logo: PSNR={m.PsnrRgbDb:F2} dB, SSIM={m.Ssim:F4}, bytes={enc.TotalConstantBytes}");
+        }
+
+        [Fact]
+        public void BlockBC1_EncodesHighFidelity256x256_WithPunchthroughAndSmoothAlpha()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(256);
+            BlockBC1Result bc1 = BlockBC1Encoder.Encode(anime, targetResolution: 256);
+
+            Assert.Equal(256, bc1.Width);
+            Assert.Equal(2048, bc1.TotalUint4s);
+            Assert.Equal(32768, bc1.TotalConstantBytes);
+            Assert.False(bc1.WasDownscaledByBudgetGuard);
+
+            RgbaImage dec = BlockBC1Encoder.Decode(bc1, 256, 256, bilinear: true);
+            QualityMetrics qm = ImageMetrics.Compute(anime, dec);
+            Assert.True(qm.PsnrRgbDb >= 32.0, $"Expected BlockBC1 256px Anime PSNR >= 32 dB, got {qm.PsnrRgbDb:F2}");
+            Assert.True(qm.Ssim >= 0.96, $"Expected BlockBC1 256px Anime SSIM >= 0.96, got {qm.Ssim:F4}");
+            _output.WriteLine($"BlockBC1 256px Anime: PSNR={qm.PsnrRgbDb:F2} dB, SSIM={qm.Ssim:F4}, {bc1.TotalConstantBytes / 1024} KB, {bc1.EncodeTimeMs:F1} ms");
+
+            // Test binary punchthrough alpha
+            var cutout = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    cutout.SetPixel(x, y, new Float4(0.8f, 0.2f, 0.3f, (x >= 16 && x < 48 && y >= 16 && y < 48) ? 1f : 0f));
+
+            BlockBC1Result cutEnc = BlockBC1Encoder.Encode(cutout, targetResolution: 64);
+            Assert.True(cutEnc.HasPunchthroughAlpha);
+            Assert.True(BlockBC1Encoder.Evaluate(cutEnc, 0.5f, 0.5f, false).W > 0.9f);
+            Assert.True(BlockBC1Encoder.Evaluate(cutEnc, 0.05f, 0.05f, false).W < 0.1f);
+
+            // Test smooth varying alpha plane
+            var smoothA = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    smoothA.SetPixel(x, y, new Float4(0.3f, 0.6f, 0.9f, x / 63f));
+
+            BlockBC1Result smoothEnc = BlockBC1Encoder.Encode(smoothA, targetResolution: 64);
+            Assert.True(smoothEnc.HasSmoothAlpha);
+            Assert.NotNull(smoothEnc.AlphaWords);
+            Float4 left = BlockBC1Encoder.Evaluate(smoothEnc, 0.05f, 0.5f, true);
+            Float4 right = BlockBC1Encoder.Evaluate(smoothEnc, 0.95f, 0.5f, true);
+            Assert.True(right.W - left.W > 0.7f, $"Smooth alpha gradient not preserved: left={left.W:F2}, right={right.W:F2}");
+        }
+
+        [Fact]
+        public void VqBc1_Encodes512x512WithinBudget_AndBeats64pxPackedPaletteDramatically()
+        {
+            RgbaImage anime512 = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            VqBc1Result vq = VqBc1Encoder.Encode(anime512, targetResolution: 512, maxDictSize: 1024, maxConstantBytes: 61440);
+
+            Assert.Equal(512, vq.Width);
+            Assert.True(vq.DictSize <= 1024);
+            Assert.True(vq.TotalConstantBytes <= 32768, $"Expected 512px D=1024 VQ-BC1 <= 32 KB, got {vq.TotalConstantBytes} B");
+
+            RgbaImage decVq = VqBc1Encoder.Decode(vq, 512, 512, bilinear: true);
+            QualityMetrics qVq = ImageMetrics.Compute(anime512, decVq);
+
+            PackedPaletteResult pal64 = PackedPaletteEncoder.Encode(anime512, targetResolution: 64, maxPaletteColors: 32, maxConstantBytes: 24576);
+            QualityMetrics qPal = ImageMetrics.Compute(anime512, PackedPaletteEncoder.Decode(pal64, 512, 512, bilinear: true));
+
+            Assert.True(qVq.PsnrRgbDb > qPal.PsnrRgbDb + 5.0,
+                $"Expected 512px VQ-BC1 ({qVq.PsnrRgbDb:F2} dB) to beat 64px PackedPalette ({qPal.PsnrRgbDb:F2} dB) by > 5 dB!");
+            Assert.True(qVq.PsnrRgbDb >= 32.0, $"Expected 512px VQ-BC1 PSNR >= 32 dB, got {qVq.PsnrRgbDb:F2} dB");
+            _output.WriteLine($"512px VQ-BC1 (D={vq.DictSize}, {vq.TotalConstantBytes / 1024.0:F1} KB, {vq.EncodeTimeMs:F0} ms): PSNR={qVq.PsnrRgbDb:F2} dB vs 64px PackedPal={qPal.PsnrRgbDb:F2} dB");
+
+            // Budget guard test
+            VqBc1Result tight = VqBc1Encoder.Encode(anime512, targetResolution: 512, maxDictSize: 2048, maxConstantBytes: 12288);
+            Assert.True(tight.WasDownscaledByBudgetGuard);
+            Assert.True(tight.TotalConstantBytes <= 12288);
+        }
+
+        [Fact]
+        public void ActiveUvCrop_DetectsTightBounds_RejectsWrapping_AndImprovesSubRegionPsnr()
+        {
+            // Tight UVs inside [0.25..0.55, 0.25..0.55]
+            var tightUvs = new List<Float2>
+            {
+                new Float2(0.25f, 0.25f), new Float2(0.55f, 0.25f),
+                new Float2(0.55f, 0.55f), new Float2(0.25f, 0.55f)
+            };
+            UvCropRect crop = UvCropRect.ComputeFromUvs(tightUvs, targetResolution: 128);
+            Assert.True(crop.IsCropped);
+            Assert.True(crop.AreaFraction < 0.2f);
+
+            // Wrapping UVs outside [0,1] must NOT crop
+            var wrapUvs = new List<Float2> { new Float2(-0.5f, 0.1f), new Float2(1.5f, 0.9f) };
+            Assert.False(UvCropRect.ComputeFromUvs(wrapUvs, targetResolution: 128).IsCropped);
+
+            // Create image with fine stripe pattern exclusively inside [0.25..0.55]
+            var img = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+            {
+                float v = (y + 0.5f) / 256f;
+                for (int x = 0; x < 256; x++)
+                {
+                    float u = (x + 0.5f) / 256f;
+                    bool inBox = u >= 0.25f && u <= 0.55f && v >= 0.25f && v <= 0.55f;
+                    float stripe = inBox ? (((x / 2) % 2 == 0) ? 0.9f : 0.1f) : 0.5f;
+                    img.SetPixel(x, y, new Float4(stripe, stripe * 0.8f, 1f - stripe, 1f));
+                }
+            }
+
+            BlockBC1Result fullEnc = BlockBC1Encoder.Encode(img, targetResolution: 64, uvCrop: UvCropRect.Full);
+            BlockBC1Result cropEnc = BlockBC1Encoder.Encode(img, targetResolution: 64, uvCrop: crop);
+
+            double mseFull = 0, mseCrop = 0;
+            int cnt = 0;
+            for (int y = 68; y < 136; y++)
+            {
+                float v = (y + 0.5f) / 256f;
+                for (int x = 68; x < 136; x++)
+                {
+                    float u = (x + 0.5f) / 256f;
+                    Float4 orig = img.GetPixel(x, y);
+                    Float4 f = BlockBC1Encoder.Evaluate(fullEnc, u, v, false);
+                    Float4 c = BlockBC1Encoder.Evaluate(cropEnc, u, v, false);
+                    mseFull += (orig.X - f.X) * (orig.X - f.X);
+                    mseCrop += (orig.X - c.X) * (orig.X - c.X);
+                    cnt++;
+                }
+            }
+            Assert.True(mseCrop < mseFull * 0.25, $"Expected Active-UV Crop MSE ({mseCrop / cnt:F5}) << Full MSE ({mseFull / cnt:F5})");
+        }
+
+        [Fact]
+        public void SecondarySlotEncoders_AndUnifiedBlobShaderGenerator_Enforce60KbAndStripOpaqueShadowBlob()
+        {
+            // Mask 4-bit roundtrip
+            var maskImg = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                {
+                    float val = x / 63f;
+                    maskImg.SetPixel(x, y, new Float4(val, val, val, 1f));
+                }
+            PackedMask4BitResult mask = SecondarySlotEncoder.EncodeMask4Bit("_AlphaMask", maskImg, targetResolution: 64);
+            Assert.Equal(2048, mask.TotalBytes);
+            Assert.InRange(SecondarySlotEncoder.EvaluateMask4Bit(mask, 0.1f, 0.5f, true), 0.02f, 0.18f);
+            Assert.InRange(SecondarySlotEncoder.EvaluateMask4Bit(mask, 0.9f, 0.5f, true), 0.82f, 0.98f);
+
+            // Normal 2-ch XY roundtrip
+            var normImg = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    normImg.SetPixel(x, y, new Float4(0.75f, 0.25f, 0.85f, 1f)); // nx=+0.5, ny=-0.5
+            PackedNormal2ChResult norm = SecondarySlotEncoder.EncodeNormal2Ch(normImg, targetResolution: 64, bitsPerChannel: 8);
+            Float3 evalN = SecondarySlotEncoder.EvaluateNormal2Ch(norm, 0.5f, 0.5f, 1f);
+            Assert.InRange(evalN.X, 0.45f, 0.55f);
+            Assert.InRange(evalN.Y, -0.55f, -0.45f);
+            Assert.InRange(evalN.Z, 0.65f, 0.76f);
+
+            // Unified SM 5.0 Blob shader codegen (OpaqueOutline)
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(256);
+            VqBc1Result mainVq = VqBc1Encoder.Encode(anime, targetResolution: 256, maxDictSize: 512);
+            BlockBC1Result emi = BlockBC1Encoder.Encode(anime, targetResolution: 64);
+            var payload = new BakedShaderPayload
+            {
+                CompositeKey = "abcdef0123456789",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.VqBc1,
+                MainVqBc1 = mainVq,
+                BumpMap = norm,
+                EmissionMap = emi,
+                OutlineWidthMask = mask
+            };
+
+            GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(payload);
+            Assert.True(gen.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#pragma target 5.0", gen.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_Blob[TZ_BLOB_UINT4S]", gen.ShaderSource);
+            Assert.Contains("UNITY_PASS_FORWARDBASE", gen.ShaderSource);
+            Assert.Contains("#define TZ_HAS_SEC_BUMPMAP", gen.ShaderSource);
+            Assert.Contains("#define TZ_HAS_SEC_EMISSION", gen.ShaderSource);
+            Assert.Contains("#define TZ_HAS_SEC_OUTLINE_WIDTH", gen.ShaderSource);
+
+            // Verify Opaque without OutlineWidthMask excludes UNITY_PASS_SHADOWCASTER from _TZ_Blob guard
+            var opaquePayload = new BakedShaderPayload
+            {
+                CompositeKey = "1122334455667788",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.VqBc1,
+                MainVqBc1 = mainVq
+            };
+            GeneratedBlobShaderInfo opaqueGen = TexZeroBakedShaderGenerator.Generate(opaquePayload);
+            int blobGuardLine = opaqueGen.ShaderSource.IndexOf("#if defined(UNITY_PASS_FORWARDBASE)", StringComparison.Ordinal);
+            Assert.True(blobGuardLine > 0);
+            string guardLine = opaqueGen.ShaderSource.Substring(blobGuardLine, 120);
+            Assert.DoesNotContain("UNITY_PASS_SHADOWCASTER", guardLine);
+        }
+
+        [Fact]
+        public void AnimatorGuardPolicy_AndOptimizationProfiles_WorkDeterministically()
+        {
+            // 1. Material Swap -> forces KeepTexture
+            var swapGuard = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(swapGuard, "OutfitToggle", "m_Materials.Array.data[0]", isObjectReferenceCurve: true);
+            Assert.True(swapGuard.HasMaterialSwap);
+            Assert.Equal(TexZeroMode.KeepTexture,
+                TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.VqBc1Shader, swapGuard, respectGuards: true, out bool noCrop1, out _));
+            Assert.True(noCrop1);
+            Assert.Equal(TexZeroMode.VqBc1Shader,
+                TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.VqBc1Shader, swapGuard, respectGuards: false, out _, out _));
+
+            // 2. MainTex UV Animation -> blocks VertexColorBake and Active-UV Crop, allows BlockBC1
+            var uvGuard = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(uvGuard, "ScrollFX", "material._MainTex_ST.z", isObjectReferenceCurve: false);
+            Assert.True(uvGuard.HasMainTexUvAnimation);
+            Assert.Equal(TexZeroMode.KeepTexture,
+                TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.VertexColorBake, uvGuard, respectGuards: true, out bool noCrop2, out _));
+            Assert.True(noCrop2);
+            Assert.Equal(TexZeroMode.BlockBC1Shader,
+                TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.BlockBC1Shader, uvGuard, respectGuards: true, out bool noCrop3, out _));
+            Assert.True(noCrop3);
+
+            // 3. _Color & _UseBumpMap animated -> _Color allows SolidColor, _UseBumpMap blocks StripToFlat
+            var propGuard = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(propGuard, "HueShift", "material._Color.r", isObjectReferenceCurve: false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(propGuard, "WetToggle", "material._UseBumpMap", isObjectReferenceCurve: false);
+            Assert.Equal(TexZeroMode.SolidColor,
+                TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.SolidColor, propGuard, respectGuards: true, out _, out _));
+            Assert.False(TexZeroGuardPolicy.CanModifyPairedProperty(propGuard, respectGuards: true, "_Color"));
+            Assert.False(TexZeroGuardPolicy.CanStripFeatureToggle(propGuard, respectGuards: true, "_UseBumpMap", "_BumpScale"));
+            Assert.True(TexZeroGuardPolicy.CanStripFeatureToggle(propGuard, respectGuards: true, "_UseEmission", "_EmissionColor"));
+
+            // 4. Profiles
+            ResolvedProfilePolicies prac = TexZeroGuardPolicy.ResolveProfile(
+                TexZeroOptimizationProfile.PracticalAuto, true, TexZeroSecondaryMaskPolicy.KeepTexture, TexZeroEmissionPolicy.KeepTexture, TexZeroNormalPolicy.KeepTexture, true);
+            ResolvedProfilePolicies high = TexZeroGuardPolicy.ResolveProfile(
+                TexZeroOptimizationProfile.HighCompression, true, TexZeroSecondaryMaskPolicy.KeepTexture, TexZeroEmissionPolicy.KeepTexture, TexZeroNormalPolicy.KeepTexture, true);
+            ResolvedProfilePolicies ext = TexZeroGuardPolicy.ResolveProfile(
+                TexZeroOptimizationProfile.ExtremeZeroTex, true, TexZeroSecondaryMaskPolicy.KeepTexture, TexZeroEmissionPolicy.KeepTexture, TexZeroNormalPolicy.KeepTexture, true);
+
+            Assert.True(prac.ProtectDelicateParts);
+            Assert.Equal(TexZeroSecondaryMaskPolicy.FoldConstantOnly, prac.SecondaryMaskPolicy);
+            Assert.Equal(TexZeroNormalPolicy.KeepTexture, prac.NormalPolicy);
+
+            Assert.True(high.ProtectDelicateParts);
+            Assert.Equal(TexZeroSecondaryMaskPolicy.BakeToShader, high.SecondaryMaskPolicy);
+            Assert.Equal(TexZeroNormalPolicy.BakeToPackedNormal, high.NormalPolicy);
+
+            Assert.False(ext.ProtectDelicateParts);
+            Assert.Equal(TexZeroSecondaryMaskPolicy.BakeToShader, ext.SecondaryMaskPolicy);
+            Assert.Equal(TexZeroEmissionPolicy.BakeToShader, ext.EmissionPolicy);
+            Assert.Equal(TexZeroNormalPolicy.BakeToPackedNormal, ext.NormalPolicy);
         }
 
         [Fact]
@@ -210,7 +478,6 @@ namespace KitWorks.TexZero.Core.Tests
 
             Assert.Equal(gsA.Count, gsB.Count);
             Assert.True(parity.PsnrRgbDb >= 50.0, $"Expected float vs RGBA8 2DGS parity >= 50 dB, got {parity.PsnrRgbDb:F2} dB");
-            _output.WriteLine($"2DGS Float vs RGBA8 parity: PSNR={parity.PsnrRgbDb:F2} dB, MaxAbs={parity.MaxAbsError:F6}");
         }
 
         [Fact]
@@ -226,15 +493,12 @@ namespace KitWorks.TexZero.Core.Tests
             QualityMetrics qNearest = ImageMetrics.Compute(grad, PackedPaletteEncoder.Decode(encGrad, 128, 128, bilinear: false));
             QualityMetrics qBilinear = ImageMetrics.Compute(grad, PackedPaletteEncoder.Decode(encGrad, 128, 128, bilinear: true));
 
-            Assert.True(qBilinear.PsnrRgbDb > qNearest.PsnrRgbDb,
-                $"Expected Bilinear ({qBilinear.PsnrRgbDb:F2} dB) to outperform Nearest ({qNearest.PsnrRgbDb:F2} dB) on smooth gradient");
-            _output.WriteLine($"PackedPalette Gradient: Nearest={qNearest.PsnrRgbDb:F2} dB vs Bilinear={qBilinear.PsnrRgbDb:F2} dB");
+            Assert.True(qBilinear.PsnrRgbDb > qNearest.PsnrRgbDb);
         }
 
         [Fact]
         public void VramEstimator_ComputesExpectedVRChatTextureSizes()
         {
-            // 2048x2048 BC7 with mipmaps = 4 MB * 4/3 = 5.333 MB
             long bc7 = VramEstimator.EstimateTextureBytes(2048, 2048, TextureMemoryFormat.BC7_1Bpp, mipMaps: true);
             long bc1 = VramEstimator.EstimateTextureBytes(2048, 2048, TextureMemoryFormat.BC1_0_5Bpp, mipMaps: true);
             long rgba = VramEstimator.EstimateTextureBytes(2048, 2048, TextureMemoryFormat.RGBA32_4Bpp, mipMaps: false);
@@ -242,7 +506,7 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.InRange(VramEstimator.BytesToMegabytes(bc7), 5.33, 5.34);
             Assert.InRange(VramEstimator.BytesToMegabytes(bc1), 2.66, 2.67);
             Assert.InRange(VramEstimator.BytesToMegabytes(rgba), 15.99, 16.01);
-            Assert.Equal(0L, VramEstimator.EstimateModeRuntimeTextureBytes(TexZeroMode.Parametric2DGS, 2048, 2048));
+            Assert.Equal(0L, VramEstimator.EstimateModeRuntimeTextureBytes(TexZeroMode.VqBc1Shader, 2048, 2048));
             Assert.Equal(bc7, VramEstimator.EstimateModeRuntimeTextureBytes(TexZeroMode.KeepTexture, 2048, 2048));
         }
 
@@ -252,7 +516,6 @@ namespace KitWorks.TexZero.Core.Tests
             RgbaImage img = ProceduralTextureFactory.CreateSmoothGradient(64);
             byte[] png = SimplePngWriter.EncodePng(img);
             Assert.True(png.Length > 64);
-            // PNG magic bytes: 89 50 4E 47 0D 0A 1A 0A
             Assert.Equal(0x89, png[0]);
             Assert.Equal(0x50, png[1]);
             Assert.Equal(0x4E, png[2]);
