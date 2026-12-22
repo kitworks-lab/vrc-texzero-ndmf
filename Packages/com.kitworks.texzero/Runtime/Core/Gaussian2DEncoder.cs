@@ -56,10 +56,11 @@ namespace KitWorks.TexZero.Core
                     us[idx] = (x + 0.5f) / gridW;
                     vs[idx] = v;
                     int o = idx * 4;
-                    targetR[idx] = small.Pixels[o];
-                    targetG[idx] = small.Pixels[o + 1];
-                    targetB[idx] = small.Pixels[o + 2];
-                    targetA[idx] = small.Pixels[o + 3];
+                    // Canonicalize to 8-bit grid precision so float images and RGBA8 Texture2D readbacks produce bit-identical fits
+                    targetR[idx] = (float)Math.Round(Clamp01(small.Pixels[o]) * 255f) / 255f;
+                    targetG[idx] = (float)Math.Round(Clamp01(small.Pixels[o + 1]) * 255f) / 255f;
+                    targetB[idx] = (float)Math.Round(Clamp01(small.Pixels[o + 2]) * 255f) / 255f;
+                    targetA[idx] = (float)Math.Round(Clamp01(small.Pixels[o + 3]) * 255f) / 255f;
                 }
             }
 
@@ -91,23 +92,49 @@ namespace KitWorks.TexZero.Core
             for (int k = 0; k < kTarget; k++) basis[k] = new float[n];
             var tmpBasis = new float[n];
 
+            var pixelErr = new float[n];
             int activeK = 0;
             for (int k = 0; k < kTarget; k++)
             {
-                // Find peak residual pixel
-                int bestIdx = 0;
-                float bestErr = -1f;
+                // Find peak residual region using 3x3 smoothed error energy for stable tie-breaking across flat shapes
+                float maxPointErr = 0f;
                 for (int i = 0; i < n; i++)
                 {
                     float e = resR[i] * resR[i] + resG[i] * resG[i] + resB[i] * resB[i] + resA[i] * resA[i];
-                    if (e > bestErr)
-                    {
-                        bestErr = e;
-                        bestIdx = i;
-                    }
+                    pixelErr[i] = e;
+                    if (e > maxPointErr) maxPointErr = e;
                 }
 
-                if (bestErr < 1e-6f) break;
+                if (maxPointErr < 1e-6f) break;
+
+                int bestIdx = 0;
+                float bestLocalErr = -1f;
+                for (int y = 0; y < gridH; y++)
+                {
+                    for (int x = 0; x < gridW; x++)
+                    {
+                        float sum = 0f;
+                        int cnt = 0;
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            int ny = y + dy;
+                            if (ny < 0 || ny >= gridH) continue;
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int nx = x + dx;
+                                if (nx < 0 || nx >= gridW) continue;
+                                sum += pixelErr[ny * gridW + nx];
+                                cnt++;
+                            }
+                        }
+                        float avg = sum / cnt;
+                        if (avg > bestLocalErr + 1e-5f)
+                        {
+                            bestLocalErr = avg;
+                            bestIdx = y * gridW + x;
+                        }
+                    }
+                }
 
                 float cx = us[bestIdx];
                 float cy = vs[bestIdx];

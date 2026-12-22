@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using KitWorks.TexZero.Core;
@@ -7,13 +8,14 @@ using KitWorks.TexZero.Editor;
 using nadena.dev.ndmf;
 using UnityEditor;
 using UnityEngine;
+using Debug = UnityEngine.Debug;
 
 namespace KitWorks.TexZero.Tests
 {
     /// <summary>
-    /// Runs the real Unity + lilToon + NDMF benchmark across all 4 procedural test patterns and all 5 conversion modes,
-    /// verifies shader compilation, renders GPU & decoded visual comparison sheets, and writes a Markdown report.
-    /// Invoked via Unity -batchmode -executeMethod KitWorks.TexZero.Tests.TexZeroBenchmarkRunner.RunFromCommandLine
+    /// Runs the real Unity + lilToon + NDMF procedural benchmark across all 4 patterns and all modes
+    /// (including PackedPalette Nearest vs Bilinear), verifies 0 shader errors / 0 warnings,
+    /// verifies exact CPU-vs-GPU parity, and exports visual comparison PNGs + benchmark_report.md.
     /// </summary>
     public static class TexZeroBenchmarkRunner
     {
@@ -27,13 +29,29 @@ namespace KitWorks.TexZero.Tests
             RunBenchmark(outDir);
         }
 
+        private readonly struct BenchModeSpec
+        {
+            public readonly string ColLabel;
+            public readonly string TableName;
+            public readonly TexZeroMode Mode;
+            public readonly TexZeroPaletteFilterMode PaletteFilter;
+
+            public BenchModeSpec(string colLabel, string tableName, TexZeroMode mode, TexZeroPaletteFilterMode filter = TexZeroPaletteFilterMode.Auto)
+            {
+                ColLabel = colLabel;
+                TableName = tableName;
+                Mode = mode;
+                PaletteFilter = filter;
+            }
+        }
+
         public static void RunBenchmark(string outputDir)
         {
             Directory.CreateDirectory(outputDir);
             TinyNeuralMlpEncoder.ClearCache();
 
             const int patternSize = 256;
-            const int simulatedVrchatTexRes = 1024; // 1024x1024 BC7 + mipmaps = 1365.3 KB (1.33 MB) each
+            const int simulatedVrchatTexRes = 1024;
             long origVramBytes = VramEstimator.EstimateTextureBytes(simulatedVrchatTexRes, simulatedVrchatTexRes, TextureMemoryFormat.BC7_1Bpp, mipMaps: true);
 
             var patterns = new (string label, RgbaImage image)[]
@@ -44,18 +62,19 @@ namespace KitWorks.TexZero.Tests
                 ("4. LOGO", ProceduralTextureFactory.CreateSharpLogoAndStripes(patternSize))
             };
 
-            var modes = new (string colLabel, TexZeroMode mode)[]
+            var modes = new[]
             {
-                ("SOLID", TexZeroMode.SolidColor),
-                ("2DGS", TexZeroMode.Parametric2DGS),
-                ("TINYMLP", TexZeroMode.TinyNeuralMLP),
-                ("VCOLBAKE", TexZeroMode.VertexColorBake),
-                ("PACKEDPAL", TexZeroMode.PackedPaletteShader)
+                new BenchModeSpec("SOLID", "SolidColor", TexZeroMode.SolidColor),
+                new BenchModeSpec("2DGS", "Parametric2DGS", TexZeroMode.Parametric2DGS),
+                new BenchModeSpec("TINYMLP", "TinyNeuralMLP", TexZeroMode.TinyNeuralMLP),
+                new BenchModeSpec("VCOLBAKE", "VertexColorBake", TexZeroMode.VertexColorBake),
+                new BenchModeSpec("PAL-NEAR", "PackedPalette (Nearest)", TexZeroMode.PackedPaletteShader, TexZeroPaletteFilterMode.Nearest),
+                new BenchModeSpec("PAL-BILIN", "PackedPalette (Bilinear)", TexZeroMode.PackedPaletteShader, TexZeroPaletteFilterMode.Bilinear)
             };
 
             TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(TexZeroQualityPreset.Balanced);
             var sb = new StringBuilder();
-            sb.AppendLine("# TexZero NDMF Real-Measured Benchmark Report");
+            sb.AppendLine("# TexZero NDMF Real-Measured Benchmark Report (Phase 2)");
             sb.AppendLine();
             sb.AppendLine($"- Unity Version: `{Application.unityVersion}`");
             sb.AppendLine($"- Active Color Space: `{QualitySettings.activeColorSpace}`");
@@ -86,7 +105,6 @@ namespace KitWorks.TexZero.Tests
             }
             sb.AppendLine();
 
-            // 2. Run benchmark across 4 patterns x 5 modes (+ Auto recommendation + GPU capture if available)
             bool canGpuRender = SystemInfo.graphicsDeviceType != UnityEngine.Rendering.GraphicsDeviceType.Null;
             var decodedGrid = new RgbaImage[patterns.Length, modes.Length + 1];
             var decodedSubs = new string[patterns.Length, modes.Length + 1];
@@ -96,7 +114,7 @@ namespace KitWorks.TexZero.Tests
             string[] rowLabels = new string[patterns.Length];
             string[] colLabels = new string[modes.Length + 1];
             colLabels[0] = "ORIGINAL";
-            for (int m = 0; m < modes.Length; m++) colLabels[m + 1] = modes[m].colLabel;
+            for (int m = 0; m < modes.Length; m++) colLabels[m + 1] = modes[m].ColLabel;
 
             Shader lilOpaque = Shader.Find("lilToon");
             const string benchCacheDir = "Assets/TexZeroBenchmarkCache";
@@ -105,9 +123,9 @@ namespace KitWorks.TexZero.Tests
             tempOpt.QualityPreset = TexZeroQualityPreset.Balanced;
             tempOpt.PreBakeOutputFolder = benchCacheDir;
 
-            sb.AppendLine("## 2. Pattern x Mode Real Measurements");
-            sb.AppendLine("| Pattern | Auto Pick | Mode | VRAM Before -> After | Core PSNR (dB) | GPU PSNR (dB) | SSIM | Encode (ms) | Tri Delta | Shader Compile |");
-            sb.AppendLine("| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |");
+            sb.AppendLine("## 2. Pattern x Mode Real Measurements (Including Nearest vs Bilinear & CPU-GPU Parity)");
+            sb.AppendLine("| Pattern | Auto Pick | Mode | VRAM Before -> After | Core PSNR (dB) | GPU PSNR (dB) | CPU-GPU Parity (dB) | SSIM | Encode (ms) | Bake/Compile (ms) | Tri Delta | Shader Compile |");
+            sb.AppendLine("| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
 
             var createdAssets = new List<UnityEngine.Object>();
             try
@@ -118,12 +136,14 @@ namespace KitWorks.TexZero.Tests
                     RgbaImage orig = patterns[p].image;
                     rowLabels[p] = pLabel;
 
-                    AutoModeDecision autoDec = ImageAnalyzer.DecideAutoMode(orig, simulatedVrchatTexRes, simulatedVrchatTexRes, true);
-                    decodedGrid[p, 0] = orig;
-                    decodedSubs[p, 0] = $"{VramEstimator.BytesToKilobytes(origVramBytes):F0}KB ORIG";
-
                     Texture2D origUnityTex = TexZeroTextureReader.ToUnityTexture(orig, "Orig_" + p);
                     createdAssets.Add(origUnityTex);
+                    RgbaImage canonicalOrig = TexZeroTextureReader.ReadRgbaImage(origUnityTex, 256);
+
+                    AutoModeDecision autoDec = ImageAnalyzer.DecideAutoMode(canonicalOrig, simulatedVrchatTexRes, simulatedVrchatTexRes, true);
+                    decodedGrid[p, 0] = canonicalOrig;
+                    decodedSubs[p, 0] = $"{VramEstimator.BytesToKilobytes(origVramBytes):F0}KB ORIG";
+
                     Mesh baseQuad = CreateQuadMesh(16, "BenchQuad_" + p);
                     createdAssets.Add(baseQuad);
 
@@ -131,21 +151,21 @@ namespace KitWorks.TexZero.Tests
                     {
                         var refMat = new Material(lilOpaque);
                         refMat.SetTexture("_MainTex", origUnityTex);
-                        refMat.SetFloat("_AsUnlit", 1f); // Unlit comparison isolates exact color & UV fidelity in lilToon pipeline
+                        refMat.SetFloat("_AsUnlit", 1f);
                         createdAssets.Add(refMat);
                         gpuGrid[p, 0] = RenderMeshWithMaterial(baseQuad, refMat, 160);
-                        gpuSubs[p, 0] = $"LILTOON ORIG";
+                        gpuSubs[p, 0] = "LILTOON ORIG";
                     }
 
                     for (int m = 0; m < modes.Length; m++)
                     {
-                        TexZeroMode mode = modes[m].mode;
-                        var srcMat = new Material(lilOpaque) { name = $"Bench_{p}_{mode}" };
+                        BenchModeSpec spec = modes[m];
+                        var srcMat = new Material(lilOpaque) { name = $"Bench_{p}_{spec.ColLabel}" };
                         srcMat.SetTexture("_MainTex", origUnityTex);
                         srcMat.SetFloat("_AsUnlit", 1f);
                         createdAssets.Add(srcMat);
 
-                        var avatar = new GameObject($"Avatar_{p}_{mode}");
+                        var avatar = new GameObject($"Avatar_{p}_{spec.ColLabel}");
                         var mf = avatar.AddComponent<MeshFilter>();
                         mf.sharedMesh = baseQuad;
                         var mr = avatar.AddComponent<MeshRenderer>();
@@ -155,14 +175,25 @@ namespace KitWorks.TexZero.Tests
                         opt.QualityPreset = TexZeroQualityPreset.Balanced;
                         opt.PreBakeOutputFolder = benchCacheDir;
                         opt.BakedShaderCache = tempOpt.BakedShaderCache;
-                        opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = srcMat, MainTexMode = mode });
+                        opt.MaterialRules.Add(new TexZeroMaterialRule
+                        {
+                            TargetMaterial = srcMat,
+                            MainTexMode = spec.Mode,
+                            PaletteFilter = spec.PaletteFilter
+                        });
 
                         int shaderErrs = 0;
                         int shaderWarns = 0;
+                        double bakeCompileMs = 0.0;
                         Shader activeBakedShader = null;
-                        if (mode == TexZeroMode.PackedPaletteShader)
+                        bool isBilinear = spec.PaletteFilter == TexZeroPaletteFilterMode.Bilinear;
+
+                        if (spec.Mode == TexZeroMode.PackedPaletteShader)
                         {
-                            TexZeroBakedShaderEntry baked = TexZeroPackedShaderBaker.PreBakeMaterial(srcMat, opt, bilinearFilter: false);
+                            var bakeSw = Stopwatch.StartNew();
+                            TexZeroBakedShaderEntry baked = TexZeroPackedShaderBaker.PreBakeMaterial(srcMat, opt, bilinearFilter: isBilinear);
+                            bakeSw.Stop();
+                            bakeCompileMs = bakeSw.Elapsed.TotalMilliseconds;
                             tempOpt.BakedShaderCache = opt.BakedShaderCache;
                             activeBakedShader = baked != null ? baked.BakedShader : null;
                             if (activeBakedShader == null) shaderErrs = 1;
@@ -171,55 +202,65 @@ namespace KitWorks.TexZero.Tests
                         AvatarProcessor.ProcessAvatar(avatar);
                         TexZeroMaterialReportEntry rep = TexZeroPlugin.LastBuildReport.Entries[0];
 
-                        // Produce CPU-decoded reference image for Core comparison grid
-                        RgbaImage decImg = DecodeWithCore(orig, mode, preset);
-                        QualityMetrics qm = ImageMetrics.Compute(orig, decImg);
+                        // Decode on CPU from the EXACT SAME canonical input / material model
+                        RgbaImage decImg = DecodeWithCore(canonicalOrig, spec.Mode, preset, isBilinear);
+                        QualityMetrics qm = ImageMetrics.Compute(canonicalOrig, decImg);
                         decodedGrid[p, m + 1] = decImg;
                         decodedSubs[p, m + 1] = $"{qm.PsnrRgbDb:F1}DB 0KB";
 
                         string gpuPsnrStr = "N/A";
+                        string parityStr = "N/A";
                         if (canGpuRender)
                         {
                             RgbaImage gpuImg = RenderMeshWithMaterial(mf.sharedMesh, mr.sharedMaterial, 160);
                             QualityMetrics gpuQm = ImageMetrics.Compute(gpuGrid[p, 0], gpuImg);
+                            QualityMetrics parityQm = ImageMetrics.Compute(decImg.ResizeBilinear(160, 160), gpuImg);
                             gpuGrid[p, m + 1] = gpuImg;
                             gpuSubs[p, m + 1] = $"{gpuQm.PsnrRgbDb:F1}DB GPU";
                             gpuPsnrStr = $"{gpuQm.PsnrRgbDb:F2}";
+                            parityStr = $"{parityQm.PsnrRgbDb:F2}";
                         }
 
-                        // Check shader messages AFTER GPU draw so DX11 variant compile errors are caught
                         Shader shaderToCheck = activeBakedShader ?? mr.sharedMaterial.shader;
                         if (shaderToCheck != null)
                         {
                             foreach (ShaderMessage sm in ShaderUtil.GetShaderMessages(shaderToCheck))
                             {
-                                if (sm.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Error) shaderErrs++;
-                                else if (sm.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Warning) shaderWarns++;
+                                if (sm.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Error)
+                                {
+                                    shaderErrs++;
+                                    Debug.LogError($"[BenchShaderErr] {shaderToCheck.name} L{sm.line}: {sm.message} | {sm.messageDetails}");
+                                }
+                                else if (sm.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Warning)
+                                {
+                                    shaderWarns++;
+                                    Debug.LogWarning($"[BenchShaderWarn] {shaderToCheck.name} L{sm.line}: {sm.message} | {sm.messageDetails}");
+                                }
                             }
                         }
 
                         string compileStr = shaderErrs == 0
-                            ? (shaderWarns == 0 ? "PASS (0 err)" : $"PASS ({shaderWarns} warn)")
-                            : $"FAIL ({shaderErrs} err)";
+                            ? (shaderWarns == 0 ? "PASS (0 err, 0 warn)" : $"PASS (0 err, {shaderWarns} warn)")
+                            : $"FAIL ({shaderErrs} err, {shaderWarns} warn)";
 
                         sb.AppendLine(
-                            $"| {pLabel} | `{autoDec.RecommendedMode}` | `{mode}` | " +
+                            $"| {pLabel} | `{autoDec.RecommendedMode}` | `{spec.TableName}` | " +
                             $"{VramEstimator.BytesToKilobytes(origVramBytes):F0} KB -> **0 KB** (-100%) | " +
-                            $"{qm.PsnrRgbDb:F2} | {gpuPsnrStr} | {qm.Ssim:F4} | {rep.EncodeTimeMs:F1} | +{rep.AddedTriangles} | {compileStr} |");
+                            $"{qm.PsnrRgbDb:F2} | {gpuPsnrStr} | {parityStr} | {qm.Ssim:F4} | {rep.EncodeTimeMs:F1} | {bakeCompileMs:F1} | +{rep.AddedTriangles} | {compileStr} |");
 
                         UnityEngine.Object.DestroyImmediate(avatar);
                     }
                 }
 
                 // Write comparison PNGs
-                RgbaImage coreSheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, decodedGrid, decodedSubs, cellSize: 160);
+                RgbaImage coreSheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, decodedGrid, decodedSubs, cellSize: 150);
                 string corePngPath = Path.Combine(outputDir, "comparison_sheet_core.png");
                 SimplePngWriter.SavePng(corePngPath, coreSheet);
                 Debug.Log("[TexZero Benchmark] Saved Core comparison sheet: " + corePngPath);
 
                 if (canGpuRender && gpuGrid != null)
                 {
-                    RgbaImage gpuSheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, gpuGrid, gpuSubs, cellSize: 160);
+                    RgbaImage gpuSheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, gpuGrid, gpuSubs, cellSize: 150);
                     string gpuPngPath = Path.Combine(outputDir, "comparison_sheet_unity_gpu.png");
                     SimplePngWriter.SavePng(gpuPngPath, gpuSheet);
                     Debug.Log("[TexZero Benchmark] Saved Unity GPU lilToon comparison sheet: " + gpuPngPath);
@@ -240,7 +281,7 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
-        private static RgbaImage DecodeWithCore(RgbaImage orig, TexZeroMode mode, TexZeroPresetSettings preset)
+        private static RgbaImage DecodeWithCore(RgbaImage orig, TexZeroMode mode, TexZeroPresetSettings preset, bool paletteBilinear)
         {
             switch (mode)
             {
@@ -259,14 +300,14 @@ namespace KitWorks.TexZero.Tests
                 case TexZeroMode.PackedPaletteShader:
                 {
                     PackedPaletteResult p = PackedPaletteEncoder.Encode(orig, preset.PaletteResolution, preset.PaletteColors, preset.PaletteMaxConstantBytes);
-                    return PackedPaletteEncoder.Decode(p, orig.Width, orig.Height, false);
+                    return PackedPaletteEncoder.Decode(p, orig.Width, orig.Height, paletteBilinear);
                 }
                 default:
                     return orig;
             }
         }
 
-        private static RgbaImage RenderMeshWithMaterial(Mesh mesh, Material mat, int size)
+        public static RgbaImage RenderMeshWithMaterial(Mesh mesh, Material mat, int size)
         {
             var camGo = new GameObject("TexZeroBenchCam");
             var objGo = new GameObject("TexZeroBenchQuad");
@@ -318,7 +359,7 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
-        private static Mesh CreateQuadMesh(int segments, string name)
+        public static Mesh CreateQuadMesh(int segments, string name)
         {
             MeshGeometryData data = ProceduralTextureFactory.CreateSubdividedQuadMesh(segments);
             var mesh = new Mesh { name = name };

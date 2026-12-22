@@ -36,6 +36,7 @@ namespace KitWorks.TexZero.Editor
             }
 
             var report = new TexZeroBuildReport();
+            report.UniqueAvatarOriginalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out _);
             Renderer[] renderers = avatarRoot.GetComponentsInChildren<Renderer>(true);
 
             // Map each unique lilToon-compatible Material to all (Renderer, submeshIndex) slots referencing it
@@ -134,11 +135,12 @@ namespace KitWorks.TexZero.Editor
                 }
             }
 
+            report.UniqueAvatarFinalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out _);
             LastBuildReport = report;
             Debug.Log(
                 $"[TexZero] Processed {orderedMaterials.Count} lilToon material(s) ({report.ConvertedMaterials} converted). " +
-                $"Texture Memory: {VramEstimator.BytesToMegabytes(report.TotalOriginalBytes):F2} MB -> {VramEstimator.BytesToMegabytes(report.TotalFinalBytes):F2} MB " +
-                $"(Saved {VramEstimator.BytesToMegabytes(report.SavedBytes):F2} MB, +{report.TotalAddedTriangles} tris).");
+                $"Avatar Unique Texture Memory: {VramEstimator.BytesToMegabytes(report.UniqueAvatarOriginalBytes):F2} MB -> {VramEstimator.BytesToMegabytes(report.UniqueAvatarFinalBytes):F2} MB " +
+                $"(Saved {VramEstimator.BytesToMegabytes(report.UniqueAvatarSavedBytes):F2} MB, +{report.TotalAddedTriangles} tris).");
         }
     }
 }

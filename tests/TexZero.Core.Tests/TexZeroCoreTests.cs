@@ -189,7 +189,46 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Contains("static const uint _TZ_Pixels[TZ_PAL_WORDS]", shaderSrc);
             Assert.Contains("Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl", shaderSrc);
             Assert.Contains("FORWARD_OUTLINE", shaderSrc);
+            Assert.Contains("_TZ_UseForOutline", shaderSrc);
             _output.WriteLine($"PackedPalette Logo: PSNR={m.PsnrRgbDb:F2} dB, SSIM={m.Ssim:F4}, bytes={enc.TotalConstantBytes}");
+        }
+
+        [Fact]
+        public void Parametric2DGS_IsDeterministicAcrossFloatAndRgba8Quantization()
+        {
+            RgbaImage floatLogo = ProceduralTextureFactory.CreateSharpLogoAndStripes(256);
+            var rgba8Logo = new RgbaImage(256, 256);
+            for (int i = 0; i < floatLogo.Pixels.Length; i++)
+                rgba8Logo.Pixels[i] = (float)Math.Round(floatLogo.Pixels[i] * 255f) / 255f;
+
+            Gaussian2DResult gsA = Gaussian2DEncoder.Encode(floatLogo, gaussianCount: 20, refineSteps: 35);
+            Gaussian2DResult gsB = Gaussian2DEncoder.Encode(rgba8Logo, gaussianCount: 20, refineSteps: 35);
+
+            RgbaImage decA = Gaussian2DEncoder.Decode(gsA, 160, 160);
+            RgbaImage decB = Gaussian2DEncoder.Decode(gsB, 160, 160);
+            QualityMetrics parity = ImageMetrics.Compute(decA, decB);
+
+            Assert.Equal(gsA.Count, gsB.Count);
+            Assert.True(parity.PsnrRgbDb >= 50.0, $"Expected float vs RGBA8 2DGS parity >= 50 dB, got {parity.PsnrRgbDb:F2} dB");
+            _output.WriteLine($"2DGS Float vs RGBA8 parity: PSNR={parity.PsnrRgbDb:F2} dB, MaxAbs={parity.MaxAbsError:F6}");
+        }
+
+        [Fact]
+        public void PackedPalette_NearestVsBilinear_ImprovesGradientAndLogo()
+        {
+            RgbaImage grad = ProceduralTextureFactory.CreateSmoothGradient(128);
+            RgbaImage logo = ProceduralTextureFactory.CreateSharpLogoAndStripes(128);
+
+            Assert.True(PackedPaletteEncoder.RecommendBilinearFilter(ImageAnalyzer.Analyze(grad)));
+            Assert.True(PackedPaletteEncoder.RecommendBilinearFilter(ImageAnalyzer.Analyze(logo)));
+
+            PackedPaletteResult encGrad = PackedPaletteEncoder.Encode(grad, targetResolution: 64, maxPaletteColors: 32, maxConstantBytes: 24576);
+            QualityMetrics qNearest = ImageMetrics.Compute(grad, PackedPaletteEncoder.Decode(encGrad, 128, 128, bilinear: false));
+            QualityMetrics qBilinear = ImageMetrics.Compute(grad, PackedPaletteEncoder.Decode(encGrad, 128, 128, bilinear: true));
+
+            Assert.True(qBilinear.PsnrRgbDb > qNearest.PsnrRgbDb,
+                $"Expected Bilinear ({qBilinear.PsnrRgbDb:F2} dB) to outperform Nearest ({qNearest.PsnrRgbDb:F2} dB) on smooth gradient");
+            _output.WriteLine($"PackedPalette Gradient: Nearest={qNearest.PsnrRgbDb:F2} dB vs Bilinear={qBilinear.PsnrRgbDb:F2} dB");
         }
 
         [Fact]

@@ -109,7 +109,7 @@ namespace KitWorks.TexZero.Editor
                     if (!shouldBake && mode == TexZeroMode.Auto)
                     {
                         Texture2D mainTex = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") as Texture2D : null;
-                        if (mainTex != null)
+                        if (mainTex != null && !optimizer.IsDelicateProtectedMaterial(m, mainTex))
                         {
                             RgbaImage img = TexZeroTextureReader.ReadRgbaImage(mainTex, 256);
                             if (img != null)
@@ -122,7 +122,10 @@ namespace KitWorks.TexZero.Editor
 
                     if (shouldBake)
                     {
-                        bool bilinear = rule != null && rule.PackedPaletteBilinear;
+                        Texture2D mt = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") as Texture2D : null;
+                        ImageAnalysisMetrics am = mt != null ? ImageAnalyzer.Analyze(TexZeroTextureReader.ReadRgbaImage(mt, 128), mt.width, mt.height) : null;
+                        TexZeroPaletteFilterMode fp = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
+                        bool bilinear = TexZeroMaterialConverter.ResolvePaletteBilinear(fp, am);
                         TexZeroBakedShaderEntry e = PreBakeMaterial(m, optimizer, bilinear);
                         if (e != null && e.BakedShader != null) bakedCount++;
                     }

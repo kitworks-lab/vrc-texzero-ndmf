@@ -129,7 +129,7 @@ namespace KitWorks.TexZero.Tests
             TexZeroBakedShaderEntry bakedEntry = TexZeroPackedShaderBaker.PreBakeMaterial(matPacked, opt, bilinearFilter: false);
             Assert.IsNotNull(bakedEntry);
             Assert.IsNotNull(bakedEntry.BakedShader, "Pre-baked PackedPaletteShader failed to import.");
-            AssertZeroShaderErrors(bakedEntry.BakedShader);
+            AssertZeroShaderErrorsAndWarnings(bakedEntry.BakedShader);
 
             // Run real NDMF AvatarProcessor
             AvatarProcessor.ProcessAvatar(avatarRoot);
@@ -319,13 +319,15 @@ namespace KitWorks.TexZero.Tests
             Assert.IsTrue(anyNonZero, $"{label} parameter bank is unexpectedly all zero!");
         }
 
-        private static void AssertZeroShaderErrors(Shader s)
+        private static void AssertZeroShaderErrorsAndWarnings(Shader s)
         {
             ShaderMessage[] msgs = ShaderUtil.GetShaderMessages(s);
             foreach (ShaderMessage m in msgs)
             {
                 if (m.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Error)
                     Assert.Fail($"Shader {s.name} compile error at line {m.line}: {m.message}");
+                if (m.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Warning)
+                    Assert.Fail($"Shader {s.name} compile warning at line {m.line}: {m.message}");
             }
         }
 

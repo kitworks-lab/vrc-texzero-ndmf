@@ -52,8 +52,11 @@ namespace KitWorks.TexZero.Editor
             // Global settings
             EditorGUILayout.BeginVertical("box");
             EditorGUILayout.LabelField("Global Settings", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.OptimizationProfile)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.QualityPreset)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultMainTexMode)));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultPaletteFilter)));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectDelicatePartsInAuto)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.FoldConstantSecondarySlots)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AllowPackedPaletteInAuto)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AllowVertexColorInAuto)));
@@ -182,11 +185,23 @@ namespace KitWorks.TexZero.Editor
 
                 if (effectiveMode == TexZeroMode.PackedPaletteShader)
                 {
+                    EditorGUILayout.BeginHorizontal();
                     Shader cached = optimizer.BakedShaderCache != null
                         ? optimizer.BakedShaderCache.FindBakedShader(row.ContentHash, row.Variant)
                         : null;
                     string status = cached != null ? "Pre-Baked: READY" : "Pre-Baked: MISSING (will fallback)";
                     EditorGUILayout.LabelField("  PackedPalette Cache: " + status, EditorStyles.miniLabel);
+                    TexZeroPaletteFilterMode curFilter = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
+                    EditorGUI.BeginChangeCheck();
+                    var nextFilter = (TexZeroPaletteFilterMode)EditorGUILayout.EnumPopup(curFilter, GUILayout.Width(96));
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        Undo.RecordObject(optimizer, "Change TexZero Palette Filter");
+                        TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
+                        mutable.PaletteFilter = nextFilter;
+                        EditorUtility.SetDirty(optimizer);
+                    }
+                    EditorGUILayout.EndHorizontal();
                 }
                 EditorGUILayout.EndVertical();
             }
@@ -269,8 +284,13 @@ namespace KitWorks.TexZero.Editor
         {
             TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(row.Material);
             TexZeroMode mode = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
-            if (mode == TexZeroMode.Auto && row.AutoDecision != null)
-                return row.AutoDecision.RecommendedMode;
+            if (mode == TexZeroMode.Auto)
+            {
+                if (optimizer.IsDelicateProtectedMaterial(row.Material, row.MainTex))
+                    return TexZeroMode.KeepTexture;
+                if (row.AutoDecision != null)
+                    return row.AutoDecision.RecommendedMode;
+            }
             return mode;
         }
 

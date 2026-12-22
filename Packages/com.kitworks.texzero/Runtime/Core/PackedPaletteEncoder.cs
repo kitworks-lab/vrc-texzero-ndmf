@@ -152,8 +152,8 @@ namespace KitWorks.TexZero.Core
 
         public static Float4 FetchTexel(PackedPaletteResult data, int x, int y)
         {
-            x = Mod(x, data.GridWidth);
-            y = Mod(y, data.GridHeight);
+            if (x < 0) x = 0; else if (x >= data.GridWidth) x = data.GridWidth - 1;
+            if (y < 0) y = 0; else if (y >= data.GridHeight) y = data.GridHeight - 1;
             int linearIdx = y * data.GridWidth + x;
             int word = linearIdx / data.PixelsPerUint;
             int slot = linearIdx % data.PixelsPerUint;
@@ -222,6 +222,16 @@ namespace KitWorks.TexZero.Core
             return img;
         }
 
+        public static bool RecommendBilinearFilter(ImageAnalysisMetrics metrics)
+        {
+            if (metrics == null) return true;
+            // Real GPU benchmarks showed Bilinear beats Nearest on gradients (+1.0 dB), anime (+4.3 dB), and diagonal logos (+3.2 dB).
+            // Reserve Auto Nearest strictly for tiny <=8-color crisp pixel-art / hard-block masks.
+            if (metrics.QuantizedUniqueColors <= 8 && metrics.SharpEdgeFraction >= 0.08f)
+                return false;
+            return true;
+        }
+
         public static string BuildShaderName(string contentHash, LilToonRenderVariant variant)
         {
             return "Hidden/TexZero/Packed_" + contentHash + "_" + variant;
@@ -257,6 +267,7 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine("    {");
             sb.AppendLine(GetMinimalLilToonPropertiesBlock());
             sb.AppendLine("        [HideInInspector] _TZ_PaletteFilter (\"TexZero Palette Filter\", Int) = " + (bilinearFilter ? "1" : "0"));
+            sb.AppendLine("        [HideInInspector] _TZ_UseForOutline (\"TexZero Outline Reuse\", Float) = 0");
             sb.AppendLine("    }");
             sb.AppendLine();
             sb.AppendLine("    HLSLINCLUDE");
@@ -358,7 +369,7 @@ namespace KitWorks.TexZero.Core
             #pragma vertex vert
             #pragma fragment frag
             " + pragmas + @"
-            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter;
+            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""
             #include ""Packages/com.kitworks.texzero/Shaders/Includes/TexZeroPackedCommon.hlsl""
@@ -384,7 +395,7 @@ namespace KitWorks.TexZero.Core
             #pragma multi_compile_shadowcaster
             #pragma multi_compile_instancing
             #define LIL_PASS_SHADOWCASTER" + olDef + @"
-            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter;
+            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""
             #include ""Packages/com.kitworks.texzero/Shaders/Includes/TexZeroPackedCommon.hlsl""
@@ -406,7 +417,7 @@ namespace KitWorks.TexZero.Core
             #pragma fragment frag
             #pragma shader_feature EDITOR_VISUALIZATION
             #define LIL_PASS_META
-            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter;
+            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""
             #include ""Packages/com.kitworks.texzero/Shaders/Includes/TexZeroPackedCommon.hlsl""

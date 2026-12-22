@@ -133,4 +133,11 @@ float4 TexZeroEvaluateMainNoTex(float2 uv, float4 vcol)
     LIL_APPLY_MAIN_TONECORRECTION \
     fd.col *= _Color;
 
+// When _OutlineTex originally referenced _MainTex (_TZ_Flags bit 1 set), reuse TexZero main evaluation so _OutlineTex can be nulled
+#define OVERRIDE_OUTLINE_COLOR \
+    if ((((uint)round(_TZ_Flags)) & 2u) != 0u && _TZ_Mode >= 0.5) { fd.col = TexZeroEvaluateMainNoTex(fd.uvMain, input.tzVertColor); } \
+    else { LIL_GET_OUTLINE_TEX } \
+    LIL_APPLY_OUTLINE_TONECORRECTION \
+    LIL_APPLY_OUTLINE_COLOR
+
 #endif

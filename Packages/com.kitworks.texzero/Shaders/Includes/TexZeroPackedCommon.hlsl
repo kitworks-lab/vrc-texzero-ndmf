@@ -3,9 +3,11 @@
 
 float4 TexZeroFetchPackedTexel(int x, int y)
 {
-    int wx = ((x % TZ_PAL_WIDTH) + TZ_PAL_WIDTH) % TZ_PAL_WIDTH;
-    int wy = ((y % TZ_PAL_HEIGHT) + TZ_PAL_HEIGHT) % TZ_PAL_HEIGHT;
-    uint linearIdx = (uint)(wy * TZ_PAL_WIDTH + wx);
+    // Clamp within [0, W-1] x [0, H-1] (UV tiling is already handled by frac(uv)):
+    // eliminates border wrap-bleed in Bilinear AND avoids any signed integer modulo warning (0 err / 0 warn).
+    uint wx = (uint)clamp(x, 0, TZ_PAL_WIDTH - 1);
+    uint wy = (uint)clamp(y, 0, TZ_PAL_HEIGHT - 1);
+    uint linearIdx = wy * (uint)TZ_PAL_WIDTH + wx;
     uint word = linearIdx / (uint)TZ_PAL_PPU;
     uint slot = linearIdx % (uint)TZ_PAL_PPU;
     uint palIdx = (_TZ_Pixels[word] >> (slot * (uint)TZ_PAL_BPP)) & TZ_PAL_MASK;
@@ -57,5 +59,11 @@ float4 TexZeroEvaluatePackedPalette(float2 uv)
     else { fd.col = TexZeroEvaluatePackedPalette(fd.uvMain); } \
     LIL_APPLY_MAIN_TONECORRECTION \
     fd.col *= _Color;
+
+#define OVERRIDE_OUTLINE_COLOR \
+    if (_TZ_UseForOutline > 0.5) { fd.col = TexZeroEvaluatePackedPalette(fd.uvMain); } \
+    else { LIL_GET_OUTLINE_TEX } \
+    LIL_APPLY_OUTLINE_TONECORRECTION \
+    LIL_APPLY_OUTLINE_COLOR
 
 #endif

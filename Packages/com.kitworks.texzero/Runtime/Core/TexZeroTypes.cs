@@ -21,6 +21,20 @@ namespace KitWorks.TexZero.Core
         High = 2
     }
 
+    public enum TexZeroPaletteFilterMode
+    {
+        Auto = 0,
+        Nearest = 1,
+        Bilinear = 2
+    }
+
+    public enum TexZeroOptimizationProfile
+    {
+        PracticalAuto = 0,
+        AggressiveZeroTex = 1,
+        Custom = 2
+    }
+
     public enum TextureMemoryFormat
     {
         BC7_1Bpp = 0,

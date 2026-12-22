@@ -19,7 +19,7 @@ namespace KitWorks.TexZero
         public Material TargetMaterial;
         public TexZeroMode MainTexMode = TexZeroMode.Auto;
         public bool FoldConstantSecondarySlots = true;
-        public bool PackedPaletteBilinear = false;
+        public TexZeroPaletteFilterMode PaletteFilter = TexZeroPaletteFilterMode.Auto;
         public List<TexZeroSlotRule> ExtraSlotOverrides = new List<TexZeroSlotRule>();
     }
 
@@ -32,9 +32,14 @@ namespace KitWorks.TexZero
     public sealed class TexZeroAvatarOptimizer : MonoBehaviour, INDMFEditorOnly
     {
         [Header("Global Defaults")]
+        public TexZeroOptimizationProfile OptimizationProfile = TexZeroOptimizationProfile.PracticalAuto;
         public TexZeroMode DefaultMainTexMode = TexZeroMode.Auto;
         public TexZeroQualityPreset QualityPreset = TexZeroQualityPreset.Balanced;
+        public TexZeroPaletteFilterMode DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
         public bool FoldConstantSecondarySlots = true;
+        [Tooltip("In PracticalAuto profile, automatically keep textures on delicate face/eye materials.")]
+        public bool ProtectDelicatePartsInAuto = true;
+        public string[] DelicatePartKeywords = { "face", "eye", "iris", "lash", "brow", "mouth", "cheek", "option" };
 
         [Header("Auto Mode Thresholds")]
         [Range(0.001f, 0.1f)] public float SolidMaxAbsError = 0.018f;
@@ -52,13 +57,34 @@ namespace KitWorks.TexZero
         [Header("Per-Material Overrides")]
         public List<TexZeroMaterialRule> MaterialRules = new List<TexZeroMaterialRule>();
 
+        public bool IsDelicateProtectedMaterial(Material mat, Texture2D mainTex)
+        {
+            if (OptimizationProfile == TexZeroOptimizationProfile.AggressiveZeroTex) return false;
+            if (!ProtectDelicatePartsInAuto || DelicatePartKeywords == null) return false;
+
+            string matName = mat != null ? (mat.name ?? string.Empty) : string.Empty;
+            string texName = mainTex != null ? (mainTex.name ?? string.Empty) : string.Empty;
+            for (int i = 0; i < DelicatePartKeywords.Length; i++)
+            {
+                string kw = DelicatePartKeywords[i];
+                if (string.IsNullOrEmpty(kw)) continue;
+                if (matName.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    texName.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public AutoThresholds BuildAutoThresholds()
         {
+            bool aggressive = OptimizationProfile == TexZeroOptimizationProfile.AggressiveZeroTex;
             return new AutoThresholds
             {
                 SolidMaxAbsError = SolidMaxAbsError,
                 SolidMaxStdDev = SolidMaxStdDev,
-                KeepMinHighFreqEnergy = KeepTextureMinHighFreq,
+                KeepMinHighFreqEnergy = aggressive ? 999f : KeepTextureMinHighFreq,
                 AllowPackedPaletteInAuto = AllowPackedPaletteInAuto,
                 AllowVertexColorInAuto = AllowVertexColorInAuto
             };

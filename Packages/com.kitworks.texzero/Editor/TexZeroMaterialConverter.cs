@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using KitWorks.TexZero.Core;
+using UnityEditor;
 using UnityEngine;
 
 namespace KitWorks.TexZero.Editor
@@ -29,10 +30,13 @@ namespace KitWorks.TexZero.Editor
         public readonly List<TexZeroMaterialReportEntry> Entries = new List<TexZeroMaterialReportEntry>();
         public long TotalOriginalBytes;
         public long TotalFinalBytes;
+        public long UniqueAvatarOriginalBytes;
+        public long UniqueAvatarFinalBytes;
         public int ConvertedMaterials;
         public int TotalAddedTriangles;
 
         public long SavedBytes => Math.Max(0L, TotalOriginalBytes - TotalFinalBytes);
+        public long UniqueAvatarSavedBytes => Math.Max(0L, UniqueAvatarOriginalBytes - UniqueAvatarFinalBytes);
     }
 
     public static class TexZeroMaterialConverter
@@ -92,7 +96,7 @@ namespace KitWorks.TexZero.Editor
             AutoThresholds thresholds = optimizer.BuildAutoThresholds();
             TexZeroMode requested = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
             bool foldSecondary = rule != null ? rule.FoldConstantSecondarySlots : optimizer.FoldConstantSecondarySlots;
-            bool paletteBilinear = rule != null && rule.PackedPaletteBilinear;
+            TexZeroPaletteFilterMode filterPref = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
             entry.RequestedMode = requested;
 
             // Measure total unique texture memory referenced by this material before conversion
@@ -127,14 +131,26 @@ namespace KitWorks.TexZero.Editor
             }
 
             bool hasMeshUsers = users != null && users.Count > 0;
+            ImageAnalysisMetrics imgMetrics = ImageAnalyzer.Analyze(img, mainTex.width, mainTex.height);
+            bool paletteBilinear = ResolvePaletteBilinear(filterPref, imgMetrics);
+            bool outlineSharesMain = clonedMat.HasProperty("_OutlineTex") && clonedMat.GetTexture("_OutlineTex") == mainTex;
+
             TexZeroMode effectiveMode = requested;
             if (requested == TexZeroMode.Auto)
             {
-                AutoModeDecision decision = ImageAnalyzer.DecideAutoMode(
-                    img, mainTex.width, mainTex.height, hasMeshUsers, thresholds,
-                    TexZeroTextureReader.InferMemoryFormat(mainTex), mainTex.mipmapCount > 1);
-                effectiveMode = decision.RecommendedMode;
-                entry.Note = "Auto -> " + effectiveMode + " (" + decision.Reason + ")";
+                if (optimizer.IsDelicateProtectedMaterial(clonedMat, mainTex))
+                {
+                    effectiveMode = TexZeroMode.KeepTexture;
+                    entry.Note = "PracticalAuto protected delicate part (" + mainTex.name + ")";
+                }
+                else
+                {
+                    AutoModeDecision decision = ImageAnalyzer.DecideAutoMode(
+                        img, mainTex.width, mainTex.height, hasMeshUsers, thresholds,
+                        TexZeroTextureReader.InferMemoryFormat(mainTex), mainTex.mipmapCount > 1);
+                    effectiveMode = decision.RecommendedMode;
+                    entry.Note = "Auto -> " + effectiveMode + " (" + decision.Reason + ")";
+                }
             }
 
             // PackedPaletteShader requires pre-baked shader in cache (NEVER generate .shader during NDMF build!)
@@ -152,10 +168,13 @@ namespace KitWorks.TexZero.Editor
 
                 if (bakedShader != null)
                 {
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, bakedShader);
                     if (clonedMat.HasProperty("_TZ_PaletteFilter"))
                         clonedMat.SetFloat("_TZ_PaletteFilter", paletteBilinear ? 1f : 0f);
-                    clonedMat.SetTexture("_MainTex", null);
+                    if (clonedMat.HasProperty("_TZ_UseForOutline"))
+                        clonedMat.SetFloat("_TZ_UseForOutline", outlineSharesMain ? 1f : 0f);
+                    PurgeSavedTextureReference(clonedMat, mainTex);
 
                     // Measure quality via matching Core encoder for reporting
                     PackedPaletteResult eval = PackedPaletteEncoder.Encode(
@@ -167,7 +186,7 @@ namespace KitWorks.TexZero.Editor
                     entry.MeasuredSsim = qm.Ssim;
                     entry.EncodeTimeMs = eval.EncodeTimeMs;
                     entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
-                    if (string.IsNullOrEmpty(entry.Note)) entry.Note = "Used pre-baked PackedPaletteShader (" + hash + ")";
+                    if (string.IsNullOrEmpty(entry.Note)) entry.Note = "Used pre-baked PackedPaletteShader (" + hash + ", " + (paletteBilinear ? "Bilinear" : "Nearest") + ")";
                     return entry;
                 }
 
@@ -203,6 +222,8 @@ namespace KitWorks.TexZero.Editor
                 return entry;
             }
 
+            uint baseFlags = outlineSharesMain ? 2u : 0u;
+
             switch (effectiveMode)
             {
                 case TexZeroMode.SolidColor:
@@ -212,12 +233,13 @@ namespace KitWorks.TexZero.Editor
                     sw.Stop();
                     QualityMetrics qm = ImageMetrics.Compute(img, SolidColorEncoder.Decode(solid, img.Width, img.Height));
 
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                     clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.SolidColor);
-                    clonedMat.SetFloat("_TZ_Flags", 0f);
+                    clonedMat.SetFloat("_TZ_Flags", baseFlags);
                     clonedMat.SetFloat("_TZ_ParamCount", 0f);
                     clonedMat.SetColor("_TZ_SolidColor", new Color(solid.Color.X, solid.Color.Y, solid.Color.Z, solid.Color.W));
-                    clonedMat.SetTexture("_MainTex", null);
+                    PurgeSavedTextureReference(clonedMat, mainTex);
 
                     entry.AppliedMode = TexZeroMode.SolidColor;
                     entry.MeasuredPsnrDb = qm.PsnrRgbDb;
@@ -231,13 +253,14 @@ namespace KitWorks.TexZero.Editor
                     Gaussian2DResult gs = Gaussian2DEncoder.Encode(img, preset.GaussianCount, preset.GaussianRefineSteps);
                     QualityMetrics qm = ImageMetrics.Compute(img, Gaussian2DEncoder.Decode(gs, img.Width, img.Height));
 
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                     clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.Parametric2DGS);
-                    clonedMat.SetFloat("_TZ_Flags", gs.AlphaVaries ? 1f : 0f);
+                    clonedMat.SetFloat("_TZ_Flags", baseFlags | (gs.AlphaVaries ? 1u : 0u));
                     clonedMat.SetFloat("_TZ_ParamCount", gs.Count);
                     clonedMat.SetVector("_TZ_BaseColor", ToVec4(gs.BaseColor));
                     WriteParameterBank(clonedMat, gs.PackedVectors);
-                    clonedMat.SetTexture("_MainTex", null);
+                    PurgeSavedTextureReference(clonedMat, mainTex);
 
                     entry.AppliedMode = TexZeroMode.Parametric2DGS;
                     entry.MeasuredPsnrDb = qm.PsnrRgbDb;
@@ -252,13 +275,14 @@ namespace KitWorks.TexZero.Editor
                         img, preset.MlpTrainingResolution, preset.MlpEpochs, preset.MlpMaxTimeMs, useCache: true);
                     QualityMetrics qm = ImageMetrics.Compute(img, TinyNeuralMlpEncoder.Decode(mlp, img.Width, img.Height));
 
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                     clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.TinyNeuralMLP);
-                    clonedMat.SetFloat("_TZ_Flags", 0f);
+                    clonedMat.SetFloat("_TZ_Flags", baseFlags);
                     clonedMat.SetFloat("_TZ_ParamCount", 62f);
                     clonedMat.SetVector("_TZ_BaseColor", ToVec4(mlp.BaseColor));
                     WriteParameterBank(clonedMat, mlp.PackedVectors);
-                    clonedMat.SetTexture("_MainTex", null);
+                    PurgeSavedTextureReference(clonedMat, mainTex);
 
                     entry.AppliedMode = TexZeroMode.TinyNeuralMLP;
                     entry.MeasuredPsnrDb = qm.PsnrRgbDb;
@@ -274,13 +298,14 @@ namespace KitWorks.TexZero.Editor
                         // No mesh renderer attached -> fallback to Parametric2DGS
                         Gaussian2DResult gs = Gaussian2DEncoder.Encode(img, preset.GaussianCount, preset.GaussianRefineSteps);
                         QualityMetrics qm = ImageMetrics.Compute(img, Gaussian2DEncoder.Decode(gs, img.Width, img.Height));
+                        DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
                         TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                         clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.Parametric2DGS);
-                        clonedMat.SetFloat("_TZ_Flags", gs.AlphaVaries ? 1f : 0f);
+                        clonedMat.SetFloat("_TZ_Flags", baseFlags | (gs.AlphaVaries ? 1u : 0u));
                         clonedMat.SetFloat("_TZ_ParamCount", gs.Count);
                         clonedMat.SetVector("_TZ_BaseColor", ToVec4(gs.BaseColor));
                         WriteParameterBank(clonedMat, gs.PackedVectors);
-                        clonedMat.SetTexture("_MainTex", null);
+                        PurgeSavedTextureReference(clonedMat, mainTex);
                         entry.AppliedMode = TexZeroMode.Parametric2DGS;
                         entry.UsedFallback = true;
                         entry.Note = "No mesh users for VertexColorBake -> fallback to Parametric2DGS";
@@ -323,11 +348,12 @@ namespace KitWorks.TexZero.Editor
                         evalCount++;
                     }
 
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, outlineSharesMain);
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                     clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.VertexColorBake);
-                    clonedMat.SetFloat("_TZ_Flags", 0f);
+                    clonedMat.SetFloat("_TZ_Flags", baseFlags);
                     clonedMat.SetFloat("_TZ_ParamCount", 0f);
-                    clonedMat.SetTexture("_MainTex", null);
+                    PurgeSavedTextureReference(clonedMat, mainTex);
 
                     entry.AppliedMode = TexZeroMode.VertexColorBake;
                     entry.AddedTriangles = totalAddedTris;
@@ -402,6 +428,78 @@ namespace KitWorks.TexZero.Editor
                 }
             }
             return folded;
+        }
+
+        public static bool ResolvePaletteBilinear(TexZeroPaletteFilterMode pref, ImageAnalysisMetrics metrics)
+        {
+            if (pref == TexZeroPaletteFilterMode.Nearest) return false;
+            if (pref == TexZeroPaletteFilterMode.Bilinear) return true;
+            return PackedPaletteEncoder.RecommendBilinearFilter(metrics);
+        }
+
+        private static void DetachMainTexAndDuplicates(Material mat, Texture2D mainTex, bool outlineSharesMain)
+        {
+            if (mat.HasProperty("_MainTex")) mat.SetTexture("_MainTex", null);
+            if (mat.HasProperty("_BaseMap") && mat.GetTexture("_BaseMap") == mainTex) mat.SetTexture("_BaseMap", null);
+            if (mat.HasProperty("_BaseColorMap") && mat.GetTexture("_BaseColorMap") == mainTex) mat.SetTexture("_BaseColorMap", null);
+            if (outlineSharesMain && mat.HasProperty("_OutlineTex")) mat.SetTexture("_OutlineTex", null);
+        }
+
+        /// <summary>
+        /// Purges orphaned m_SavedProperties.m_TexEnvs entries (e.g. lilToon's hidden _BaseMap/_BaseColorMap)
+        /// that still reference a detached Texture2D so Unity AssetBundles fully drop the texture.
+        /// </summary>
+        private static void PurgeSavedTextureReference(Material mat, Texture2D detachedTex)
+        {
+            if (mat == null || detachedTex == null) return;
+            using (var so = new SerializedObject(mat))
+            {
+                SerializedProperty texEnvs = so.FindProperty("m_SavedProperties.m_TexEnvs");
+                if (texEnvs == null || !texEnvs.isArray) return;
+                bool changed = false;
+                for (int i = texEnvs.arraySize - 1; i >= 0; i--)
+                {
+                    SerializedProperty elem = texEnvs.GetArrayElementAtIndex(i);
+                    SerializedProperty texProp = elem.FindPropertyRelative("second.m_Texture");
+                    if (texProp != null && texProp.objectReferenceValue == detachedTex)
+                    {
+                        texProp.objectReferenceValue = null;
+                        changed = true;
+                    }
+                }
+                if (changed) so.ApplyModifiedPropertiesWithoutUndo();
+            }
+        }
+
+        public static long MeasureAvatarUniqueTextureBytes(GameObject avatarRoot, out int uniqueTextureCount)
+        {
+            uniqueTextureCount = 0;
+            if (avatarRoot == null) return 0L;
+            var seen = new HashSet<Texture2D>();
+            long total = 0L;
+            Renderer[] renderers = avatarRoot.GetComponentsInChildren<Renderer>(true);
+            for (int r = 0; r < renderers.Length; r++)
+            {
+                if (renderers[r] == null) continue;
+                Material[] mats = renderers[r].sharedMaterials;
+                if (mats == null) continue;
+                for (int m = 0; m < mats.Length; m++)
+                {
+                    Material mat = mats[m];
+                    if (mat == null || mat.shader == null) continue;
+                    string[] props = mat.GetTexturePropertyNames();
+                    for (int p = 0; p < props.Length; p++)
+                    {
+                        Texture2D t = mat.GetTexture(props[p]) as Texture2D;
+                        if (t != null && seen.Add(t))
+                        {
+                            total += TexZeroTextureReader.EstimateTextureMemoryBytes(t);
+                            uniqueTextureCount++;
+                        }
+                    }
+                }
+            }
+            return total;
         }
 
         public static long MeasureMaterialTextureBytes(Material mat)
