@@ -521,99 +521,233 @@ namespace KitWorks.TexZero.Tests
         }
 
         [Test]
-        public void Phase4_BlockDctAndVectorSdf_CompileZeroErrZeroWarn_BuildToZeroTex_AndSerializeRoundTrip()
+        public void Phase5_Adaptive1024_All4Filters_AndImportanceUvRepack_CompileZeroWarn_PreserveBlendShapes_AndRoundTrip()
         {
             Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
             Shader lilCutout = Shader.Find("Hidden/lilToonCutout");
             Assert.IsNotNull(lilOutline);
             Assert.IsNotNull(lilCutout);
 
-            Texture2D texGrad = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(256), "TexP4Grad");
-            Texture2D texAnime = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(256), "TexP4Anime");
-            Texture2D texLogo = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(256), "TexP4Logo");
+            Texture2D texAnime = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(512), "TexP5Anime");
+            Texture2D texLogo = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(512), "TexP5Logo");
+            Texture2D texGrad = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(512), "TexP5Grad");
 
-            Material matDct256 = CreateLilMaterial(lilOutline, "MatDct256", texGrad);
-            Material matDct512 = CreateLilMaterial(lilOutline, "MatDct512", texAnime);
-            Material matVsPure = CreateLilMaterial(lilCutout, "MatVecPure", texLogo);
-            Material matVsHybrid = CreateLilMaterial(lilOutline, "MatVecHybrid", texAnime);
+            // Create a multi-island mesh with BlendShapes & BoneWeights so UV Repack is genuinely exercised!
+            Mesh multiIslandMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P5MultiIslandMesh");
+            int origVertCount = multiIslandMesh.vertexCount;
+            int origTriCount = multiIslandMesh.triangles.Length / 3;
+            Vector2[] origUv0Copy = (Vector2[])multiIslandMesh.uv.Clone();
 
-            Mesh quad = CreateUnityQuadMesh(4, "QuadPhase4");
-            var avatar = new GameObject("Phase4Avatar");
+            // Test all 4 filters on AdaptiveVqBc1_1024 + AdaptiveDct_1024 + UV Repack ON/OFF
+            Material matAvqPoint = CreateLilMaterial(lilOutline, "MatAvqPoint", texLogo);
+            Material matAvqBilin = CreateLilMaterial(lilOutline, "MatAvqBilin", texLogo);
+            Material matAvqRgss = CreateLilMaterial(lilOutline, "MatAvqRgss", texAnime);
+            Material matAvqEdgeRepack = CreateLilMaterial(lilCutout, "MatAvqEdgeRepack", texAnime);
+            Material matAdctRgssRepack = CreateLilMaterial(lilOutline, "MatAdctRgssRepack", texGrad);
+
+            var avatar = new GameObject("Phase5Avatar");
             _createdObjects.Add(avatar);
-            MeshRenderer rDct256 = AddQuadChild(avatar, "PartDct256", quad, matDct256);
-            MeshRenderer rDct512 = AddQuadChild(avatar, "PartDct512", quad, matDct512);
-            MeshRenderer rVsPure = AddQuadChild(avatar, "PartVsPure", quad, matVsPure);
-            MeshRenderer rVsHybrid = AddQuadChild(avatar, "PartVsHybrid", quad, matVsHybrid);
+            MeshRenderer rPoint = AddQuadChild(avatar, "PartPoint", CreateUnityQuadMesh(4, "QPoint"), matAvqPoint);
+            MeshRenderer rBilin = AddQuadChild(avatar, "PartBilin", CreateUnityQuadMesh(4, "QBilin"), matAvqBilin);
+            MeshRenderer rRgss = AddQuadChild(avatar, "PartRgss", CreateUnityQuadMesh(4, "QRgss"), matAvqRgss);
+
+            // SkinnedMeshRenderer with BlendShape for UV Repack test (AdaptiveVqBc1_1024 + EdgeAdaptiveAA + UV Repack)
+            var smrGo1 = new GameObject("PartAvqRepackSmr");
+            smrGo1.transform.SetParent(avatar.transform, false);
+            var smr1 = smrGo1.AddComponent<SkinnedMeshRenderer>();
+            smr1.sharedMesh = multiIslandMesh;
+            smr1.sharedMaterial = matAvqEdgeRepack;
+
+            // Second SkinnedMeshRenderer with BlendShape for AdaptiveDct_1024 + Rgss4x + UV Repack
+            Mesh multiIslandMesh2 = CreateMultiIslandSkinnedMeshWithBlendShape("P5MultiIslandMesh2");
+            var smrGo2 = new GameObject("PartAdctRepackSmr");
+            smrGo2.transform.SetParent(avatar.transform, false);
+            var smr2 = smrGo2.AddComponent<SkinnedMeshRenderer>();
+            smr2.sharedMesh = multiIslandMesh2;
+            smr2.sharedMaterial = matAdctRgssRepack;
 
             var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
             opt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
             opt.QualityPreset = TexZeroQualityPreset.Balanced;
-            opt.PreBakeOutputFolder = TempAssetDir + "/Phase4Cache";
+            opt.PreBakeOutputFolder = TempAssetDir + "/Phase5Cache";
+
             opt.MaterialRules.Add(new TexZeroMaterialRule
             {
-                TargetMaterial = matDct256,
-                MainTexMode = TexZeroMode.BlockDctShader,
-                DctPreset = TexZeroDctPreset.Dct256_2bpp
+                TargetMaterial = matAvqPoint,
+                MainTexMode = TexZeroMode.AdaptiveVqBc1_1024,
+                OverrideBlockFilter = true,
+                BlockFilter = TexZeroBlockFilter.Point1Sample,
+                OverrideUvRepack = true,
+                EnableUvRepack = false
             });
             opt.MaterialRules.Add(new TexZeroMaterialRule
             {
-                TargetMaterial = matDct512,
-                MainTexMode = TexZeroMode.BlockDctShader,
-                DctPreset = TexZeroDctPreset.Dct512_1bpp
+                TargetMaterial = matAvqBilin,
+                MainTexMode = TexZeroMode.AdaptiveVqBc1_1024,
+                OverrideBlockFilter = true,
+                BlockFilter = TexZeroBlockFilter.Bilinear4Sample,
+                OverrideUvRepack = true,
+                EnableUvRepack = false
             });
             opt.MaterialRules.Add(new TexZeroMaterialRule
             {
-                TargetMaterial = matVsPure,
-                MainTexMode = TexZeroMode.VectorSdfShader,
-                VectorSdfMode = TexZeroVectorSdfMode.PureVector,
-                VectorSdfPaletteColors = 12
+                TargetMaterial = matAvqRgss,
+                MainTexMode = TexZeroMode.AdaptiveVqBc1_1024,
+                OverrideBlockFilter = true,
+                BlockFilter = TexZeroBlockFilter.Rgss4x,
+                OverrideUvRepack = true,
+                EnableUvRepack = false
             });
             opt.MaterialRules.Add(new TexZeroMaterialRule
             {
-                TargetMaterial = matVsHybrid,
-                MainTexMode = TexZeroMode.VectorSdfShader,
-                VectorSdfMode = TexZeroVectorSdfMode.SmoothBaseHybrid,
-                VectorSdfPaletteColors = 16
+                TargetMaterial = matAvqEdgeRepack,
+                MainTexMode = TexZeroMode.AdaptiveVqBc1_1024,
+                OverrideBlockFilter = true,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                OverrideUvRepack = true,
+                EnableUvRepack = true
+            });
+            opt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = matAdctRgssRepack,
+                MainTexMode = TexZeroMode.AdaptiveDct_1024,
+                OverrideBlockFilter = true,
+                BlockFilter = TexZeroBlockFilter.Rgss4x,
+                OverrideUvRepack = true,
+                EnableUvRepack = true
             });
 
             int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
-            Assert.AreEqual(4, baked, "Expected all 4 Phase 4 shaders (DCT256, DCT512, VectorPure, VectorHybrid) to pre-bake.");
+            Assert.AreEqual(5, baked, "Expected all 5 Phase 5 shaders (4 filters + AdaptiveDCT + UV Repack) to pre-bake.");
             Assert.IsNotNull(opt.BakedShaderCache);
             foreach (TexZeroBakedShaderEntry e in opt.BakedShaderCache.Entries)
             {
                 Assert.IsNotNull(e.BakedShader);
                 AssertZeroShaderErrorsAndWarnings(e.BakedShader);
+                Assert.LessOrEqual(e.TotalConstantBytes, 61440, $"Shader {e.BakedShader.name} exceeded 60 KB!");
             }
 
             AvatarProcessor.ProcessAvatar(avatar);
 
             long finalUniqueBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatar, out int finalUniqueTex);
-            Assert.AreEqual(0, finalUniqueTex, "All 4 Phase 4 materials must hit 0 unique textures.");
-            Assert.AreEqual(0L, finalUniqueBytes, "All 4 Phase 4 materials must hit 0 bytes texture VRAM.");
+            Assert.AreEqual(0, finalUniqueTex, "All 5 Phase 5 materials must reach 0 unique textures.");
+            Assert.AreEqual(0L, finalUniqueBytes, "All 5 Phase 5 materials must reach 0 bytes texture VRAM.");
 
-            Assert.IsNull(rDct256.sharedMaterial.GetTexture("_MainTex"));
-            Assert.IsNull(rDct512.sharedMaterial.GetTexture("_MainTex"));
-            Assert.IsNull(rVsPure.sharedMaterial.GetTexture("_MainTex"));
-            Assert.IsNull(rVsHybrid.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(rPoint.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(rBilin.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(rRgss.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(smr1.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(smr2.sharedMaterial.GetTexture("_MainTex"));
+
+            // Verify UV Repack preserved +0 triangles, +0 vertices, 100% BlendShapes, untouched UV0, and populated UV3!
+            Mesh outMesh1 = smr1.sharedMesh;
+            Assert.AreNotSame(multiIslandMesh, outMesh1, "UV Repack must clone mesh non-destructively.");
+            Assert.AreEqual(origVertCount, outMesh1.vertexCount, "UV Repack must add +0 vertices.");
+            Assert.AreEqual(origTriCount, outMesh1.triangles.Length / 3, "UV Repack must add +0 triangles.");
+            Assert.AreEqual(1, outMesh1.blendShapeCount, "UV Repack must preserve 100% of BlendShapes!");
+            Assert.AreEqual("TestBlink", outMesh1.GetBlendShapeName(0));
+            Assert.AreEqual(origVertCount, outMesh1.uv4.Length, "UV Repack must populate UV3 (mesh.uv4).");
+            // UV0 remains completely identical to original!
+            for (int i = 0; i < origVertCount; i++)
+                Assert.Less(Vector2.Distance(origUv0Copy[i], outMesh1.uv[i]), 1e-6f, "UV0 must remain untouched for normal/secondary compatibility!");
+            // Source mesh uv4 remains untouched!
+            Assert.AreEqual(0, multiIslandMesh.uv4.Length, "Source mesh asset must NEVER be mutated!");
+
+            // Verify UV Repack also works in NDMF Live Preview without leaking cloned meshes/materials
+            var previewProxyGo = new GameObject("P5PreviewProxy");
+            _createdObjects.Add(previewProxyGo);
+            var proxySmr = previewProxyGo.AddComponent<SkinnedMeshRenderer>();
+            proxySmr.sharedMesh = multiIslandMesh;
+            proxySmr.sharedMaterial = matAvqEdgeRepack;
+
+            var filter = new TexZeroPreviewFilter();
+            var ctx = new ComputeContext("Phase5PreviewTest");
+            var dummyOrigGo = new GameObject("P5PreviewOrigAvatar");
+            _createdObjects.Add(dummyOrigGo);
+            var origSmrGo = new GameObject("P5PreviewOrigSmr");
+            origSmrGo.transform.SetParent(dummyOrigGo.transform, false);
+            var origSmr = origSmrGo.AddComponent<SkinnedMeshRenderer>();
+            origSmr.sharedMesh = multiIslandMesh;
+            origSmr.sharedMaterial = matAvqEdgeRepack;
+            var prevOpt = dummyOrigGo.AddComponent<TexZeroAvatarOptimizer>();
+            prevOpt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
+            prevOpt.BakedShaderCache = opt.BakedShaderCache;
+            prevOpt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = matAvqEdgeRepack,
+                MainTexMode = TexZeroMode.AdaptiveVqBc1_1024,
+                OverrideBlockFilter = true,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                OverrideUvRepack = true,
+                EnableUvRepack = true
+            });
+
+            ImmutableList<RenderGroup> groups = filter.GetTargetGroups(ctx);
+            RenderGroup foundGroup = null;
+            foreach (RenderGroup g in groups)
+                if (g.Renderers.Contains(origSmr)) { foundGroup = g; break; }
+            Assert.IsNotNull(foundGroup);
+
+            Task<IRenderFilterNode> prevTask = filter.Instantiate(foundGroup, new[] { ((Renderer)origSmr, (Renderer)proxySmr) }, ctx);
+            Assert.IsTrue(prevTask.IsCompletedSuccessfully);
+            Mesh previewClonedMesh = proxySmr.sharedMesh;
+            Material previewClonedMat = proxySmr.sharedMaterial;
+            Assert.AreNotSame(multiIslandMesh, previewClonedMesh);
+            Assert.AreEqual(origVertCount, previewClonedMesh.uv4.Length);
+            prevTask.Result.Dispose();
+            Assert.IsTrue(previewClonedMesh == null, "Preview Dispose() must destroy temporary repacked UV3 Mesh!");
+            Assert.IsTrue(previewClonedMat == null, "Preview Dispose() must destroy temporary preview Material!");
 
             // Serialize & reload round-trip check
             if (!AssetDatabase.IsValidFolder(TempAssetDir))
                 AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
-            string pDct = TempAssetDir + "/SavedDct256.mat";
-            string pVec = TempAssetDir + "/SavedVecHybrid.mat";
-            AssetDatabase.CreateAsset(new Material(rDct256.sharedMaterial), pDct);
-            AssetDatabase.CreateAsset(new Material(rVsHybrid.sharedMaterial), pVec);
+            string pAvq = TempAssetDir + "/SavedAvqEdgeRepack.mat";
+            string pAdct = TempAssetDir + "/SavedAdctRgssRepack.mat";
+            AssetDatabase.CreateAsset(new Material(smr1.sharedMaterial), pAvq);
+            AssetDatabase.CreateAsset(new Material(smr2.sharedMaterial), pAdct);
             AssetDatabase.SaveAssets();
             AssetDatabase.Refresh();
 
-            Material reloadedDct = AssetDatabase.LoadAssetAtPath<Material>(pDct);
-            Material reloadedVec = AssetDatabase.LoadAssetAtPath<Material>(pVec);
-            Assert.IsNotNull(reloadedDct);
-            Assert.IsNotNull(reloadedVec);
-            Assert.AreEqual(rDct256.sharedMaterial.shader.name, reloadedDct.shader.name);
-            Assert.AreEqual(rVsHybrid.sharedMaterial.shader.name, reloadedVec.shader.name);
-            Assert.IsNull(reloadedDct.GetTexture("_MainTex"));
-            Assert.IsNull(reloadedVec.GetTexture("_MainTex"));
+            Material reloadedAvq = AssetDatabase.LoadAssetAtPath<Material>(pAvq);
+            Material reloadedAdct = AssetDatabase.LoadAssetAtPath<Material>(pAdct);
+            Assert.IsNotNull(reloadedAvq);
+            Assert.IsNotNull(reloadedAdct);
+            Assert.AreEqual(smr1.sharedMaterial.shader.name, reloadedAvq.shader.name);
+            Assert.AreEqual(smr2.sharedMaterial.shader.name, reloadedAdct.shader.name);
+            Assert.IsNull(reloadedAvq.GetTexture("_MainTex"));
+            Assert.IsNull(reloadedAdct.GetTexture("_MainTex"));
+        }
+
+        private Mesh CreateMultiIslandSkinnedMeshWithBlendShape(string name)
+        {
+            var mesh = new Mesh { name = name };
+            mesh.vertices = new[]
+            {
+                // Island 0 (quad A)
+                new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.0f, -0.5f, 0f), new Vector3(0.0f, 0.5f, 0f), new Vector3(-0.5f, 0.5f, 0f),
+                // Island 1 (quad B)
+                new Vector3(0.0f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f), new Vector3(0.5f, 0.5f, 0f), new Vector3(0.0f, 0.5f, 0f)
+            };
+            mesh.normals = new[]
+            {
+                Vector3.back, Vector3.back, Vector3.back, Vector3.back,
+                Vector3.back, Vector3.back, Vector3.back, Vector3.back
+            };
+            // Two small separated UV islands with unused margins so UV repack genuinely rescales them!
+            mesh.uv = new[]
+            {
+                new Vector2(0.05f, 0.05f), new Vector2(0.35f, 0.05f), new Vector2(0.35f, 0.35f), new Vector2(0.05f, 0.35f),
+                new Vector2(0.55f, 0.55f), new Vector2(0.80f, 0.55f), new Vector2(0.80f, 0.80f), new Vector2(0.55f, 0.80f)
+            };
+            mesh.triangles = new[] { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
+            var dv = new Vector3[8];
+            var dn = new Vector3[8];
+            var dt = new Vector3[8];
+            for (int i = 0; i < 8; i++) dv[i] = new Vector3(0f, 0.02f, 0f);
+            mesh.AddBlendShapeFrame("TestBlink", 100f, dv, dn, dt);
+            mesh.RecalculateBounds();
+            _createdObjects.Add(mesh);
+            return mesh;
         }
 
         [Test]

@@ -12,7 +12,8 @@ namespace KitWorks.TexZero.Core
         BlockBC1 = 2,
         VqBc1 = 3,
         BlockDct = 4,
-        VectorSdf = 5
+        AdaptiveVqBc1_1024 = 5,
+        AdaptiveDct_1024 = 6
     }
 
     [Flags]
@@ -58,6 +59,8 @@ namespace KitWorks.TexZero.Core
         public LilToonRenderVariant Variant;
         public BakedMainEncodingKind MainKind;
         public bool BilinearFilter = false;
+        public TexZeroBlockFilter BlockFilter = TexZeroBlockFilter.Rgss4x;
+        public bool UseRepackedUv = false;
         public bool StripUnusedVariants = true;
         public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
         public UvCropRect MainUvCrop = UvCropRect.Full;
@@ -67,7 +70,8 @@ namespace KitWorks.TexZero.Core
         public VqBc1Result MainVqBc1;
         public PackedPaletteResult MainPackedPalette;
         public BlockDctResult MainBlockDct;
-        public VectorSdfResult MainVectorSdf;
+        public AdaptiveVqBc1Result MainAdaptiveVqBc1;
+        public AdaptiveDctResult MainAdaptiveDct;
 
         // Optional baked secondary payloads (all packed into the SAME single static const uint4 _TZ_Blob[])
         public PackedMask4BitResult AlphaMask;
@@ -125,10 +129,15 @@ namespace KitWorks.TexZero.Core
                 return (wOff, u4Off);
             };
 
-            // Compile-time 1-sample fast path eliminates 4-tap bilinear ALU & register pressure when Bilinear is OFF
-            if (!payload.BilinearFilter)
+            // Compile-time filter & repacked UV defines (eliminates dynamic branching & guarantees 0 FXC X4121 warnings)
+            defines.AppendLine("        #define TZ_BLOCK_FILTER " + (int)payload.BlockFilter);
+            if (payload.BlockFilter == TexZeroBlockFilter.Point1Sample)
             {
                 defines.AppendLine("        #define TZ_STATIC_1SAMPLE");
+            }
+            if (payload.UseRepackedUv)
+            {
+                defines.AppendLine("        #define TZ_USE_REPACKED_UV");
             }
 
             // 1. Pack MainTex payload
@@ -149,8 +158,8 @@ namespace KitWorks.TexZero.Core
                     defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + bc1.AlphaWidth + "u");
                     defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + bc1.AlphaHeight + "u");
                 }
-                if (bc1.UvCrop.IsCropped) AppendUvCropDefine(defines, bc1.UvCrop);
-                bakedSlots.Add("_MainTex(BlockBC1 " + bc1.Width + "px)");
+                if (!payload.UseRepackedUv && bc1.UvCrop.IsCropped) AppendUvCropDefine(defines, bc1.UvCrop);
+                bakedSlots.Add("_MainTex(BlockBC1 " + bc1.Width + "px " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
             }
             else if (payload.MainKind == BakedMainEncodingKind.VqBc1 && payload.MainVqBc1 != null)
             {
@@ -174,8 +183,8 @@ namespace KitWorks.TexZero.Core
                     defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + vq.AlphaWidth + "u");
                     defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + vq.AlphaHeight + "u");
                 }
-                if (vq.UvCrop.IsCropped) AppendUvCropDefine(defines, vq.UvCrop);
-                bakedSlots.Add("_MainTex(VQ-BC1 " + vq.Width + "px D=" + vq.DictSize + ")");
+                if (!payload.UseRepackedUv && vq.UvCrop.IsCropped) AppendUvCropDefine(defines, vq.UvCrop);
+                bakedSlots.Add("_MainTex(VQ-BC1 " + vq.Width + "px D=" + vq.DictSize + " " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
             }
             else if (payload.MainKind == BakedMainEncodingKind.PackedPalette && payload.MainPackedPalette != null)
             {
@@ -214,44 +223,57 @@ namespace KitWorks.TexZero.Core
                     defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + dct.AlphaWidth + "u");
                     defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + dct.AlphaHeight + "u");
                 }
-                if (dct.UvCrop.IsCropped) AppendUvCropDefine(defines, dct.UvCrop);
-                bakedSlots.Add("_MainTex(BlockDCT " + dct.Width + "px " + (dct.WordsPerBlock == 4 ? "2bpp" : "1bpp") + ")");
+                if (!payload.UseRepackedUv && dct.UvCrop.IsCropped) AppendUvCropDefine(defines, dct.UvCrop);
+                bakedSlots.Add("_MainTex(BlockDCT " + dct.Width + "px " + (dct.WordsPerBlock == 4 ? "2bpp" : "1bpp") + " " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
             }
-            else if (payload.MainKind == BakedMainEncodingKind.VectorSdf && payload.MainVectorSdf != null)
+            else if (payload.MainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 && payload.MainAdaptiveVqBc1 != null)
             {
-                VectorSdfResult vs = payload.MainVectorSdf;
-                var (palWordOff, _) = appendAligned(vs.PaletteWords);
-                var (_, edgeU4Off) = appendAligned(vs.EdgeWords);
-                var (tileHdrWordOff, _) = appendAligned(vs.TileHeaderWords);
-                var (tileRefWordOff, _) = appendAligned(vs.TileEdgeIndexWords);
+                AdaptiveVqBc1Result avq = payload.MainAdaptiveVqBc1;
+                var (hdrWordOff, _) = appendAligned(avq.TileHeaderWords);
+                var (_, dictU4) = appendAligned(avq.DictBlockWords);
+                var (idxWordOff, _) = appendAligned(avq.PackedIndexWords);
 
-                defines.AppendLine("        #define TZ_MAIN_MODE_VECTORSDF");
-                defines.AppendLine("        #define TZ_VSDF_PAL_WORD_OFF " + palWordOff + "u");
-                defines.AppendLine("        #define TZ_VSDF_PAL_COUNT " + Math.Max(1, vs.PaletteSize));
-                defines.AppendLine("        #define TZ_VSDF_EDGE_U4_OFF " + edgeU4Off + "u");
-                defines.AppendLine("        #define TZ_VSDF_EDGE_COUNT " + vs.EdgeCount);
-                defines.AppendLine("        #define TZ_VSDF_TILE_HDR_WORD_OFF " + tileHdrWordOff + "u");
-                defines.AppendLine("        #define TZ_VSDF_TILE_REF_WORD_OFF " + tileRefWordOff + "u");
-                defines.AppendLine("        #define TZ_VSDF_TILE_GRID " + vs.TileGrid);
-                defines.AppendLine("        #define TZ_VSDF_MAX_PER_TILE " + vs.MaxEdgesPerTile);
-
-                if (vs.HasSmoothBase && vs.SmoothBaseWords != null)
+                defines.AppendLine("        #define TZ_MAIN_MODE_ADAPTIVE_VQBC1");
+                defines.AppendLine("        #define TZ_MAIN_TILE_HDR_WORD_OFF " + hdrWordOff + "u");
+                defines.AppendLine("        #define TZ_MAIN_DICT_U4_OFF " + dictU4 + "u");
+                defines.AppendLine("        #define TZ_MAIN_IDX_WORD_OFF " + idxWordOff + "u");
+                defines.AppendLine("        #define TZ_MAIN_WIDTH " + avq.Width);
+                defines.AppendLine("        #define TZ_MAIN_HEIGHT " + avq.Height);
+                defines.AppendLine("        #define TZ_MAIN_DICT_SIZE " + avq.DictSize);
+                defines.AppendLine("        #define TZ_MAIN_BPI " + avq.BitsPerIndex);
+                defines.AppendLine("        #define TZ_MAIN_IDX_MASK " + ((1u << avq.BitsPerIndex) - 1u) + "u");
+                if (avq.HasSmoothAlpha && avq.AlphaWords != null)
                 {
-                    var (sbWordOff, _) = appendAligned(vs.SmoothBaseWords);
-                    defines.AppendLine("        #define TZ_VSDF_HAS_SMOOTH_BASE");
-                    defines.AppendLine("        #define TZ_VSDF_SB_WORD_OFF " + sbWordOff + "u");
-                    defines.AppendLine("        #define TZ_VSDF_SB_RES " + vs.SmoothBaseRes);
-                }
-                if (vs.HasSmoothBase && vs.HasVaryingAlpha && vs.AlphaWords != null)
-                {
-                    var (aWordOff, _) = appendAligned(vs.AlphaWords);
+                    var (aWordOff, _) = appendAligned(avq.AlphaWords);
                     defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
                     defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + vs.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + vs.AlphaHeight + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + avq.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + avq.AlphaHeight + "u");
                 }
-                if (vs.UvCrop.IsCropped) AppendUvCropDefine(defines, vs.UvCrop);
-                bakedSlots.Add("_MainTex(VectorSDF " + (vs.HasSmoothBase ? "Hybrid" : "Pure") + " K=" + vs.PaletteSize + " E=" + vs.EdgeCount + ")");
+                if (!payload.UseRepackedUv && avq.UvCrop.IsCropped) AppendUvCropDefine(defines, avq.UvCrop);
+                bakedSlots.Add("_MainTex(AdaptiveVQ-1024 D=" + avq.DictSize + " L2=" + avq.Level2TileCount + "/1024 " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
+            }
+            else if (payload.MainKind == BakedMainEncodingKind.AdaptiveDct_1024 && payload.MainAdaptiveDct != null)
+            {
+                AdaptiveDctResult adct = payload.MainAdaptiveDct;
+                var (hdrWordOff, _) = appendAligned(adct.TileHeaderWords);
+                var (_, dctU4Off) = appendAligned(adct.BlockWords);
+
+                defines.AppendLine("        #define TZ_MAIN_MODE_ADAPTIVE_DCT");
+                defines.AppendLine("        #define TZ_MAIN_TILE_HDR_WORD_OFF " + hdrWordOff + "u");
+                defines.AppendLine("        #define TZ_MAIN_DCT_U4_OFF " + dctU4Off + "u");
+                defines.AppendLine("        #define TZ_MAIN_WIDTH " + adct.Width);
+                defines.AppendLine("        #define TZ_MAIN_HEIGHT " + adct.Height);
+                if (adct.HasVaryingAlpha && adct.AlphaWords != null)
+                {
+                    var (aWordOff, _) = appendAligned(adct.AlphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + adct.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + adct.AlphaHeight + "u");
+                }
+                if (!payload.UseRepackedUv && adct.UvCrop.IsCropped) AppendUvCropDefine(defines, adct.UvCrop);
+                bakedSlots.Add("_MainTex(AdaptiveDCT-1024 L3=" + adct.Level3TileCount + "/1024 " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
             }
 
             // 2. Pack Secondary Slots
@@ -392,7 +414,8 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine("    Properties");
             sb.AppendLine("    {");
             sb.AppendLine(PackedPaletteEncoder.GetMinimalLilToonPropertiesBlock());
-            sb.AppendLine("        [HideInInspector] _TZ_PaletteFilter (\"TexZero Filter Mode\", Int) = " + (payload.BilinearFilter ? "1" : "0"));
+            bool defaultFilterOn = payload.BilinearFilter || payload.BlockFilter != TexZeroBlockFilter.Point1Sample;
+            sb.AppendLine("        [HideInInspector] _TZ_PaletteFilter (\"TexZero Filter Mode\", Int) = " + (defaultFilterOn ? "1" : "0"));
             sb.AppendLine("        [HideInInspector] _TZ_UseForOutline (\"TexZero Outline Reuse\", Float) = 0");
             sb.AppendLine("    }");
             sb.AppendLine();

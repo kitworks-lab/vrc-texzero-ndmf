@@ -204,6 +204,94 @@ namespace KitWorks.TexZero.Editor
             return uvs;
         }
 
+        /// <summary>
+        /// Extracts deterministic submesh UV0 &amp; triangle inputs across all renderers referencing a material.
+        /// Used for Adaptive 1024 active-tile masking and Importance-Based UV Repacking (UV3).
+        /// </summary>
+        public static List<UvSubmeshInput> ExtractSubmeshUvInputs(
+            List<(Renderer renderer, int submeshIndex)> users,
+            out List<Mesh> uniqueMeshes)
+        {
+            uniqueMeshes = new List<Mesh>();
+            var inputs = new List<UvSubmeshInput>();
+            if (users == null || users.Count == 0) return inputs;
+
+            var meshToIdx = new Dictionary<Mesh, int>();
+            var uvCache = new Dictionary<Mesh, Float2[]>();
+            var seenSubmeshes = new HashSet<(int, int)>();
+
+            for (int u = 0; u < users.Count; u++)
+            {
+                Renderer r = users[u].renderer;
+                int smIdx = users[u].submeshIndex;
+                Mesh mesh = null;
+                if (r is SkinnedMeshRenderer smr) mesh = smr.sharedMesh;
+                else if (r is MeshRenderer mr)
+                {
+                    var mf = mr.GetComponent<MeshFilter>();
+                    if (mf != null) mesh = mf.sharedMesh;
+                }
+                if (mesh == null || smIdx < 0 || smIdx >= mesh.subMeshCount) continue;
+
+                if (!meshToIdx.TryGetValue(mesh, out int mIdx))
+                {
+                    mIdx = uniqueMeshes.Count;
+                    meshToIdx[mesh] = mIdx;
+                    uniqueMeshes.Add(mesh);
+                }
+
+                if (!seenSubmeshes.Add((mIdx, smIdx))) continue;
+
+                if (!uvCache.TryGetValue(mesh, out Float2[] uvArr))
+                {
+                    Vector2[] rawUv = mesh.uv;
+                    if (rawUv == null || rawUv.Length == 0) continue;
+                    uvArr = new Float2[rawUv.Length];
+                    for (int i = 0; i < rawUv.Length; i++)
+                        uvArr[i] = new Float2(rawUv[i].x, rawUv[i].y);
+                    uvCache[mesh] = uvArr;
+                }
+
+                int[] tris = mesh.GetTriangles(smIdx);
+                if (tris == null || tris.Length < 3) continue;
+
+                inputs.Add(new UvSubmeshInput
+                {
+                    MeshIndex = mIdx,
+                    SubmeshIndex = smIdx,
+                    Uv0 = uvArr,
+                    Triangles = tris
+                });
+            }
+
+            return inputs;
+        }
+
+        /// <summary>
+        /// Extracts a flat list of triangle UV triplets (3 Float2s per triangle) for conservative active-tile masking.
+        /// </summary>
+        public static List<Float2> ExtractActiveSubmeshTriangleUvs(List<(Renderer renderer, int submeshIndex)> users)
+        {
+            var triUvs = new List<Float2>();
+            List<UvSubmeshInput> inputs = ExtractSubmeshUvInputs(users, out _);
+            for (int i = 0; i < inputs.Count; i++)
+            {
+                UvSubmeshInput sm = inputs[i];
+                int[] tris = sm.Triangles;
+                IReadOnlyList<Float2> uvs = sm.Uv0;
+                int uvCount = uvs.Count;
+                for (int t = 0; t + 2 < tris.Length; t += 3)
+                {
+                    int i0 = tris[t], i1 = tris[t + 1], i2 = tris[t + 2];
+                    if (i0 < 0 || i0 >= uvCount || i1 < 0 || i1 >= uvCount || i2 < 0 || i2 >= uvCount) continue;
+                    triUvs.Add(uvs[i0]);
+                    triUvs.Add(uvs[i1]);
+                    triUvs.Add(uvs[i2]);
+                }
+            }
+            return triUvs;
+        }
+
         public static Texture2D ToUnityTexture(RgbaImage image, string name = "TexZeroPreview")
         {
             var tex = new Texture2D(image.Width, image.Height, TextureFormat.RGBA32, false, false);

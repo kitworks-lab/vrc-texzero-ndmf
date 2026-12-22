@@ -28,10 +28,12 @@ namespace KitWorks.TexZero
         public TexZeroNormalPolicy NormalPolicy = TexZeroNormalPolicy.KeepTexture;
         public bool IgnoreAnimatorGuard = false;
 
-        // Phase 4: Mode-specific inline options (BlockDCT & VectorSDF)
+        // Phase 4/5: Mode-specific inline options (BlockDCT, 4-Mode BlockFilter, Importance UV Repack)
         public TexZeroDctPreset DctPreset = TexZeroDctPreset.Dct256_2bpp;
-        public TexZeroVectorSdfMode VectorSdfMode = TexZeroVectorSdfMode.SmoothBaseHybrid;
-        [Range(4, 24)] public int VectorSdfPaletteColors = 16;
+        public bool OverrideBlockFilter = false;
+        public TexZeroBlockFilter BlockFilter = TexZeroBlockFilter.Rgss4x;
+        public bool OverrideUvRepack = false;
+        public bool EnableUvRepack = false;
 
         public List<TexZeroSlotRule> ExtraSlotOverrides = new List<TexZeroSlotRule>();
     }
@@ -48,10 +50,11 @@ namespace KitWorks.TexZero
         public TexZeroOptimizationProfile OptimizationProfile = TexZeroOptimizationProfile.PracticalAuto;
         public TexZeroMode DefaultMainTexMode = TexZeroMode.Auto;
         public TexZeroQualityPreset QualityPreset = TexZeroQualityPreset.Balanced;
+        public TexZeroBlockFilter DefaultBlockFilter = TexZeroBlockFilter.Rgss4x;
         public TexZeroPaletteFilterMode DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
         public TexZeroDctPreset DefaultDctPreset = TexZeroDctPreset.Dct256_2bpp;
-        public TexZeroVectorSdfMode DefaultVectorSdfMode = TexZeroVectorSdfMode.SmoothBaseHybrid;
-        [Range(4, 24)] public int DefaultVectorSdfPaletteColors = 16;
+        [Tooltip("Non-destructively repack UV islands into UV3 by detail importance (zero extra GPU cost, +0 triangles, 100% BlendShapes preserved).")]
+        public bool EnableImportanceUvRepack = false;
         [Tooltip("Strip unused VRChat-avatar shader variants (lightmaps, fog, instancing, meta) via IPreprocessShaders on build.")]
         public bool StripUnusedShaderVariantsOnBuild = true;
 
@@ -67,7 +70,7 @@ namespace KitWorks.TexZero
         [Tooltip("In PracticalAuto / HighCompression profiles, automatically keep _MainTex on delicate face/eye materials.")]
         public bool ProtectDelicatePartsInAuto = true;
         public string[] DelicatePartKeywords = { "face", "eye", "iris", "lash", "brow", "mouth", "cheek", "option" };
-        [Tooltip("Tightly crop unused UV atlas margins to boost effective BlockBC1/VQ-BC1 resolution.")]
+        [Tooltip("Tightly crop unused UV atlas margins to boost effective BlockBC1/VQ-BC1/Adaptive1024 resolution.")]
         public bool EnableActiveUvCrop = true;
 
         [Header("Auto Mode Thresholds")]
@@ -79,13 +82,27 @@ namespace KitWorks.TexZero
         public bool AllowVertexColorInAuto = true;
 
         [Header("Fallback & Pre-Baked Cache")]
-        [Tooltip("Used when a pre-baked BlockBC1/VQ-BC1/PackedPalette shader is selected but not yet in cache.")]
+        [Tooltip("Used when a pre-baked Block/Adaptive shader is selected but not yet in cache.")]
         public TexZeroMode PackedPaletteMissingFallback = TexZeroMode.Parametric2DGS;
         public TexZeroBakedShaderCache BakedShaderCache;
         public string PreBakeOutputFolder = "Assets/TexZeroCache";
 
         [Header("Per-Material Overrides")]
         public List<TexZeroMaterialRule> MaterialRules = new List<TexZeroMaterialRule>();
+
+        public TexZeroBlockFilter ResolveBlockFilter(TexZeroMaterialRule rule)
+        {
+            if (rule != null && rule.OverrideBlockFilter)
+                return rule.BlockFilter;
+            return DefaultBlockFilter;
+        }
+
+        public bool ResolveUvRepack(TexZeroMaterialRule rule)
+        {
+            if (rule != null && rule.OverrideUvRepack)
+                return rule.EnableUvRepack;
+            return EnableImportanceUvRepack;
+        }
 
         public ResolvedProfilePolicies ResolveProfilePolicies()
         {
@@ -117,7 +134,6 @@ namespace KitWorks.TexZero
             emissionPolicy = profile.EmissionPolicy;
             normalPolicy = profile.NormalPolicy;
 
-            // Legacy compatibility: if FoldConstantSecondarySlots was explicitly disabled in Custom/rule
             bool allowFold = rule != null ? rule.FoldConstantSecondarySlots : FoldConstantSecondarySlots;
             if (!allowFold && maskPolicy == TexZeroSecondaryMaskPolicy.FoldConstantOnly)
                 maskPolicy = TexZeroSecondaryMaskPolicy.KeepTexture;
@@ -185,8 +201,10 @@ namespace KitWorks.TexZero
                 EmissionPolicy = profile.EmissionPolicy,
                 NormalPolicy = profile.NormalPolicy,
                 DctPreset = DefaultDctPreset,
-                VectorSdfMode = DefaultVectorSdfMode,
-                VectorSdfPaletteColors = DefaultVectorSdfPaletteColors
+                OverrideBlockFilter = false,
+                BlockFilter = DefaultBlockFilter,
+                OverrideUvRepack = false,
+                EnableUvRepack = EnableImportanceUvRepack
             };
             MaterialRules.Add(created);
             return created;

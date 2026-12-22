@@ -16,12 +16,21 @@ namespace KitWorks.TexZero
         public int PaletteSize;
         public int TotalConstantBytes;
         public bool BilinearFilter;
+        public TexZeroBlockFilter BlockFilter = TexZeroBlockFilter.Point1Sample;
+        public bool UsedUvRepack;
+        public float UvRepackAvgDensity = 1f;
+        public float UvRepackMaxDensity = 1f;
+        public int ActiveTileCount;
+        public int Full1024TileCount;
+        public int MidTileCount;
+        public int SolidTileCount;
+        public string TileStatsSummary;
         public string BakedSlotsSummary;
         public Shader BakedShader;
     }
 
     /// <summary>
-    /// Stores references to pre-baked BlockBC1 / VQ-BC1 / PackedPalette / Secondary-Blob shader assets generated in Editor.
+    /// Stores references to pre-baked BlockBC1 / VQ-BC1 / Adaptive1024 / BlockDCT / PackedPalette / Secondary-Blob shader assets generated in Editor.
     /// Read-only during NDMF build and NDMF real-time preview (zero dynamic .shader generation or AssetDatabase.Refresh).
     /// </summary>
     [CreateAssetMenu(menuName = "TexZero/Baked Shader Cache", fileName = "TexZeroBakedShaderCache")]

@@ -1,0 +1,893 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+
+namespace KitWorks.TexZero.Core
+{
+    public sealed class AdaptiveVqBc1Result
+    {
+        public int Width;
+        public int Height;
+        public int TileGrid;
+        public int DictSize;
+        public int BitsPerIndex;
+        public bool HasPunchthroughAlpha;
+        public bool HasSmoothAlpha;
+        public int AlphaWidth;
+        public int AlphaHeight;
+        public UvCropRect UvCrop;
+
+        /// <summary>
+        /// 1024 uints (32x32 macro-tiles):
+        ///   bits [31:30] = level (0=Solid/Unused, 1=512px 4x4 blocks, 2=1024px 8x8 blocks)
+        ///   if level==0: bits [15:0]=rgb565, bits [23:16]=alpha8
+        ///   if level>=1: bits [29:0]=baseBlockIndex into PackedIndexWords
+        /// </summary>
+        public uint[] TileHeaderWords;
+
+        /// <summary>2 uints per dictionary BC1 block (length = DictSize * 2).</summary>
+        public uint[] DictBlockWords;
+
+        /// <summary>Tightly bit-packed dictionary indices (BitsPerIndex bits per block) + 1 sentinel word.</summary>
+        public uint[] PackedIndexWords;
+
+        /// <summary>Optional 4-bit smooth alpha plane (8 texels per uint).</summary>
+        public uint[] AlphaWords;
+
+        public int ActiveTileCount;
+        public int Level0TileCount;
+        public int Level1TileCount;
+        public int Level2TileCount;
+        public int TotalBlocks;
+        public int TotalUint4s;
+        public int TotalConstantBytes;
+        public bool WasBudgetConstrained;
+        public string ContentHash;
+        public double EncodeTimeMs;
+
+        public double Level2PercentOfActive => ActiveTileCount > 0 ? 100.0 * Level2TileCount / ActiveTileCount : 0.0;
+        public double Level2PercentOfTotal => (TileGrid * TileGrid) > 0 ? 100.0 * Level2TileCount / (TileGrid * TileGrid) : 0.0;
+        public double Level1PercentOfTotal => (TileGrid * TileGrid) > 0 ? 100.0 * Level1TileCount / (TileGrid * TileGrid) : 0.0;
+        public double Level0PercentOfTotal => (TileGrid * TileGrid) > 0 ? 100.0 * Level0TileCount / (TileGrid * TileGrid) : 0.0;
+
+        public string BuildLevelSummary()
+        {
+            return $"L2(1024px)={Level2PercentOfTotal:F0}%({Level2TileCount}) / L1(512px)={Level1PercentOfTotal:F0}%({Level1TileCount}) / L0(Solid)={Level0PercentOfTotal:F0}%({Level0TileCount})";
+        }
+    }
+
+    /// <summary>
+    /// Adaptive Multi-Resolution 1024x1024 VQ-BC1 encoder guaranteed to fit inside SM 5.0's 60 KB (3840 uint4) limit.
+    /// Splits 1024x1024 into 32x32 = 1,024 macro-tiles (32x32 px each) and greedily allocates:
+    ///   - Level 0 (Unused / Solid): 0 extra bytes (RGB565 + Alpha8 stored directly in tile header)
+    ///   - Level 1 (Medium 512px density): 4x4 = 16 BC1 block indices (~18-20 bytes/tile)
+    ///   - Level 2 (Full 1024px density): 8x8 = 64 BC1 block indices (~72-80 bytes/tile)
+    /// All Level 1 and Level 2 blocks share one LBG-TSVQ BC1 dictionary (D=512 or D=1024).
+    /// </summary>
+    public static class AdaptiveVqBc1Encoder
+    {
+        public const int NativeResolution = 1024;
+        public const int TileGrid = 32;
+        public const int TileCount = TileGrid * TileGrid; // 1024
+        public const int TilePixels = NativeResolution / TileGrid; // 32
+        public const int HardMaxUint4s = BlockBC1Encoder.HardMaxUint4s;
+        public const int HardMaxConstantBytes = HardMaxUint4s * 16;
+
+        private sealed class Cluster
+        {
+            public List<int> Members;
+            public float[] Centroid;
+            public double TotalSse;
+        }
+
+        /// <summary>
+        /// Builds a conservative 32x32 active macro-tile mask from a flat list of triangle UV triplets (3 Float2s per tri).
+        /// Expands each triangle AABB by a small UV margin so Bilinear / RGSS / EdgeAdaptiveAA near UV seams never clips.
+        /// </summary>
+        public static bool[] BuildActiveTileMaskFromUvTriangles(
+            IReadOnlyList<Float2> triangleUvs,
+            UvCropRect crop,
+            float marginUv = 4f / 1024f)
+        {
+            if (triangleUvs == null || triangleUvs.Count < 3) return null;
+            var mask = new bool[TileCount];
+            int triCount = triangleUvs.Count / 3;
+            bool anyActive = false;
+
+            for (int t = 0; t < triCount; t++)
+            {
+                Float2 p0 = crop.RemapUv(triangleUvs[t * 3].X, triangleUvs[t * 3].Y);
+                Float2 p1 = crop.RemapUv(triangleUvs[t * 3 + 1].X, triangleUvs[t * 3 + 1].Y);
+                Float2 p2 = crop.RemapUv(triangleUvs[t * 3 + 2].X, triangleUvs[t * 3 + 2].Y);
+
+                float minU = Math.Min(p0.X, Math.Min(p1.X, p2.X)) - marginUv;
+                float maxU = Math.Max(p0.X, Math.Max(p1.X, p2.X)) + marginUv;
+                float minV = Math.Min(p0.Y, Math.Min(p1.Y, p2.Y)) - marginUv;
+                float maxV = Math.Max(p0.Y, Math.Max(p1.Y, p2.Y)) + marginUv;
+
+                int tx0 = ClampInt((int)Math.Floor(minU * TileGrid), 0, TileGrid - 1);
+                int tx1 = ClampInt((int)Math.Floor(maxU * TileGrid), 0, TileGrid - 1);
+                int ty0 = ClampInt((int)Math.Floor(minV * TileGrid), 0, TileGrid - 1);
+                int ty1 = ClampInt((int)Math.Floor(maxV * TileGrid), 0, TileGrid - 1);
+
+                for (int ty = ty0; ty <= ty1; ty++)
+                {
+                    float tileV0 = (float)ty / TileGrid - marginUv;
+                    float tileV1 = (float)(ty + 1) / TileGrid + marginUv;
+                    for (int tx = tx0; tx <= tx1; tx++)
+                    {
+                        int idx = ty * TileGrid + tx;
+                        if (mask[idx]) continue;
+                        float tileU0 = (float)tx / TileGrid - marginUv;
+                        float tileU1 = (float)(tx + 1) / TileGrid + marginUv;
+                        if (TriangleIntersectsAabb(p0, p1, p2, tileU0, tileV0, tileU1, tileV1))
+                        {
+                            mask[idx] = true;
+                            anyActive = true;
+                        }
+                    }
+                }
+            }
+            return anyActive ? mask : null;
+        }
+
+        public static AdaptiveVqBc1Result Encode(
+            RgbaImage image,
+            int maxDictSize = 1024,
+            int maxConstantBytes = HardMaxConstantBytes,
+            UvCropRect? uvCrop = null,
+            bool[] activeTileMask = null)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            var sw = Stopwatch.StartNew();
+
+            UvCropRect crop = uvCrop ?? UvCropRect.Full;
+            int budgetBytes = Math.Min(Math.Max(8192, maxConstantBytes), HardMaxConstantBytes);
+            int budgetUint4s = budgetBytes / 16;
+
+            ImageAnalysisMetrics metrics = ImageAnalyzer.Analyze(image);
+            bool hasSmoothAlpha = metrics.HasVaryingAlpha && !metrics.IsBinaryAlpha;
+            bool hasPunchthrough = metrics.HasVaryingAlpha && metrics.IsBinaryAlpha;
+
+            RgbaImage img1024 = image.CropAndResizeBilinear(crop, NativeResolution, NativeResolution);
+            RgbaImage img512 = img1024.ResizeBilinear(512, 512);
+            RgbaImage img512Up = img512.ResizeBilinear(NativeResolution, NativeResolution);
+
+            // Step 1: Analyze all 1024 macro-tiles (32x32 px each) for activity, solid-ness, variance, and 512->1024 detail loss
+            var isActive = new bool[TileCount];
+            var tileMean = new Float4[TileCount];
+            var tileSolidSse = new double[TileCount];
+            var tileDetailLoss512 = new double[TileCount];
+            var isSolidTile = new bool[TileCount];
+
+            int activeCount = 0;
+            int nonSolidActiveCount = 0;
+
+            for (int ty = 0; ty < TileGrid; ty++)
+            {
+                for (int tx = 0; tx < TileGrid; tx++)
+                {
+                    int tIdx = ty * TileGrid + tx;
+                    bool active = activeTileMask == null || activeTileMask.Length != TileCount || activeTileMask[tIdx];
+                    isActive[tIdx] = active;
+                    if (active) activeCount++;
+
+                    double sumR = 0, sumG = 0, sumB = 0, sumA = 0;
+                    int baseY = ty * TilePixels;
+                    int baseX = tx * TilePixels;
+
+                    for (int ly = 0; ly < TilePixels; ly++)
+                    {
+                        int rowOff = ((baseY + ly) * NativeResolution + baseX) * 4;
+                        for (int lx = 0; lx < TilePixels; lx++)
+                        {
+                            int o = rowOff + lx * 4;
+                            sumR += img1024.Pixels[o];
+                            sumG += img1024.Pixels[o + 1];
+                            sumB += img1024.Pixels[o + 2];
+                            sumA += img1024.Pixels[o + 3];
+                        }
+                    }
+
+                    const float invN = 1f / (TilePixels * TilePixels);
+                    float mr = (float)(sumR * invN);
+                    float mg = (float)(sumG * invN);
+                    float mb = (float)(sumB * invN);
+                    float ma = (float)(sumA * invN);
+                    tileMean[tIdx] = new Float4(mr, mg, mb, ma);
+
+                    if (!active)
+                    {
+                        isSolidTile[tIdx] = true;
+                        continue;
+                    }
+
+                    float maxDev = 0f;
+                    double solidSse = 0.0;
+                    double loss512 = 0.0;
+
+                    for (int ly = 0; ly < TilePixels; ly++)
+                    {
+                        int rowOff = ((baseY + ly) * NativeResolution + baseX) * 4;
+                        for (int lx = 0; lx < TilePixels; lx++)
+                        {
+                            int o = rowOff + lx * 4;
+                            float r = img1024.Pixels[o];
+                            float g = img1024.Pixels[o + 1];
+                            float b = img1024.Pixels[o + 2];
+                            float a = img1024.Pixels[o + 3];
+
+                            float dr = r - mr, dg = g - mg, db = b - mb, da = a - ma;
+                            solidSse += dr * dr + dg * dg + db * db + (hasPunchthrough ? da * da : 0f);
+                            float md = Math.Max(Math.Max(Math.Abs(dr), Math.Abs(dg)), Math.Max(Math.Abs(db), hasPunchthrough ? Math.Abs(da) : 0f));
+                            if (md > maxDev) maxDev = md;
+
+                            // True 512->1024 high-frequency detail loss (bilinear upsampled so smooth gradients don't steal L2 tiles!)
+                            float er = r - img512Up.Pixels[o];
+                            float eg = g - img512Up.Pixels[o + 1];
+                            float eb = b - img512Up.Pixels[o + 2];
+                            float ea = hasPunchthrough ? (a - img512Up.Pixels[o + 3]) : 0f;
+                            loss512 += er * er + eg * eg + eb * eb + ea * ea;
+                        }
+                    }
+
+                    tileSolidSse[tIdx] = solidSse;
+                    tileDetailLoss512[tIdx] = loss512;
+
+                    if (maxDev <= 0.004f)
+                    {
+                        isSolidTile[tIdx] = true;
+                    }
+                    else
+                    {
+                        nonSolidActiveCount++;
+                    }
+                }
+            }
+
+            // Step 2: Determine exact uint4 budget for headers, optional smooth alpha, dictionary, and block index stream
+            const int headerU4 = TileCount / 4; // 256 uint4 = 4096 B
+            int alphaW = hasSmoothAlpha ? 128 : 0;
+            int alphaH = hasSmoothAlpha ? 128 : 0;
+            int alphaU4 = hasSmoothAlpha ? (((alphaW * alphaH + 7) / 8 + 3) / 4) : 0;
+            if (hasSmoothAlpha && headerU4 + alphaU4 + 320 > budgetUint4s)
+            {
+                alphaW = 64;
+                alphaH = 64;
+                alphaU4 = ((alphaW * alphaH + 7) / 8 + 3) / 4;
+            }
+
+            int dictCap = ClampInt(maxDictSize, 128, 1024);
+            // Normalize dictCap to power of two (128, 256, 512, 1024) for optimal bit packing
+            if (dictCap > 512) dictCap = 1024;
+            else if (dictCap > 256) dictCap = 512;
+            else if (dictCap > 128) dictCap = 256;
+            else dictCap = 128;
+
+            int maxBlocks = 0;
+            bool budgetConstrained = false;
+
+            while (true)
+            {
+                int dictU4 = (dictCap * 2 + 3) / 4;
+                int bpi = BitsNeeded(dictCap);
+                int availIdxU4 = budgetUint4s - headerU4 - dictU4 - alphaU4 - 1; // -1 uint4 alignment safety
+                if (availIdxU4 >= 32)
+                {
+                    // Reserve 1 sentinel uint word in PackedIndexWords
+                    int availIdxWords = availIdxU4 * 4 - 1;
+                    maxBlocks = (int)(((long)availIdxWords * 32L) / bpi);
+
+                    // Prefer stepping D=1024 -> D=512 if D=1024 leaves too few Level 2 tiles on dense textures
+                    int minDesiredBlocks = nonSolidActiveCount * 16 + Math.Min(nonSolidActiveCount, 320) * 48;
+                    if (dictCap == 1024 && maxBlocks < minDesiredBlocks && budgetUint4s < 3200)
+                    {
+                        dictCap = 512;
+                        budgetConstrained = true;
+                        continue;
+                    }
+                    if (maxBlocks >= nonSolidActiveCount * 16 || dictCap <= 128)
+                        break;
+                }
+                if (dictCap > 128)
+                {
+                    dictCap /= 2;
+                    budgetConstrained = true;
+                }
+                else
+                {
+                    int dictU4Min = (dictCap * 2 + 3) / 4;
+                    int bpiMin = BitsNeeded(dictCap);
+                    int availIdxU4Min = Math.Max(4, budgetUint4s - headerU4 - dictU4Min - alphaU4 - 1);
+                    maxBlocks = Math.Max(0, (int)(((long)(availIdxU4Min * 4 - 1) * 32L) / bpiMin));
+                    budgetConstrained = true;
+                    break;
+                }
+            }
+
+            // Step 3: Greedy rate-distortion tile level assignment (Level 0 / Level 1 / Level 2)
+            var tileLevel = new byte[TileCount];
+            var nonSolidTiles = new List<int>(nonSolidActiveCount);
+            for (int t = 0; t < TileCount; t++)
+            {
+                if (!isSolidTile[t])
+                {
+                    tileLevel[t] = 1;
+                    nonSolidTiles.Add(t);
+                }
+            }
+
+            int usedBlocks = nonSolidTiles.Count * 16;
+
+            // If even Level 1 exceeds a very tight budget, demote lowest-SSE tiles to Level 0
+            if (usedBlocks > maxBlocks)
+            {
+                budgetConstrained = true;
+                nonSolidTiles.Sort((a, b) => tileSolidSse[a].CompareTo(tileSolidSse[b])); // ascending SSE
+                int idx = 0;
+                while (usedBlocks > maxBlocks && idx < nonSolidTiles.Count)
+                {
+                    tileLevel[nonSolidTiles[idx]] = 0;
+                    usedBlocks -= 16;
+                    idx++;
+                }
+            }
+
+            // Upgrade highest 512->1024 detail-loss tiles to Level 2 (Full 1024x1024!) within block budget
+            var candidatesL2 = new List<int>(nonSolidTiles.Count);
+            for (int i = 0; i < nonSolidTiles.Count; i++)
+            {
+                int t = nonSolidTiles[i];
+                if (tileLevel[t] == 1 && tileDetailLoss512[t] > 1e-5)
+                    candidatesL2.Add(t);
+            }
+            candidatesL2.Sort((a, b) => tileDetailLoss512[b].CompareTo(tileDetailLoss512[a])); // descending detail loss
+
+            for (int i = 0; i < candidatesL2.Count; i++)
+            {
+                if (usedBlocks + 48 > maxBlocks)
+                {
+                    budgetConstrained = true;
+                    break;
+                }
+                tileLevel[candidatesL2[i]] = 2;
+                usedBlocks += 48;
+            }
+
+            // Step 4: Build Tile Header Table and extract all 4x4 BC1 blocks (Level 1 = 16 blks/tile, Level 2 = 64 blks/tile)
+            var tileHeaders = new uint[TileCount];
+            int totalBlocks = 0;
+            int l0Count = 0, l1Count = 0, l2Count = 0;
+
+            for (int t = 0; t < TileCount; t++)
+            {
+                byte lvl = tileLevel[t];
+                if (lvl == 0)
+                {
+                    l0Count++;
+                    Float4 m = tileMean[t];
+                    uint rgb565 = BlockBC1Encoder.PackRgb565(m.X, m.Y, m.Z);
+                    uint a8 = (uint)ClampInt((int)Math.Round(Clamp01(m.W) * 255f), 0, 255);
+                    tileHeaders[t] = (a8 << 16) | rgb565;
+                }
+                else
+                {
+                    if (lvl == 1) l1Count++;
+                    else l2Count++;
+                    tileHeaders[t] = ((uint)lvl << 30) | (uint)totalBlocks;
+                    totalBlocks += (lvl == 2) ? 64 : 16;
+                }
+            }
+
+            // Handle degenerate all-solid image cleanly
+            int actualDictSize = 1;
+            int bitsPerIndex = 1;
+            uint[] dictWords;
+            uint[] packedIndexWords;
+
+            if (totalBlocks == 0)
+            {
+                dictWords = new uint[2];
+                packedIndexWords = new uint[2];
+            }
+            else
+            {
+                var blockRgb = new float[totalBlocks * 48];
+                float[] blockAlpha = hasPunchthrough ? new float[totalBlocks * 16] : null;
+                int writeBlk = 0;
+
+                for (int ty = 0; ty < TileGrid; ty++)
+                {
+                    for (int tx = 0; tx < TileGrid; tx++)
+                    {
+                        int tIdx = ty * TileGrid + tx;
+                        byte lvl = tileLevel[tIdx];
+                        if (lvl == 0) continue;
+
+                        RgbaImage src = (lvl == 2) ? img1024 : img512;
+                        int srcRes = (lvl == 2) ? NativeResolution : 512;
+                        int blocksPerSide = (lvl == 2) ? 8 : 4;
+                        int tileOriginX = tx * (blocksPerSide * 4);
+                        int tileOriginY = ty * (blocksPerSide * 4);
+
+                        for (int by = 0; by < blocksPerSide; by++)
+                        {
+                            for (int bx = 0; bx < blocksPerSide; bx++)
+                            {
+                                int dst = writeBlk * 48;
+                                int aDst = writeBlk * 16;
+                                int k = 0;
+                                for (int ly = 0; ly < 4; ly++)
+                                {
+                                    int py = tileOriginY + by * 4 + ly;
+                                    int rowOff = (py * srcRes + tileOriginX + bx * 4) * 4;
+                                    for (int lx = 0; lx < 4; lx++)
+                                    {
+                                        int o = rowOff + lx * 4;
+                                        blockRgb[dst + k * 3] = src.Pixels[o];
+                                        blockRgb[dst + k * 3 + 1] = src.Pixels[o + 1];
+                                        blockRgb[dst + k * 3 + 2] = src.Pixels[o + 2];
+                                        if (hasPunchthrough) blockAlpha[aDst + k] = src.Pixels[o + 3];
+                                        k++;
+                                    }
+                                }
+                                writeBlk++;
+                            }
+                        }
+                    }
+                }
+
+                // LBG-TSVQ clustering into <= dictCap BC1 blocks
+                int targetDict = Math.Min(dictCap, totalBlocks);
+                var allMembers = new List<int>(totalBlocks);
+                for (int i = 0; i < totalBlocks; i++) allMembers.Add(i);
+
+                var clusters = new List<Cluster>(targetDict);
+                clusters.Add(CreateCluster(allMembers, blockRgb));
+
+                while (clusters.Count < targetDict)
+                {
+                    int bestIdx = -1;
+                    double bestSse = 1e-6;
+                    for (int c = 0; c < clusters.Count; c++)
+                    {
+                        if (clusters[c].Members.Count >= 2 && clusters[c].TotalSse > bestSse)
+                        {
+                            bestSse = clusters[c].TotalSse;
+                            bestIdx = c;
+                        }
+                    }
+                    if (bestIdx < 0) break;
+
+                    Cluster target = clusters[bestIdx];
+                    if (!SplitCluster(target, blockRgb, out Cluster left, out Cluster right))
+                    {
+                        target.TotalSse = 0.0;
+                        continue;
+                    }
+                    clusters[bestIdx] = left;
+                    clusters.Add(right);
+                }
+
+                actualDictSize = clusters.Count;
+                bitsPerIndex = Math.Max(1, BitsNeeded(actualDictSize));
+
+                dictWords = new uint[actualDictSize * 2];
+                var blockToDict = new int[totalBlocks];
+                var tmpR = new float[16];
+                var tmpG = new float[16];
+                var tmpB = new float[16];
+                var tmpA = new float[16];
+
+                for (int c = 0; c < actualDictSize; c++)
+                {
+                    Cluster cl = clusters[c];
+                    for (int m = 0; m < cl.Members.Count; m++)
+                        blockToDict[cl.Members[m]] = c;
+
+                    for (int k = 0; k < 16; k++)
+                    {
+                        tmpR[k] = cl.Centroid[k * 3];
+                        tmpG[k] = cl.Centroid[k * 3 + 1];
+                        tmpB[k] = cl.Centroid[k * 3 + 2];
+                        if (hasPunchthrough)
+                        {
+                            double aSum = 0.0;
+                            for (int m = 0; m < cl.Members.Count; m++)
+                                aSum += blockAlpha[cl.Members[m] * 16 + k];
+                            tmpA[k] = (float)(aSum / cl.Members.Count);
+                        }
+                        else
+                        {
+                            tmpA[k] = 1f;
+                        }
+                    }
+
+                    BlockBC1Encoder.EncodeBlock(tmpR, tmpG, tmpB, tmpA, hasPunchthrough, out uint w0, out uint w1);
+                    dictWords[c * 2] = w0;
+                    dictWords[c * 2 + 1] = w1;
+                }
+
+                int totalBits = totalBlocks * bitsPerIndex;
+                packedIndexWords = new uint[(totalBits + 31) / 32 + 1];
+                for (int b = 0; b < totalBlocks; b++)
+                {
+                    uint idxVal = (uint)blockToDict[b];
+                    int bitPos = b * bitsPerIndex;
+                    int wIdx = bitPos >> 5;
+                    int bOff = bitPos & 31;
+                    packedIndexWords[wIdx] |= (idxVal << bOff);
+                    if (bOff + bitsPerIndex > 32)
+                        packedIndexWords[wIdx + 1] |= (idxVal >> (32 - bOff));
+                }
+            }
+
+            // Optional 4-bit smooth alpha plane
+            uint[] alphaWords = null;
+            if (hasSmoothAlpha)
+            {
+                RgbaImage alphaImg = image.CropAndResizeBilinear(crop, alphaW, alphaH);
+                int aCount = alphaW * alphaH;
+                alphaWords = new uint[(aCount + 7) / 8];
+                for (int i = 0; i < aCount; i++)
+                {
+                    float a = Clamp01(alphaImg.Pixels[i * 4 + 3]);
+                    uint q = (uint)ClampInt((int)Math.Round(a * 15f), 0, 15);
+                    alphaWords[i >> 3] |= (q << ((i & 7) * 4));
+                }
+            }
+
+            int finalHdrU4 = (tileHeaders.Length + 3) / 4;
+            int finalDictU4 = (dictWords.Length + 3) / 4;
+            int finalIdxU4 = (packedIndexWords.Length + 3) / 4;
+            int finalAlphaU4 = alphaWords != null ? (alphaWords.Length + 3) / 4 : 0;
+            int totalU4 = finalHdrU4 + finalDictU4 + finalIdxU4 + finalAlphaU4;
+
+            sw.Stop();
+            return new AdaptiveVqBc1Result
+            {
+                Width = NativeResolution,
+                Height = NativeResolution,
+                TileGrid = TileGrid,
+                DictSize = actualDictSize,
+                BitsPerIndex = bitsPerIndex,
+                HasPunchthroughAlpha = hasPunchthrough,
+                HasSmoothAlpha = hasSmoothAlpha,
+                AlphaWidth = alphaW,
+                AlphaHeight = alphaH,
+                UvCrop = crop,
+                TileHeaderWords = tileHeaders,
+                DictBlockWords = dictWords,
+                PackedIndexWords = packedIndexWords,
+                AlphaWords = alphaWords,
+                ActiveTileCount = activeCount,
+                Level0TileCount = l0Count,
+                Level1TileCount = l1Count,
+                Level2TileCount = l2Count,
+                TotalBlocks = totalBlocks,
+                TotalUint4s = totalU4,
+                TotalConstantBytes = totalU4 * 16,
+                WasBudgetConstrained = budgetConstrained,
+                ContentHash = image.ComputeContentHashHex(),
+                EncodeTimeMs = sw.Elapsed.TotalMilliseconds
+            };
+        }
+
+        public static Float4 FetchUvPoint(AdaptiveVqBc1Result data, float ru, float rv, out int outLevel)
+        {
+            ru = Clamp01(ru);
+            rv = Clamp01(rv);
+            int tx = ClampInt((int)Math.Floor(ru * TileGrid), 0, TileGrid - 1);
+            int ty = ClampInt((int)Math.Floor(rv * TileGrid), 0, TileGrid - 1);
+            uint hdr = data.TileHeaderWords[ty * TileGrid + tx];
+            int lvl = (int)(hdr >> 30);
+            outLevel = lvl;
+
+            Float4 col;
+            if (lvl == 0)
+            {
+                BlockBC1Encoder.UnpackRgb565(hdr & 0xFFFFu, out float r, out float g, out float b);
+                float a = ((hdr >> 16) & 0xFFu) * (1f / 255f);
+                col = new Float4(r, g, b, a);
+            }
+            else
+            {
+                uint baseBlk = hdr & 0x3FFFFFFFu;
+                float localU = Clamp01(ru * TileGrid - tx);
+                float localV = Clamp01(rv * TileGrid - ty);
+                int tileRes = (lvl == 2) ? 32 : 16;
+                int blocksPerSide = (lvl == 2) ? 8 : 4;
+                int px = ClampInt((int)Math.Floor(localU * tileRes), 0, tileRes - 1);
+                int py = ClampInt((int)Math.Floor(localV * tileRes), 0, tileRes - 1);
+                uint bIdx = baseBlk + (uint)((py >> 2) * blocksPerSide + (px >> 2));
+
+                int bitPos = (int)bIdx * data.BitsPerIndex;
+                int wIdx = bitPos >> 5;
+                int bOff = bitPos & 31;
+                uint mask = (1u << data.BitsPerIndex) - 1u;
+                uint dictIdx = data.PackedIndexWords[wIdx] >> bOff;
+                if (bOff + data.BitsPerIndex > 32 && wIdx + 1 < data.PackedIndexWords.Length)
+                    dictIdx |= data.PackedIndexWords[wIdx + 1] << (32 - bOff);
+                dictIdx &= mask;
+                if (dictIdx >= (uint)data.DictSize) dictIdx = 0u;
+
+                col = BlockBC1Encoder.DecodeBlockTexel(
+                    data.DictBlockWords[dictIdx * 2],
+                    data.DictBlockWords[dictIdx * 2 + 1],
+                    px & 3, py & 3);
+            }
+
+            if (data.HasSmoothAlpha && data.AlphaWords != null)
+            {
+                float alpha = SampleMask4BitBilinear(data.AlphaWords, data.AlphaWidth, data.AlphaHeight, ru, rv);
+                col = new Float4(col.X, col.Y, col.Z, alpha);
+            }
+            return col;
+        }
+
+        public static Float4 Evaluate(AdaptiveVqBc1Result data, float u, float v, bool bilinear = true)
+        {
+            Float2 ruv = data.UvCrop.RemapUv(u, v);
+            Float4 center = FetchUvPoint(data, ruv.X, ruv.Y, out int lvl);
+            if (!bilinear) return center;
+
+            float effRes = (lvl == 2) ? 1024f : 512f;
+            float invRes = 1f / effRes;
+            float fx = ruv.X * effRes - 0.5f;
+            float fy = ruv.Y * effRes - 0.5f;
+            int x0 = (int)Math.Floor(fx);
+            int y0 = (int)Math.Floor(fy);
+            float tx = fx - x0;
+            float ty = fy - y0;
+
+            float u0 = (x0 + 0.5f) * invRes;
+            float v0 = (y0 + 0.5f) * invRes;
+            float u1 = (x0 + 1.5f) * invRes;
+            float v1 = (y0 + 1.5f) * invRes;
+
+            Float4 c00 = FetchUvPoint(data, u0, v0, out _);
+            Float4 c10 = FetchUvPoint(data, u1, v0, out _);
+            Float4 c01 = FetchUvPoint(data, u0, v1, out _);
+            Float4 c11 = FetchUvPoint(data, u1, v1, out _);
+
+            float w00 = (1f - tx) * (1f - ty);
+            float w10 = tx * (1f - ty);
+            float w01 = (1f - tx) * ty;
+            float w11 = tx * ty;
+
+            return new Float4(
+                c00.X * w00 + c10.X * w10 + c01.X * w01 + c11.X * w11,
+                c00.Y * w00 + c10.Y * w10 + c01.Y * w01 + c11.Y * w11,
+                c00.Z * w00 + c10.Z * w10 + c01.Z * w01 + c11.Z * w11,
+                c00.W * w00 + c10.W * w10 + c01.W * w01 + c11.W * w11);
+        }
+
+        public static RgbaImage Decode(AdaptiveVqBc1Result data, int width, int height, bool bilinear = true)
+        {
+            var img = new RgbaImage(width, height);
+            for (int y = 0; y < height; y++)
+            {
+                float v = (y + 0.5f) / height;
+                for (int x = 0; x < width; x++)
+                {
+                    float u = (x + 0.5f) / width;
+                    img.SetPixel(x, y, Evaluate(data, u, v, bilinear));
+                }
+            }
+            return img;
+        }
+
+        private static bool TriangleIntersectsAabb(
+            Float2 p0, Float2 p1, Float2 p2,
+            float minX, float minY, float maxX, float maxY)
+        {
+            // Fast AABB rejection
+            float tMinX = Math.Min(p0.X, Math.Min(p1.X, p2.X));
+            float tMaxX = Math.Max(p0.X, Math.Max(p1.X, p2.X));
+            float tMinY = Math.Min(p0.Y, Math.Min(p1.Y, p2.Y));
+            float tMaxY = Math.Max(p0.Y, Math.Max(p1.Y, p2.Y));
+            if (tMaxX < minX || tMinX > maxX || tMaxY < minY || tMinY > maxY) return false;
+
+            // Any vertex inside AABB?
+            if (PointInAabb(p0, minX, minY, maxX, maxY) ||
+                PointInAabb(p1, minX, minY, maxX, maxY) ||
+                PointInAabb(p2, minX, minY, maxX, maxY))
+                return true;
+
+            // Any AABB corner inside triangle?
+            if (PointInTriangle(minX, minY, p0, p1, p2) ||
+                PointInTriangle(maxX, minY, p0, p1, p2) ||
+                PointInTriangle(minX, maxY, p0, p1, p2) ||
+                PointInTriangle(maxX, maxY, p0, p1, p2))
+                return true;
+
+            // Any triangle edge intersects any AABB edge?
+            return SegmentIntersectsAabb(p0, p1, minX, minY, maxX, maxY) ||
+                   SegmentIntersectsAabb(p1, p2, minX, minY, maxX, maxY) ||
+                   SegmentIntersectsAabb(p2, p0, minX, minY, maxX, maxY);
+        }
+
+        private static bool PointInAabb(Float2 p, float minX, float minY, float maxX, float maxY)
+            => p.X >= minX && p.X <= maxX && p.Y >= minY && p.Y <= maxY;
+
+        private static bool PointInTriangle(float px, float py, Float2 a, Float2 b, Float2 c)
+        {
+            float d1 = (px - b.X) * (a.Y - b.Y) - (a.X - b.X) * (py - b.Y);
+            float d2 = (px - c.X) * (b.Y - c.Y) - (b.X - c.X) * (py - c.Y);
+            float d3 = (px - a.X) * (c.Y - a.Y) - (c.X - a.X) * (py - a.Y);
+            bool hasNeg = (d1 < 0f) || (d2 < 0f) || (d3 < 0f);
+            bool hasPos = (d1 > 0f) || (d2 > 0f) || (d3 > 0f);
+            return !(hasNeg && hasPos);
+        }
+
+        private static bool SegmentIntersectsAabb(Float2 a, Float2 b, float minX, float minY, float maxX, float maxY)
+        {
+            float dx = b.X - a.X;
+            float dy = b.Y - a.Y;
+            float t0 = 0f, t1 = 1f;
+            if (!ClipEdge(-dx, a.X - minX, ref t0, ref t1)) return false;
+            if (!ClipEdge(dx, maxX - a.X, ref t0, ref t1)) return false;
+            if (!ClipEdge(-dy, a.Y - minY, ref t0, ref t1)) return false;
+            if (!ClipEdge(dy, maxY - a.Y, ref t0, ref t1)) return false;
+            return t0 <= t1;
+        }
+
+        private static bool ClipEdge(float p, float q, ref float t0, ref float t1)
+        {
+            if (Math.Abs(p) < 1e-10f) return q >= 0f;
+            float r = q / p;
+            if (p < 0f) { if (r > t1) return false; if (r > t0) t0 = r; }
+            else { if (r < t0) return false; if (r < t1) t1 = r; }
+            return true;
+        }
+
+        private static Cluster CreateCluster(List<int> members, float[] blockRgb)
+        {
+            var centroid = new float[48];
+            int count = members.Count;
+            if (count == 0) return new Cluster { Members = members, Centroid = centroid, TotalSse = 0.0 };
+
+            for (int m = 0; m < count; m++)
+            {
+                int off = members[m] * 48;
+                for (int d = 0; d < 48; d++) centroid[d] += blockRgb[off + d];
+            }
+            float inv = 1f / count;
+            for (int d = 0; d < 48; d++) centroid[d] *= inv;
+
+            double sse = 0.0;
+            for (int m = 0; m < count; m++)
+            {
+                int off = members[m] * 48;
+                for (int d = 0; d < 48; d++)
+                {
+                    float diff = blockRgb[off + d] - centroid[d];
+                    sse += diff * diff;
+                }
+            }
+            return new Cluster { Members = members, Centroid = centroid, TotalSse = sse };
+        }
+
+        private static bool SplitCluster(Cluster target, float[] blockRgb, out Cluster left, out Cluster right)
+        {
+            List<int> members = target.Members;
+            int n = members.Count;
+            float[] cen = target.Centroid;
+
+            int seedA = members[0];
+            float bestDA = -1f;
+            for (int i = 0; i < n; i++)
+            {
+                float d = Dist48(blockRgb, members[i] * 48, cen);
+                if (d > bestDA) { bestDA = d; seedA = members[i]; }
+            }
+            if (bestDA < 1e-8f) { left = right = null; return false; }
+
+            int offA = seedA * 48;
+            int seedB = seedA;
+            float bestDB = -1f;
+            for (int i = 0; i < n; i++)
+            {
+                float d = Dist48(blockRgb, members[i] * 48, blockRgb, offA);
+                if (d > bestDB) { bestDB = d; seedB = members[i]; }
+            }
+            if (bestDB < 1e-8f) { left = right = null; return false; }
+
+            var cA = new float[48];
+            var cB = new float[48];
+            Array.Copy(blockRgb, seedA * 48, cA, 0, 48);
+            Array.Copy(blockRgb, seedB * 48, cB, 0, 48);
+
+            var listA = new List<int>(n / 2 + 1);
+            var listB = new List<int>(n / 2 + 1);
+
+            for (int iter = 0; iter < 2; iter++)
+            {
+                listA.Clear();
+                listB.Clear();
+                for (int i = 0; i < n; i++)
+                {
+                    int b = members[i];
+                    float dA = Dist48(blockRgb, b * 48, cA);
+                    float dB = Dist48(blockRgb, b * 48, cB);
+                    if (dA <= dB) listA.Add(b);
+                    else listB.Add(b);
+                }
+                if (listA.Count == 0 || listB.Count == 0) { left = right = null; return false; }
+                if (iter == 0)
+                {
+                    ComputeMean48(listA, blockRgb, cA);
+                    ComputeMean48(listB, blockRgb, cB);
+                }
+            }
+
+            left = CreateCluster(listA, blockRgb);
+            right = CreateCluster(listB, blockRgb);
+            return true;
+        }
+
+        private static void ComputeMean48(List<int> members, float[] blockRgb, float[] dst)
+        {
+            Array.Clear(dst, 0, 48);
+            for (int i = 0; i < members.Count; i++)
+            {
+                int off = members[i] * 48;
+                for (int d = 0; d < 48; d++) dst[d] += blockRgb[off + d];
+            }
+            float inv = 1f / members.Count;
+            for (int d = 0; d < 48; d++) dst[d] *= inv;
+        }
+
+        private static float Dist48(float[] a, int offA, float[] b)
+        {
+            float sum = 0f;
+            for (int d = 0; d < 48; d++) { float diff = a[offA + d] - b[d]; sum += diff * diff; }
+            return sum;
+        }
+
+        private static float Dist48(float[] a, int offA, float[] b, int offB)
+        {
+            float sum = 0f;
+            for (int d = 0; d < 48; d++) { float diff = a[offA + d] - b[offB + d]; sum += diff * diff; }
+            return sum;
+        }
+
+        private static float SampleMask4BitBilinear(uint[] words, int width, int height, float u, float v)
+        {
+            float fx = u * width - 0.5f;
+            float fy = v * height - 0.5f;
+            int x0 = (int)Math.Floor(fx);
+            int y0 = (int)Math.Floor(fy);
+            float tx = fx - x0;
+            float ty = fy - y0;
+            float m00 = FetchMask4Bit(words, width, height, x0, y0);
+            float m10 = FetchMask4Bit(words, width, height, x0 + 1, y0);
+            float m01 = FetchMask4Bit(words, width, height, x0, y0 + 1);
+            float m11 = FetchMask4Bit(words, width, height, x0 + 1, y0 + 1);
+            float top = m00 + (m10 - m00) * tx;
+            float bot = m01 + (m11 - m01) * tx;
+            return top + (bot - top) * ty;
+        }
+
+        private static float FetchMask4Bit(uint[] words, int width, int height, int x, int y)
+        {
+            x = ClampInt(x, 0, width - 1);
+            y = ClampInt(y, 0, height - 1);
+            int idx = y * width + x;
+            uint q = (words[idx >> 3] >> ((idx & 7) * 4)) & 0xFu;
+            return q * (1f / 15f);
+        }
+
+        private static int BitsNeeded(int count)
+        {
+            if (count <= 1) return 1;
+            int bits = 0;
+            int v = count - 1;
+            while (v > 0) { bits++; v >>= 1; }
+            return bits;
+        }
+
+        private static int ClampInt(int v, int min, int max) => v < min ? min : (v > max ? max : v);
+        private static float Clamp01(float v) => v < 0f ? 0f : (v > 1f ? 1f : v);
+    }
+}

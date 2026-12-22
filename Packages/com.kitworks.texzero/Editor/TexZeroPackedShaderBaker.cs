@@ -9,7 +9,8 @@ using UnityEngine;
 namespace KitWorks.TexZero.Editor
 {
     /// <summary>
-    /// Explicit Editor-only pre-baker for SM 5.0 BlockBC1, VQ-BC1, PackedPalette, and Secondary-Blob shaders.
+    /// Explicit Editor-only pre-baker for SM 5.0 BlockBC1, VQ-BC1, AdaptiveVqBc1_1024, AdaptiveDct_1024,
+    /// BlockDCT, PackedPalette, and Secondary-Blob shaders (with optional Importance-Based UV Repacking).
     /// Generates static const uint4[] .shader files into the cache folder and registers them in TexZeroBakedShaderCache.
     /// NEVER called during NDMF build or NDMF real-time preview.
     /// </summary>
@@ -31,10 +32,13 @@ namespace KitWorks.TexZero.Editor
                 plan.EffectiveMainMode = TexZeroMode.PackedPaletteShader;
                 plan.BakedMainKind = BakedMainEncodingKind.PackedPalette;
             }
-            return PreBakePlan(plan, optimizer);
+            return PreBakePlan(plan, optimizer, null);
         }
 
-        public static TexZeroBakedShaderEntry PreBakePlan(TexZeroMaterialBakePlan plan, TexZeroAvatarOptimizer optimizer)
+        public static TexZeroBakedShaderEntry PreBakePlan(
+            TexZeroMaterialBakePlan plan,
+            TexZeroAvatarOptimizer optimizer,
+            List<(Renderer renderer, int submeshIndex)> users = null)
         {
             if (plan == null) throw new ArgumentNullException(nameof(plan));
             if (optimizer == null) throw new ArgumentNullException(nameof(optimizer));
@@ -52,7 +56,6 @@ namespace KitWorks.TexZero.Editor
                 else if (sp.IsColorBc1) reservedSecU4 += 512;      // up to 8 KB (128x128 BC1)
                 else reservedSecU4 += 288;                         // up to 4.5 KB (96x96 4-bit mask)
             }
-            // Never starve MainTex below 2048 uint4 (32 KB) when Main is baked
             if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && hardMaxU4 - reservedSecU4 < 2048)
             {
                 reservedSecU4 = Math.Max(0, hardMaxU4 - 2048);
@@ -65,30 +68,99 @@ namespace KitWorks.TexZero.Editor
                 Variant = plan.RenderVariant,
                 MainKind = plan.BakedMainKind,
                 BilinearFilter = plan.PaletteBilinear,
+                BlockFilter = plan.BlockFilter,
+                UseRepackedUv = plan.UseRepackedUv && plan.RepackLayout != null && !plan.RepackLayout.WasSkipped,
                 StripUnusedVariants = optimizer.StripUnusedShaderVariantsOnBuild,
                 ActiveFeatures = plan.ActiveFeatures,
-                MainUvCrop = plan.MainUvCrop
+                MainUvCrop = plan.UseRepackedUv ? UvCropRect.Full : plan.MainUvCrop
             };
 
             int usedU4 = 0;
             int gridW = 0, gridH = 0, palCount = 0;
+            int activeTiles = 0, full1024Tiles = 0, midTiles = 0, solidTiles = 0;
+            string tileStatsSummary = string.Empty;
             string encKind = "SecondaryBlob";
 
-            // 1. Encode MainTex at full working resolution (1024px for VectorSDF / Active-UV crop, 512px for VQ-BC1 / BlockDCT!)
+            // 1. Encode MainTex at full working resolution
+            //    - 2048px when Importance UV Repack is enabled (so upscaled important islands sample real 2048px texels!)
+            //    - 1024px for AdaptiveVqBc1_1024 / AdaptiveDct_1024 / Active-UV crop
+            //    - 512px for VQ-BC1 / BlockDCT
             if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
             {
-                int readRes = (plan.MainUvCrop.IsCropped || plan.BakedMainKind == BakedMainEncodingKind.VectorSdf) ? 1024 : 512;
+                int readRes = payload.UseRepackedUv
+                    ? 2048
+                    : ((plan.MainUvCrop.IsCropped ||
+                        plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
+                        plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024) ? 1024 : 512);
+
                 RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
                 if (mainImg == null) return null;
 
-                if (plan.BakedMainKind == BakedMainEncodingKind.VqBc1)
+                UvCropRect effectiveCrop = plan.MainUvCrop;
+                bool[] activeTileMask = null;
+
+                if (payload.UseRepackedUv && plan.RepackLayout != null && plan.RepackSubmeshInputs != null)
+                {
+                    mainImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg);
+                    effectiveCrop = UvCropRect.Full;
+                    activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(
+                        plan.RepackLayout.RepackedTriangleUvs, UvCropRect.Full);
+                }
+                else if ((plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
+                          plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024) &&
+                         users != null && users.Count > 0)
+                {
+                    List<Float2> triUvs = TexZeroTextureReader.ExtractActiveSubmeshTriangleUvs(users);
+                    activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(triUvs, effectiveCrop);
+                }
+
+                if (plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024)
+                {
+                    AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(
+                        mainImg,
+                        preset.AdaptiveVqDictSize,
+                        mainBudgetU4 * 16,
+                        effectiveCrop,
+                        activeTileMask);
+                    payload.MainAdaptiveVqBc1 = avq;
+                    usedU4 += avq.TotalUint4s;
+                    gridW = avq.Width;
+                    gridH = avq.Height;
+                    palCount = avq.DictSize;
+                    activeTiles = avq.ActiveTileCount;
+                    full1024Tiles = avq.Level2TileCount;
+                    midTiles = avq.Level1TileCount;
+                    solidTiles = avq.Level0TileCount;
+                    tileStatsSummary = avq.BuildLevelSummary();
+                    encKind = "AdaptiveVqBc1_1024";
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024)
+                {
+                    AdaptiveDctResult adct = AdaptiveDctEncoder.Encode(
+                        mainImg,
+                        mainBudgetU4 * 16,
+                        effectiveCrop,
+                        activeTileMask);
+                    payload.MainAdaptiveDct = adct;
+                    usedU4 += adct.TotalUint4s;
+                    gridW = adct.Width;
+                    gridH = adct.Height;
+                    palCount = adct.TotalDctBlocks;
+                    activeTiles = adct.ActiveTileCount;
+                    full1024Tiles = adct.Level3TileCount;
+                    midTiles = adct.Level2TileCount + adct.Level1TileCount;
+                    solidTiles = adct.Level0TileCount;
+                    tileStatsSummary = adct.BuildLevelSummary();
+                    encKind = "AdaptiveDct_1024";
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.VqBc1)
                 {
                     VqBc1Result vq = VqBc1Encoder.Encode(
                         mainImg,
                         preset.VqBc1Resolution,
                         preset.VqBc1DictSize,
                         mainBudgetU4 * 16,
-                        plan.MainUvCrop);
+                        effectiveCrop);
                     payload.MainVqBc1 = vq;
                     usedU4 += vq.TotalUint4s;
                     gridW = vq.Width;
@@ -102,7 +174,7 @@ namespace KitWorks.TexZero.Editor
                         mainImg,
                         preset.BlockBc1Resolution,
                         mainBudgetU4 * 16,
-                        plan.MainUvCrop);
+                        effectiveCrop);
                     payload.MainBlockBc1 = bc1;
                     usedU4 += bc1.TotalUint4s;
                     gridW = bc1.Width;
@@ -116,7 +188,7 @@ namespace KitWorks.TexZero.Editor
                         mainImg,
                         plan.DctPreset,
                         mainBudgetU4 * 16,
-                        plan.MainUvCrop);
+                        effectiveCrop);
                     payload.MainBlockDct = dct;
                     usedU4 += dct.TotalUint4s;
                     gridW = dct.Width;
@@ -124,29 +196,9 @@ namespace KitWorks.TexZero.Editor
                     palCount = dct.BlocksX * dct.BlocksY;
                     encKind = plan.DctPreset == TexZeroDctPreset.Dct512_1bpp ? "BlockDct512" : "BlockDct256";
                 }
-                else if (plan.BakedMainKind == BakedMainEncodingKind.VectorSdf)
-                {
-                    int traceRes = Math.Min(preset.VectorSdfTraceResolution, Math.Max(mainImg.Width, mainImg.Height));
-                    VectorSdfResult vs = VectorSdfEncoder.Encode(
-                        mainImg,
-                        plan.VectorSdfMode,
-                        plan.VectorSdfPaletteColors,
-                        preset.VectorSdfTileGrid,
-                        preset.VectorSdfMaxEdgesPerTile,
-                        mainBudgetU4 * 16,
-                        plan.MainUvCrop,
-                        traceRes,
-                        preset.VectorSdfSmoothBaseResolution);
-                    payload.MainVectorSdf = vs;
-                    usedU4 += vs.TotalUint4s;
-                    gridW = vs.TileGrid;
-                    gridH = vs.TileGrid;
-                    palCount = vs.EdgeCount;
-                    encKind = plan.VectorSdfMode == TexZeroVectorSdfMode.SmoothBaseHybrid ? "VectorSdfHybrid" : "VectorSdfPure";
-                }
                 else if (plan.BakedMainKind == BakedMainEncodingKind.PackedPalette)
                 {
-                    RgbaImage cropped = mainImg.CropAndResizeBilinear(plan.MainUvCrop, Math.Min(256, mainImg.Width), Math.Min(256, mainImg.Height));
+                    RgbaImage cropped = mainImg.CropAndResizeBilinear(effectiveCrop, Math.Min(256, mainImg.Width), Math.Min(256, mainImg.Height));
                     PackedPaletteResult pal = PackedPaletteEncoder.Encode(
                         cropped,
                         preset.PaletteResolution,
@@ -166,7 +218,7 @@ namespace KitWorks.TexZero.Editor
             for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
             {
                 TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
-                int availU4 = Math.Max(0, hardMaxU4 - usedU4 - 16); // 16 uint4 alignment safety margin
+                int availU4 = Math.Max(0, hardMaxU4 - usedU4 - 16);
                 int slotBudgetU4 = Math.Max(64, availU4 / Math.Max(1, remainingSlots));
                 remainingSlots--;
                 if (availU4 < 64) break;
@@ -244,12 +296,20 @@ namespace KitWorks.TexZero.Editor
                 PaletteSize = palCount,
                 TotalConstantBytes = generated.TotalBytes,
                 BilinearFilter = plan.PaletteBilinear,
+                BlockFilter = plan.BlockFilter,
+                UsedUvRepack = payload.UseRepackedUv,
+                UvRepackAvgDensity = (payload.UseRepackedUv && plan.RepackLayout != null) ? plan.RepackLayout.AverageDensityMultiplier : 1f,
+                UvRepackMaxDensity = (payload.UseRepackedUv && plan.RepackLayout != null) ? plan.RepackLayout.MaxImportantIslandDensityMultiplier : 1f,
+                ActiveTileCount = activeTiles,
+                Full1024TileCount = full1024Tiles,
+                MidTileCount = midTiles,
+                SolidTileCount = solidTiles,
+                TileStatsSummary = tileStatsSummary,
                 BakedSlotsSummary = string.Join(", ", generated.BakedSlots),
                 BakedShader = loadedShader
             };
             cache.Upsert(entry);
 
-            // Also upsert under legacy MainTexHash when pure PackedPalette without secondary slots for backward compat
             if (plan.BakedMainKind == BakedMainEncodingKind.PackedPalette &&
                 plan.BakedSecondarySlots.Count == 0 && !string.IsNullOrEmpty(plan.MainTexHash) &&
                 plan.MainTexHash != plan.CompositeBakeHash)
@@ -264,6 +324,7 @@ namespace KitWorks.TexZero.Editor
                     PaletteSize = palCount,
                     TotalConstantBytes = generated.TotalBytes,
                     BilinearFilter = plan.PaletteBilinear,
+                    BlockFilter = plan.BlockFilter,
                     BakedSlotsSummary = entry.BakedSlotsSummary,
                     BakedShader = loadedShader
                 });
@@ -358,10 +419,10 @@ namespace KitWorks.TexZero.Editor
                 Material m = orderedMaterials[i];
                 TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(m);
                 TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(m);
-                TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(m, optimizer, rule, materialUsers[m], guard);
+                List<(Renderer, int)> users = materialUsers[m];
+                TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(m, optimizer, rule, users, guard);
                 if (!plan.NeedsBakedBlobShader) continue;
 
-                // Skip if already baked with exact same composite hash & variant
                 if (optimizer.BakedShaderCache != null &&
                     optimizer.BakedShaderCache.FindBakedShader(plan.CompositeBakeHash, plan.RenderVariant) != null)
                 {
@@ -369,7 +430,7 @@ namespace KitWorks.TexZero.Editor
                     continue;
                 }
 
-                TexZeroBakedShaderEntry e = PreBakePlan(plan, optimizer);
+                TexZeroBakedShaderEntry e = PreBakePlan(plan, optimizer, users);
                 if (e != null && e.BakedShader != null) bakedCount++;
             }
             return bakedCount;
