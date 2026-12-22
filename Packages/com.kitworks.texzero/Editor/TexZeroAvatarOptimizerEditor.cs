@@ -9,6 +9,36 @@ namespace KitWorks.TexZero.Editor
     [CustomEditor(typeof(TexZeroAvatarOptimizer))]
     public sealed class TexZeroAvatarOptimizerEditor : UnityEditor.Editor
     {
+        private static readonly TexZeroMode[] AllModeValues =
+        {
+            TexZeroMode.Auto,
+            TexZeroMode.KeepTexture,
+            TexZeroMode.SolidColor,
+            TexZeroMode.Parametric2DGS,
+            TexZeroMode.TinyNeuralMLP,
+            TexZeroMode.VertexColorBake,
+            TexZeroMode.PackedPaletteShader,
+            TexZeroMode.BlockBC1Shader,
+            TexZeroMode.VqBc1Shader,
+            TexZeroMode.BlockDctShader,
+            TexZeroMode.VectorSdfShader
+        };
+
+        private static readonly string[] AllModeLabels =
+        {
+            "Auto (自動最適)",
+            "KeepTexture (元テクスチャ維持)",
+            "SolidColor (単色・0 KB)",
+            "Parametric2DGS (2Dガウス超軽量)",
+            "TinyNeuralMLP (小型ニューラル)",
+            "VertexColorBake (頂点カラー焼込)",
+            "PackedPaletteShader (パレット圧縮)",
+            "BlockBC1Shader (256px BC1)",
+            "VqBc1Shader (512px VQ-BC1)",
+            "BlockDctShader (GPU-JPEG 8x8 DCT)",
+            "VectorSdfShader (SVG風 無限解像度)"
+        };
+
         private sealed class MaterialScanRow
         {
             public Material Material;
@@ -45,23 +75,36 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 3 — High-Fidelity Texture-to-Shader Optimizer", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 4 — マルチ方式 テクスチャ0化オプティマイザ", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
+            EditorGUILayout.Space(4);
+            DrawBulkModeSwitchToolbar(optimizer);
             EditorGUILayout.Space(4);
             DrawSummaryBox(optimizer);
             EditorGUILayout.Space(4);
 
             // Global & Secondary Policy Settings
             EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField("Optimization Profile & Protection", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Optimization Profile & Global Defaults", EditorStyles.boldLabel);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.OptimizationProfile)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.QualityPreset)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultMainTexMode)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultPaletteFilter)));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultDctPreset)));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultVectorSdfMode)));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultVectorSdfPaletteColors)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.RespectAnimatorGuards)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectDelicatePartsInAuto)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableActiveUvCrop)));
+
+            EditorGUI.BeginChangeCheck();
+            SerializedProperty stripProp = serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.StripUnusedShaderVariantsOnBuild));
+            EditorGUILayout.PropertyField(stripProp, new GUIContent("Strip Unused Shader Variants (IPreprocessShaders)"));
+            if (EditorGUI.EndChangeCheck())
+            {
+                TexZeroShaderVariantStripper.Enabled = stripProp.boolValue;
+            }
 
             EditorGUILayout.Space(4);
             EditorGUILayout.LabelField("Secondary Texture Policies", EditorStyles.boldLabel);
@@ -93,16 +136,20 @@ namespace KitWorks.TexZero.Editor
 
             // Action toolbar
             EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("Scan / Refresh", GUILayout.Height(26)))
+            if (GUILayout.Button("Scan / Refresh", GUILayout.Height(28)))
             {
                 ScanAvatar(optimizer);
             }
-            if (GUILayout.Button("Pre-Bake Shaders (BC1/VQ-BC1/Masks)", GUILayout.Height(26)))
+            Color prevBg = GUI.backgroundColor;
+            GUI.backgroundColor = new Color(0.35f, 0.82f, 0.55f);
+            if (GUILayout.Button("事前ベイク一括実行 (BC1/VQ/DCT/SVG/Masks)", GUILayout.Height(28)))
             {
                 int count = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(optimizer);
                 Debug.Log($"[TexZero] Pre-baked {count} SM 5.0 shader asset(s).");
                 ScanAvatar(optimizer);
+                SceneView.RepaintAll();
             }
+            GUI.backgroundColor = prevBg;
             EditorGUILayout.EndHorizontal();
 
             EditorGUILayout.Space(6);
@@ -116,8 +163,10 @@ namespace KitWorks.TexZero.Editor
 
             if (serializedObject.ApplyModifiedProperties())
             {
+                TexZeroShaderVariantStripper.Enabled = optimizer.StripUnusedShaderVariantsOnBuild;
                 EditorUtility.SetDirty(optimizer);
                 ScanAvatar(optimizer);
+                SceneView.RepaintAll();
             }
         }
 
@@ -130,6 +179,7 @@ namespace KitWorks.TexZero.Editor
                 optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.PracticalAuto);
                 EditorUtility.SetDirty(optimizer);
                 ScanAvatar(optimizer);
+                SceneView.RepaintAll();
             }
             if (DrawPresetButton("High Compression", optimizer.OptimizationProfile == TexZeroOptimizationProfile.HighCompression))
             {
@@ -137,6 +187,7 @@ namespace KitWorks.TexZero.Editor
                 optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.HighCompression);
                 EditorUtility.SetDirty(optimizer);
                 ScanAvatar(optimizer);
+                SceneView.RepaintAll();
             }
             if (DrawPresetButton("Extreme ZeroTex", optimizer.OptimizationProfile == TexZeroOptimizationProfile.ExtremeZeroTex))
             {
@@ -144,8 +195,44 @@ namespace KitWorks.TexZero.Editor
                 optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
                 EditorUtility.SetDirty(optimizer);
                 ScanAvatar(optimizer);
+                SceneView.RepaintAll();
             }
             EditorGUILayout.EndHorizontal();
+        }
+
+        private void DrawBulkModeSwitchToolbar(TexZeroAvatarOptimizer optimizer)
+        {
+            EditorGUILayout.BeginVertical("box");
+            EditorGUILayout.LabelField("全対象を一括切替 (One-Click Bulk Mode Switch)", EditorStyles.miniBoldLabel);
+
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("Auto", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.Auto);
+            if (GUILayout.Button("VQ-BC1", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.VqBc1Shader);
+            if (GUILayout.Button("BlockBC1", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.BlockBC1Shader);
+            if (GUILayout.Button("BlockDCT (GPU-JPEG)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.BlockDctShader);
+            EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("VectorSDF (SVG風)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.VectorSdfShader);
+            if (GUILayout.Button("VertexColor", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.VertexColorBake);
+            if (GUILayout.Button("2DGS", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.Parametric2DGS);
+            if (GUILayout.Button("KeepTexture", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.KeepTexture);
+            EditorGUILayout.EndHorizontal();
+            EditorGUILayout.EndVertical();
+        }
+
+        private void ApplyBulkMode(TexZeroAvatarOptimizer optimizer, TexZeroMode mode)
+        {
+            Undo.RecordObject(optimizer, "Bulk Switch TexZero Mode to " + mode);
+            optimizer.DefaultMainTexMode = mode;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                TexZeroMaterialRule rule = optimizer.GetOrCreateRule(_rows[i].Material);
+                rule.MainTexMode = mode;
+            }
+            EditorUtility.SetDirty(optimizer);
+            ScanAvatar(optimizer);
+            SceneView.RepaintAll();
         }
 
         private static bool DrawPresetButton(string label, bool active)
@@ -162,17 +249,22 @@ namespace KitWorks.TexZero.Editor
             long totalOrig = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(optimizer.gameObject, out int uniqueTexCount);
             int missingPreBakes = 0;
             int guardedCount = 0;
+            double estTotalBlobKb = 0.0;
 
             for (int i = 0; i < _rows.Count; i++)
             {
                 MaterialScanRow row = _rows[i];
                 if (row.Guard != null && row.Guard.HasAnyGuard) guardedCount++;
-                if (row.Plan != null && row.Plan.NeedsBakedBlobShader)
+                if (row.Plan != null)
                 {
-                    Shader cached = optimizer.BakedShaderCache != null
-                        ? optimizer.BakedShaderCache.FindBakedShader(row.Plan.CompositeBakeHash, row.Plan.RenderVariant)
-                        : null;
-                    if (cached == null) missingPreBakes++;
+                    estTotalBlobKb += EstimatePlanBlobKb(row.Plan, optimizer.QualityPreset);
+                    if (row.Plan.NeedsBakedBlobShader)
+                    {
+                        Shader cached = optimizer.BakedShaderCache != null
+                            ? optimizer.BakedShaderCache.FindBakedShader(row.Plan.CompositeBakeHash, row.Plan.RenderVariant)
+                            : null;
+                        if (cached == null) missingPreBakes++;
+                    }
                 }
             }
 
@@ -181,15 +273,15 @@ namespace KitWorks.TexZero.Editor
 
             EditorGUILayout.BeginVertical("helpbox");
             EditorGUILayout.LabelField(
-                $"Materials: {_rows.Count}  |  Current Unique Textures: {uniqueTexCount} ({VramEstimator.BytesToMegabytes(totalOrig):F2} MB)",
+                $"Materials: {_rows.Count}  |  Unique Textures: {uniqueTexCount} ({VramEstimator.BytesToMegabytes(totalOrig):F2} MB)  |  Est. Shader Blob: {estTotalBlobKb:F1} KB",
                 EditorStyles.boldLabel);
             EditorGUILayout.LabelField(
-                $"NDMF Live Preview: {(previewOn ? "ACTIVE (Scene/Game)" : "DISABLED")}  |  Animator Guard: {(optimizer.RespectAnimatorGuards ? "ON" : "OFF")} ({guardedCount} guarded / {scannedClips} clips)",
+                $"NDMF Live Preview: {(previewOn ? "ACTIVE (Scene/Game)" : "DISABLED")}  |  Variant Stripper: {(optimizer.StripUnusedShaderVariantsOnBuild ? "ON" : "OFF")}  |  Guard: {(optimizer.RespectAnimatorGuards ? "ON" : "OFF")} ({guardedCount} guarded / {scannedClips} clips)",
                 EditorStyles.miniLabel);
             if (missingPreBakes > 0)
             {
                 EditorGUILayout.HelpBox(
-                    $"{missingPreBakes} material(s) require Pre-Baked SM 5.0 shaders (BlockBC1/VQ-BC1/Secondary). Click 'Pre-Bake Shaders' before build/preview, otherwise TexZero safely falls back to {optimizer.PackedPaletteMissingFallback}.",
+                    $"{missingPreBakes} マテリアルが事前ベイク未実行です（BlockBC1 / VQ-BC1 / BlockDCT / VectorSDF / Secondary）。「事前ベイク一括実行」を押すと Scene View リアルタイムプレビューとビルドへ即座に反映されます（未ベイク時は {optimizer.PackedPaletteMissingFallback} へ安全フォールバック）。",
                     MessageType.Warning);
             }
             EditorGUILayout.EndVertical();
@@ -197,7 +289,7 @@ namespace KitWorks.TexZero.Editor
 
         private void DrawMaterialTable(TexZeroAvatarOptimizer optimizer)
         {
-            EditorGUILayout.LabelField("Per-Material Optimization Rules", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Per-Material Mode Switch & Inline Parameters", EditorStyles.boldLabel);
             if (_rows.Count == 0)
             {
                 EditorGUILayout.HelpBox("No lilToon-compatible materials found under this avatar.", MessageType.Info);
@@ -210,23 +302,27 @@ namespace KitWorks.TexZero.Editor
                 TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(row.Material);
                 TexZeroMode currentMode = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
                 TexZeroMaterialBakePlan plan = row.Plan;
+                TexZeroMode effectiveMode = plan != null ? plan.EffectiveMainMode : currentMode;
 
                 EditorGUILayout.BeginVertical("box");
                 EditorGUILayout.BeginHorizontal();
                 using (new EditorGUI.DisabledScope(true))
                 {
-                    EditorGUILayout.ObjectField(row.Material, typeof(Material), false, GUILayout.MinWidth(120));
+                    EditorGUILayout.ObjectField(row.Material, typeof(Material), false, GUILayout.MinWidth(110));
                 }
 
+                int curIdx = Array.IndexOf(AllModeValues, currentMode);
+                if (curIdx < 0) curIdx = 0;
                 EditorGUI.BeginChangeCheck();
-                var nextMode = (TexZeroMode)EditorGUILayout.EnumPopup(currentMode, GUILayout.Width(138));
+                int nextIdx = EditorGUILayout.Popup(curIdx, AllModeLabels, GUILayout.Width(210));
                 if (EditorGUI.EndChangeCheck())
                 {
                     Undo.RecordObject(optimizer, "Change TexZero Material Mode");
                     TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
-                    mutable.MainTexMode = nextMode;
+                    mutable.MainTexMode = AllModeValues[nextIdx];
                     EditorUtility.SetDirty(optimizer);
                     ScanAvatar(optimizer);
+                    SceneView.RepaintAll();
                     EditorGUILayout.EndHorizontal();
                     EditorGUILayout.EndVertical();
                     return;
@@ -234,17 +330,28 @@ namespace KitWorks.TexZero.Editor
 
                 if (GUILayout.Button("2D Preview", GUILayout.Width(76)))
                 {
-                    GeneratePreview(optimizer, row, plan != null ? plan.EffectiveMainMode : currentMode);
+                    GeneratePreview(optimizer, row, plan);
                 }
                 EditorGUILayout.EndHorizontal();
 
+                // Estimate VRAM saved & shader blob KB + characteristic tag
+                double origMb = VramEstimator.BytesToMegabytes(row.OriginalBytes);
+                double mainMb = row.MainTex != null
+                    ? VramEstimator.BytesToMegabytes(TexZeroTextureReader.EstimateTextureMemoryBytes(row.MainTex))
+                    : 0.0;
+                double estSavedMb = effectiveMode == TexZeroMode.KeepTexture ? 0.0 : mainMb;
+                double estBlobKb = plan != null ? EstimatePlanBlobKb(plan, optimizer.QualityPreset) : 0.0;
+                string tag = GetModeCharacteristicTag(effectiveMode, plan);
+
                 string texDesc = row.MainTex != null
-                    ? $"{row.MainTex.width}x{row.MainTex.height} ({VramEstimator.BytesToMegabytes(row.OriginalBytes):F2} MB)"
+                    ? $"{row.MainTex.width}x{row.MainTex.height} ({origMb:F2} MB)"
                     : "No _MainTex";
-                string effDesc = plan != null
-                    ? $"Effective: {plan.EffectiveMainMode} | Sec: M={plan.MaskPolicy}, E={plan.EmissionPolicy}, N={plan.NormalPolicy}"
-                    : "";
-                EditorGUILayout.LabelField($"  {texDesc}  |  {effDesc}", EditorStyles.miniLabel);
+                EditorGUILayout.LabelField(
+                    $"  {texDesc}  |  削減目安: -{estSavedMb:F2} MB  |  Shader: ~{estBlobKb:F1} KB  |  {tag}",
+                    EditorStyles.miniLabel);
+
+                // Inline Mode-Specific Parameters (only expand relevant options for the active mode)
+                DrawInlineModeOptions(optimizer, row, rule, effectiveMode);
 
                 if (row.Guard != null && row.Guard.HasAnyGuard)
                 {
@@ -260,6 +367,7 @@ namespace KitWorks.TexZero.Editor
                         mutable.IgnoreAnimatorGuard = nextIgnore;
                         EditorUtility.SetDirty(optimizer);
                         ScanAvatar(optimizer);
+                        SceneView.RepaintAll();
                     }
                     EditorGUILayout.EndHorizontal();
                 }
@@ -269,7 +377,7 @@ namespace KitWorks.TexZero.Editor
                     Shader cached = optimizer.BakedShaderCache != null
                         ? optimizer.BakedShaderCache.FindBakedShader(plan.CompositeBakeHash, plan.RenderVariant)
                         : null;
-                    string status = cached != null ? "Pre-Baked: READY" : "Pre-Baked: MISSING";
+                    string status = cached != null ? "Pre-Baked: READY (Live Preview OK)" : "Pre-Baked: MISSING";
                     string cropTag = plan.MainUvCrop.IsCropped ? $" | ActiveUV {plan.MainUvCrop.AreaFraction * 100f:F0}%" : "";
                     EditorGUILayout.LabelField(
                         $"  SM5.0 Cache ({plan.CompositeBakeHash}): {status}{cropTag} | BakedSec: {plan.BakedSecondarySlots.Count}",
@@ -287,6 +395,7 @@ namespace KitWorks.TexZero.Editor
                     mutable.OverrideSecondaryPolicies = nextOverride;
                     EditorUtility.SetDirty(optimizer);
                     ScanAvatar(optimizer);
+                    SceneView.RepaintAll();
                 }
                 if (nextOverride && rule != null)
                 {
@@ -302,9 +411,141 @@ namespace KitWorks.TexZero.Editor
                         rule.NormalPolicy = nPol;
                         EditorUtility.SetDirty(optimizer);
                         ScanAvatar(optimizer);
+                        SceneView.RepaintAll();
                     }
                 }
                 EditorGUILayout.EndVertical();
+            }
+        }
+
+        private void DrawInlineModeOptions(
+            TexZeroAvatarOptimizer optimizer,
+            MaterialScanRow row,
+            TexZeroMaterialRule rule,
+            TexZeroMode effectiveMode)
+        {
+            if (effectiveMode == TexZeroMode.BlockDctShader)
+            {
+                TexZeroDctPreset curPreset = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
+                TexZeroPaletteFilterMode curFilter = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
+                EditorGUILayout.BeginHorizontal();
+                GUILayout.Space(14);
+                EditorGUI.BeginChangeCheck();
+                var nextPreset = (TexZeroDctPreset)EditorGUILayout.EnumPopup("DCT Preset", curPreset, GUILayout.MinWidth(200));
+                var nextFilter = (TexZeroPaletteFilterMode)EditorGUILayout.EnumPopup("Eval", curFilter, GUILayout.Width(170));
+                if (EditorGUI.EndChangeCheck())
+                {
+                    Undo.RecordObject(optimizer, "Change BlockDCT Options");
+                    TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
+                    mutable.DctPreset = nextPreset;
+                    mutable.PaletteFilter = nextFilter;
+                    EditorUtility.SetDirty(optimizer);
+                    ScanAvatar(optimizer);
+                    SceneView.RepaintAll();
+                }
+                EditorGUILayout.EndHorizontal();
+            }
+            else if (effectiveMode == TexZeroMode.VectorSdfShader)
+            {
+                TexZeroVectorSdfMode curVecMode = rule != null ? rule.VectorSdfMode : optimizer.DefaultVectorSdfMode;
+                int curColors = rule != null ? rule.VectorSdfPaletteColors : optimizer.DefaultVectorSdfPaletteColors;
+                EditorGUILayout.BeginHorizontal();
+                GUILayout.Space(14);
+                EditorGUI.BeginChangeCheck();
+                var nextVecMode = (TexZeroVectorSdfMode)EditorGUILayout.EnumPopup("Vector Style", curVecMode, GUILayout.MinWidth(210));
+                int nextColors = EditorGUILayout.IntSlider("Colors", Mathf.Clamp(curColors, 4, 24), 4, 24, GUILayout.MinWidth(180));
+                if (EditorGUI.EndChangeCheck())
+                {
+                    Undo.RecordObject(optimizer, "Change VectorSDF Options");
+                    TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
+                    mutable.VectorSdfMode = nextVecMode;
+                    mutable.VectorSdfPaletteColors = nextColors;
+                    EditorUtility.SetDirty(optimizer);
+                    ScanAvatar(optimizer);
+                    SceneView.RepaintAll();
+                }
+                EditorGUILayout.EndHorizontal();
+            }
+            else if (effectiveMode == TexZeroMode.BlockBC1Shader ||
+                     effectiveMode == TexZeroMode.VqBc1Shader ||
+                     effectiveMode == TexZeroMode.PackedPaletteShader)
+            {
+                TexZeroPaletteFilterMode curFilter = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
+                EditorGUILayout.BeginHorizontal();
+                GUILayout.Space(14);
+                EditorGUI.BeginChangeCheck();
+                var nextFilter = (TexZeroPaletteFilterMode)EditorGUILayout.EnumPopup("Filter (1-Sample / Bilinear)", curFilter, GUILayout.MinWidth(240));
+                if (EditorGUI.EndChangeCheck())
+                {
+                    Undo.RecordObject(optimizer, "Change Block/Palette Filter Mode");
+                    TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
+                    mutable.PaletteFilter = nextFilter;
+                    EditorUtility.SetDirty(optimizer);
+                    ScanAvatar(optimizer);
+                    SceneView.RepaintAll();
+                }
+                EditorGUILayout.EndHorizontal();
+            }
+        }
+
+        private static double EstimatePlanBlobKb(TexZeroMaterialBakePlan plan, TexZeroQualityPreset quality)
+        {
+            TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(quality);
+            double kb = 0.0;
+            switch (plan.BakedMainKind)
+            {
+                case BakedMainEncodingKind.BlockBC1:
+                    kb += (preset.BlockBc1Resolution * preset.BlockBc1Resolution) / 2048.0; // 0.5 B/px
+                    break;
+                case BakedMainEncodingKind.VqBc1:
+                {
+                    int blocks = (preset.VqBc1Resolution / 4) * (preset.VqBc1Resolution / 4);
+                    int bpi = preset.VqBc1DictSize <= 512 ? 9 : (preset.VqBc1DictSize <= 1024 ? 10 : 11);
+                    kb += (preset.VqBc1DictSize * 8.0 + (blocks * bpi) / 8.0) / 1024.0;
+                    break;
+                }
+                case BakedMainEncodingKind.PackedPalette:
+                    kb += Math.Min(preset.PaletteMaxConstantBytes, 16384) / 1024.0;
+                    break;
+                case BakedMainEncodingKind.BlockDct:
+                    kb += plan.DctPreset == TexZeroDctPreset.Dct512_1bpp ? 32.0 : 16.0;
+                    break;
+                case BakedMainEncodingKind.VectorSdf:
+                    kb += plan.VectorSdfMode == TexZeroVectorSdfMode.SmoothBaseHybrid ? 14.0 : 10.0;
+                    break;
+            }
+            for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
+            {
+                TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
+                if (sp.IsNormalMap) kb += 8.0;
+                else if (sp.IsColorBc1) kb += 8.0;
+                else kb += 4.5;
+            }
+            return Math.Min(60.0, kb);
+        }
+
+        private static string GetModeCharacteristicTag(TexZeroMode mode, TexZeroMaterialBakePlan plan)
+        {
+            switch (mode)
+            {
+                case TexZeroMode.KeepTexture: return "[元テクスチャ保持]";
+                case TexZeroMode.SolidColor: return "[単色・超軽量0KB]";
+                case TexZeroMode.Parametric2DGS: return "[滑らかグラデ・超軽量]";
+                case TexZeroMode.TinyNeuralMLP: return "[小型MLP・高ALU]";
+                case TexZeroMode.VertexColorBake: return "[頂点カラー・軽量]";
+                case TexZeroMode.PackedPaletteShader: return "[ドット/パレット]";
+                case TexZeroMode.BlockBC1Shader: return "[256px標準ブロック]";
+                case TexZeroMode.VqBc1Shader: return "[512px高精細・衣装/髪]";
+                case TexZeroMode.BlockDctShader:
+                    return plan != null && plan.DctPreset == TexZeroDctPreset.Dct512_1bpp
+                        ? "[GPU-JPEG 512px 1bpp・滑らか高精細]"
+                        : "[GPU-JPEG 256px 2bpp・肌/グラデ最適]";
+                case TexZeroMode.VectorSdfShader:
+                    return plan != null && plan.VectorSdfMode == TexZeroVectorSdfMode.SmoothBaseHybrid
+                        ? "[SVG風ハイブリッド・滑らか＋無限シャープ輪郭]"
+                        : "[SVG風ピュア・ロゴ/文字/境界 無限解像度]";
+                default:
+                    return "[Auto]";
             }
         }
 
@@ -320,10 +561,13 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.EndVertical();
         }
 
-        private void GeneratePreview(TexZeroAvatarOptimizer optimizer, MaterialScanRow row, TexZeroMode mode)
+        private void GeneratePreview(TexZeroAvatarOptimizer optimizer, MaterialScanRow row, TexZeroMaterialBakePlan plan)
         {
             if (row.MainTex == null) return;
-            int readSize = (mode == TexZeroMode.VqBc1Shader || mode == TexZeroMode.BlockBC1Shader) ? 256 : 128;
+            TexZeroMode mode = plan != null ? plan.EffectiveMainMode : optimizer.DefaultMainTexMode;
+            int readSize = (mode == TexZeroMode.VectorSdfShader) ? 512
+                         : (mode == TexZeroMode.VqBc1Shader || mode == TexZeroMode.BlockBC1Shader || mode == TexZeroMode.BlockDctShader) ? 256
+                         : 128;
             RgbaImage img = TexZeroTextureReader.ReadRgbaImage(row.MainTex, readSize);
             if (img == null) return;
 
@@ -363,15 +607,34 @@ namespace KitWorks.TexZero.Editor
                 case TexZeroMode.BlockBC1Shader:
                 {
                     BlockBC1Result b = BlockBC1Encoder.Encode(img, preset.BlockBc1Resolution, preset.ShaderMaxConstantBytes);
-                    decoded = BlockBC1Encoder.Decode(b, img.Width, img.Height, true);
+                    decoded = BlockBC1Encoder.Decode(b, img.Width, img.Height, plan != null && plan.PaletteBilinear);
                     encodeMs = b.EncodeTimeMs;
                     break;
                 }
                 case TexZeroMode.VqBc1Shader:
                 {
                     VqBc1Result v = VqBc1Encoder.Encode(img, Math.Min(256, preset.VqBc1Resolution), Math.Min(1024, preset.VqBc1DictSize), preset.ShaderMaxConstantBytes);
-                    decoded = VqBc1Encoder.Decode(v, img.Width, img.Height, true);
+                    decoded = VqBc1Encoder.Decode(v, img.Width, img.Height, plan != null && plan.PaletteBilinear);
                     encodeMs = v.EncodeTimeMs;
+                    break;
+                }
+                case TexZeroMode.BlockDctShader:
+                {
+                    TexZeroDctPreset dctPreset = plan != null ? plan.DctPreset : optimizer.DefaultDctPreset;
+                    BlockDctResult d = BlockDctEncoder.Encode(img, dctPreset, preset.ShaderMaxConstantBytes);
+                    decoded = BlockDctEncoder.Decode(d, img.Width, img.Height, plan == null || plan.PaletteBilinear);
+                    encodeMs = d.EncodeTimeMs;
+                    break;
+                }
+                case TexZeroMode.VectorSdfShader:
+                {
+                    TexZeroVectorSdfMode vMode = plan != null ? plan.VectorSdfMode : optimizer.DefaultVectorSdfMode;
+                    int colors = plan != null ? plan.VectorSdfPaletteColors : optimizer.DefaultVectorSdfPaletteColors;
+                    VectorSdfResult vs = VectorSdfEncoder.Encode(
+                        img, vMode, colors, preset.VectorSdfTileGrid, preset.VectorSdfMaxEdgesPerTile,
+                        preset.ShaderMaxConstantBytes, null, img.Width, preset.VectorSdfSmoothBaseResolution);
+                    decoded = VectorSdfEncoder.Decode(vs, img.Width, img.Height);
+                    encodeMs = vs.EncodeTimeMs;
                     break;
                 }
                 case TexZeroMode.VertexColorBake:

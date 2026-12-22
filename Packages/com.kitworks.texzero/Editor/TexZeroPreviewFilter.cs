@@ -80,7 +80,7 @@ namespace KitWorks.TexZero.Editor
             context.Observe(opt, BuildOptimizerConfigSignature);
             if (opt.BakedShaderCache != null)
             {
-                context.Observe(opt.BakedShaderCache, c => c != null && c.Entries != null ? c.Entries.Count : 0);
+                context.Observe(opt.BakedShaderCache, BuildCacheSignature);
             }
 
             GameObject avatarRoot = context.GetAvatarRoot(opt.gameObject) ?? opt.gameObject;
@@ -206,6 +206,21 @@ namespace KitWorks.TexZero.Editor
             return true;
         }
 
+        private static string BuildCacheSignature(TexZeroBakedShaderCache cache)
+        {
+            if (cache == null || cache.Entries == null) return string.Empty;
+            var sb = new StringBuilder(128);
+            sb.Append(cache.Entries.Count);
+            for (int i = 0; i < cache.Entries.Count; i++)
+            {
+                TexZeroBakedShaderEntry e = cache.Entries[i];
+                if (e == null) continue;
+                sb.Append('|').Append(e.ContentHash).Append(':').Append((int)e.Variant)
+                  .Append(':').Append(e.BakedShader != null ? e.BakedShader.GetInstanceID() : 0);
+            }
+            return sb.ToString();
+        }
+
         private static string BuildOptimizerConfigSignature(TexZeroAvatarOptimizer opt)
         {
             if (opt == null) return string.Empty;
@@ -214,6 +229,9 @@ namespace KitWorks.TexZero.Editor
               .Append((int)opt.QualityPreset).Append('|')
               .Append((int)opt.DefaultMainTexMode).Append('|')
               .Append((int)opt.DefaultPaletteFilter).Append('|')
+              .Append((int)opt.DefaultDctPreset).Append('|')
+              .Append((int)opt.DefaultVectorSdfMode).Append('|')
+              .Append(opt.DefaultVectorSdfPaletteColors).Append('|')
               .Append((int)opt.DefaultSecondaryMaskPolicy).Append('|')
               .Append((int)opt.DefaultEmissionPolicy).Append('|')
               .Append((int)opt.DefaultNormalPolicy).Append('|')
@@ -235,6 +253,9 @@ namespace KitWorks.TexZero.Editor
                     sb.Append(';').Append(r.TargetMaterial != null ? r.TargetMaterial.GetInstanceID() : 0)
                       .Append(':').Append((int)r.MainTexMode)
                       .Append(':').Append((int)r.PaletteFilter)
+                      .Append(':').Append((int)r.DctPreset)
+                      .Append(':').Append((int)r.VectorSdfMode)
+                      .Append(':').Append(r.VectorSdfPaletteColors)
                       .Append(':').Append(r.OverrideSecondaryPolicies)
                       .Append(':').Append((int)r.SecondaryMaskPolicy)
                       .Append(':').Append((int)r.EmissionPolicy)

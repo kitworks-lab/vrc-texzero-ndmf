@@ -65,6 +65,7 @@ namespace KitWorks.TexZero.Editor
                 Variant = plan.RenderVariant,
                 MainKind = plan.BakedMainKind,
                 BilinearFilter = plan.PaletteBilinear,
+                StripUnusedVariants = optimizer.StripUnusedShaderVariantsOnBuild,
                 ActiveFeatures = plan.ActiveFeatures,
                 MainUvCrop = plan.MainUvCrop
             };
@@ -73,10 +74,10 @@ namespace KitWorks.TexZero.Editor
             int gridW = 0, gridH = 0, palCount = 0;
             string encKind = "SecondaryBlob";
 
-            // 1. Encode MainTex at full working resolution (512px for VQ-BC1, 1024px when Active-UV cropped!)
+            // 1. Encode MainTex at full working resolution (1024px for VectorSDF / Active-UV crop, 512px for VQ-BC1 / BlockDCT!)
             if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
             {
-                int readRes = plan.MainUvCrop.IsCropped ? 1024 : 512;
+                int readRes = (plan.MainUvCrop.IsCropped || plan.BakedMainKind == BakedMainEncodingKind.VectorSdf) ? 1024 : 512;
                 RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
                 if (mainImg == null) return null;
 
@@ -108,6 +109,40 @@ namespace KitWorks.TexZero.Editor
                     gridH = bc1.Height;
                     palCount = bc1.BlocksX * bc1.BlocksY;
                     encKind = "BlockBC1";
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.BlockDct)
+                {
+                    BlockDctResult dct = BlockDctEncoder.Encode(
+                        mainImg,
+                        plan.DctPreset,
+                        mainBudgetU4 * 16,
+                        plan.MainUvCrop);
+                    payload.MainBlockDct = dct;
+                    usedU4 += dct.TotalUint4s;
+                    gridW = dct.Width;
+                    gridH = dct.Height;
+                    palCount = dct.BlocksX * dct.BlocksY;
+                    encKind = plan.DctPreset == TexZeroDctPreset.Dct512_1bpp ? "BlockDct512" : "BlockDct256";
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.VectorSdf)
+                {
+                    int traceRes = Math.Min(preset.VectorSdfTraceResolution, Math.Max(mainImg.Width, mainImg.Height));
+                    VectorSdfResult vs = VectorSdfEncoder.Encode(
+                        mainImg,
+                        plan.VectorSdfMode,
+                        plan.VectorSdfPaletteColors,
+                        preset.VectorSdfTileGrid,
+                        preset.VectorSdfMaxEdgesPerTile,
+                        mainBudgetU4 * 16,
+                        plan.MainUvCrop,
+                        traceRes,
+                        preset.VectorSdfSmoothBaseResolution);
+                    payload.MainVectorSdf = vs;
+                    usedU4 += vs.TotalUint4s;
+                    gridW = vs.TileGrid;
+                    gridH = vs.TileGrid;
+                    palCount = vs.EdgeCount;
+                    encKind = plan.VectorSdfMode == TexZeroVectorSdfMode.SmoothBaseHybrid ? "VectorSdfHybrid" : "VectorSdfPure";
                 }
                 else if (plan.BakedMainKind == BakedMainEncodingKind.PackedPalette)
                 {

@@ -10,7 +10,9 @@ namespace KitWorks.TexZero.Core
         KeepTexture = 0,
         PackedPalette = 1,
         BlockBC1 = 2,
-        VqBc1 = 3
+        VqBc1 = 3,
+        BlockDct = 4,
+        VectorSdf = 5
     }
 
     [Flags]
@@ -56,6 +58,7 @@ namespace KitWorks.TexZero.Core
         public LilToonRenderVariant Variant;
         public BakedMainEncodingKind MainKind;
         public bool BilinearFilter = false;
+        public bool StripUnusedVariants = true;
         public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
         public UvCropRect MainUvCrop = UvCropRect.Full;
 
@@ -63,6 +66,8 @@ namespace KitWorks.TexZero.Core
         public BlockBC1Result MainBlockBc1;
         public VqBc1Result MainVqBc1;
         public PackedPaletteResult MainPackedPalette;
+        public BlockDctResult MainBlockDct;
+        public VectorSdfResult MainVectorSdf;
 
         // Optional baked secondary payloads (all packed into the SAME single static const uint4 _TZ_Blob[])
         public PackedMask4BitResult AlphaMask;
@@ -188,6 +193,65 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine("        #define TZ_MAIN_PAL_MASK " + ((1u << pal.BitsPerPixel) - 1u) + "u");
                 if (payload.MainUvCrop.IsCropped) AppendUvCropDefine(defines, payload.MainUvCrop);
                 bakedSlots.Add("_MainTex(PackedPal " + pal.GridWidth + "px)");
+            }
+            else if (payload.MainKind == BakedMainEncodingKind.BlockDct && payload.MainBlockDct != null)
+            {
+                BlockDctResult dct = payload.MainBlockDct;
+                var (_, dctU4Off) = appendAligned(dct.BlockWords);
+                defines.AppendLine(dct.WordsPerBlock == 4
+                    ? "        #define TZ_MAIN_MODE_DCT128"
+                    : "        #define TZ_MAIN_MODE_DCT64");
+                defines.AppendLine("        #define TZ_MAIN_DCT_U4_OFF " + dctU4Off + "u");
+                defines.AppendLine("        #define TZ_MAIN_WIDTH " + dct.Width);
+                defines.AppendLine("        #define TZ_MAIN_HEIGHT " + dct.Height);
+                defines.AppendLine("        #define TZ_MAIN_BLOCKS_X " + dct.BlocksX);
+                defines.AppendLine("        #define TZ_MAIN_BLOCKS_Y " + dct.BlocksY);
+                if (dct.HasVaryingAlpha && dct.AlphaWords != null)
+                {
+                    var (aWordOff, _) = appendAligned(dct.AlphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + dct.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + dct.AlphaHeight + "u");
+                }
+                if (dct.UvCrop.IsCropped) AppendUvCropDefine(defines, dct.UvCrop);
+                bakedSlots.Add("_MainTex(BlockDCT " + dct.Width + "px " + (dct.WordsPerBlock == 4 ? "2bpp" : "1bpp") + ")");
+            }
+            else if (payload.MainKind == BakedMainEncodingKind.VectorSdf && payload.MainVectorSdf != null)
+            {
+                VectorSdfResult vs = payload.MainVectorSdf;
+                var (palWordOff, _) = appendAligned(vs.PaletteWords);
+                var (_, edgeU4Off) = appendAligned(vs.EdgeWords);
+                var (tileHdrWordOff, _) = appendAligned(vs.TileHeaderWords);
+                var (tileRefWordOff, _) = appendAligned(vs.TileEdgeIndexWords);
+
+                defines.AppendLine("        #define TZ_MAIN_MODE_VECTORSDF");
+                defines.AppendLine("        #define TZ_VSDF_PAL_WORD_OFF " + palWordOff + "u");
+                defines.AppendLine("        #define TZ_VSDF_PAL_COUNT " + Math.Max(1, vs.PaletteSize));
+                defines.AppendLine("        #define TZ_VSDF_EDGE_U4_OFF " + edgeU4Off + "u");
+                defines.AppendLine("        #define TZ_VSDF_EDGE_COUNT " + vs.EdgeCount);
+                defines.AppendLine("        #define TZ_VSDF_TILE_HDR_WORD_OFF " + tileHdrWordOff + "u");
+                defines.AppendLine("        #define TZ_VSDF_TILE_REF_WORD_OFF " + tileRefWordOff + "u");
+                defines.AppendLine("        #define TZ_VSDF_TILE_GRID " + vs.TileGrid);
+                defines.AppendLine("        #define TZ_VSDF_MAX_PER_TILE " + vs.MaxEdgesPerTile);
+
+                if (vs.HasSmoothBase && vs.SmoothBaseWords != null)
+                {
+                    var (sbWordOff, _) = appendAligned(vs.SmoothBaseWords);
+                    defines.AppendLine("        #define TZ_VSDF_HAS_SMOOTH_BASE");
+                    defines.AppendLine("        #define TZ_VSDF_SB_WORD_OFF " + sbWordOff + "u");
+                    defines.AppendLine("        #define TZ_VSDF_SB_RES " + vs.SmoothBaseRes);
+                }
+                if (vs.HasSmoothBase && vs.HasVaryingAlpha && vs.AlphaWords != null)
+                {
+                    var (aWordOff, _) = appendAligned(vs.AlphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + vs.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + vs.AlphaHeight + "u");
+                }
+                if (vs.UvCrop.IsCropped) AppendUvCropDefine(defines, vs.UvCrop);
+                bakedSlots.Add("_MainTex(VectorSDF " + (vs.HasSmoothBase ? "Hybrid" : "Pure") + " K=" + vs.PaletteSize + " E=" + vs.EdgeCount + ")");
             }
 
             // 2. Pack Secondary Slots
@@ -369,6 +433,10 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine("        Tags " + tags);
             sb.AppendLine("        HLSLINCLUDE");
             sb.AppendLine(BuildPrunedFeatureDefines(payload.ActiveFeatures, hasBakedOutlineWidth));
+            if (payload.StripUnusedVariants)
+            {
+                sb.AppendLine("            #pragma skip_variants LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK FOG_LINEAR FOG_EXP FOG_EXP2 INSTANCING_ON PROCEDURAL_INSTANCING_ON EDITOR_VISUALIZATION");
+            }
             sb.AppendLine("            #pragma target 5.0");
             sb.AppendLine("            #pragma fragmentoption ARB_precision_hint_fastest");
             sb.AppendLine("        ENDHLSL");
@@ -396,7 +464,10 @@ namespace KitWorks.TexZero.Core
             }
             sb.AppendLine(BuildShadowCasterPass(false, lilRender > 0, extraPreInclude));
             if (hasOutline) sb.AppendLine(BuildShadowCasterPass(true, lilRender > 0 || hasBakedOutlineWidth, extraPreInclude));
-            sb.AppendLine(BuildMetaPass(metaNeedsBlob));
+            if (!payload.StripUnusedVariants)
+            {
+                sb.AppendLine(BuildMetaPass(metaNeedsBlob));
+            }
             sb.AppendLine("    }");
             sb.AppendLine("    Fallback \"Unlit/Texture\"");
             sb.AppendLine("    CustomEditor \"lilToon.lilToonInspector\"");

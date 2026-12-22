@@ -255,9 +255,320 @@ float4 TexZeroEvaluateMainBlob(float2 uv)
     #endif
     return col;
 }
+#elif defined(TZ_MAIN_MODE_DCT128) || defined(TZ_MAIN_MODE_DCT64)
+// Precomputed 17-entry half-texel 1D DCT-II basis scaled by sqrt(2) for k = 1..4 (m = 0..16 -> s = m * 0.5 in [0, 8]).
+// Zero cos() instructions at runtime; odd entries m = 2*n+1 match 8-point integer DCT texel centers bit-exactly.
+static const float _TZ_DctCos17[4][17] = {
+    { 1.41421356, 1.38703985, 1.30656296, 1.17587560, 1.00000000, 0.78569496, 0.54119610, 0.27589938, 0.00000000, -0.27589938, -0.54119610, -0.78569496, -1.00000000, -1.17587560, -1.30656296, -1.38703985, -1.41421356 },
+    { 1.41421356, 1.30656296, 1.00000000, 0.54119610, 0.00000000, -0.54119610, -1.00000000, -1.30656296, -1.41421356, -1.30656296, -1.00000000, -0.54119610, 0.00000000, 0.54119610, 1.00000000, 1.30656296, 1.41421356 },
+    { 1.41421356, 1.17587560, 0.54119610, -0.27589938, -1.00000000, -1.38703985, -1.30656296, -0.78569496, 0.00000000, 0.78569496, 1.30656296, 1.38703985, 1.00000000, 0.27589938, -0.54119610, -1.17587560, -1.41421356 },
+    { 1.41421356, 1.00000000, 0.00000000, -1.00000000, -1.41421356, -1.00000000, 0.00000000, 1.00000000, 1.41421356, 1.00000000, 0.00000000, -1.00000000, -1.41421356, -1.00000000, 0.00000000, 1.00000000, 1.41421356 }
+};
+
+float TexZeroDctUnpackSigned(uint q, float halfRange, float invHalf)
+{
+    return clamp((float)q - halfRange, -halfRange, halfRange) * invHalf;
+}
+
+float4 TexZeroDctEvalBasis4(float blockFrac)
+{
+    float4 res = 0.0;
+    #if defined(TZ_STATIC_1SAMPLE)
+        uint idx = (uint)clamp((int)floor(blockFrac * 8.0), 0, 7) * 2u + 1u;
+        res = float4(_TZ_DctCos17[0][idx], _TZ_DctCos17[1][idx], _TZ_DctCos17[2][idx], _TZ_DctCos17[3][idx]);
+    #else
+        if (_TZ_PaletteFilter < 0.5)
+        {
+            uint idx = (uint)clamp((int)floor(blockFrac * 8.0), 0, 7) * 2u + 1u;
+            res = float4(_TZ_DctCos17[0][idx], _TZ_DctCos17[1][idx], _TZ_DctCos17[2][idx], _TZ_DctCos17[3][idx]);
+        }
+        else
+        {
+            float p = saturate(blockFrac) * 16.0;
+            uint i0 = min((uint)floor(p), 15u);
+            uint i1 = i0 + 1u;
+            float t = p - (float)i0;
+            res = float4(
+                lerp(_TZ_DctCos17[0][i0], _TZ_DctCos17[0][i1], t),
+                lerp(_TZ_DctCos17[1][i0], _TZ_DctCos17[1][i1], t),
+                lerp(_TZ_DctCos17[2][i0], _TZ_DctCos17[2][i1], t),
+                lerp(_TZ_DctCos17[3][i0], _TZ_DctCos17[3][i1], t));
+        }
+    #endif
+    return res;
+}
+
+float2 TexZeroDctEvalBasis2(float blockFrac)
+{
+    float2 res = 0.0;
+    #if defined(TZ_STATIC_1SAMPLE)
+        uint idx = (uint)clamp((int)floor(blockFrac * 8.0), 0, 7) * 2u + 1u;
+        res = float2(_TZ_DctCos17[0][idx], _TZ_DctCos17[1][idx]);
+    #else
+        if (_TZ_PaletteFilter < 0.5)
+        {
+            uint idx = (uint)clamp((int)floor(blockFrac * 8.0), 0, 7) * 2u + 1u;
+            res = float2(_TZ_DctCos17[0][idx], _TZ_DctCos17[1][idx]);
+        }
+        else
+        {
+            float p = saturate(blockFrac) * 16.0;
+            uint i0 = min((uint)floor(p), 15u);
+            uint i1 = i0 + 1u;
+            float t = p - (float)i0;
+            res = float2(
+                lerp(_TZ_DctCos17[0][i0], _TZ_DctCos17[0][i1], t),
+                lerp(_TZ_DctCos17[1][i0], _TZ_DctCos17[1][i1], t));
+        }
+    #endif
+    return res;
+}
+
+float4 TexZeroEvaluateMainBlob(float2 uv)
+{
+    float2 ruv = TexZeroRemapMainUv(uv);
+    float gx = ruv.x * (float)TZ_MAIN_BLOCKS_X;
+    float gy = ruv.y * (float)TZ_MAIN_BLOCKS_Y;
+    uint bx = (uint)clamp((int)floor(gx), 0, TZ_MAIN_BLOCKS_X - 1);
+    uint by = (uint)clamp((int)floor(gy), 0, TZ_MAIN_BLOCKS_Y - 1);
+    float bfx = gx - (float)bx;
+    float bfy = gy - (float)by;
+    uint bIdx = by * (uint)TZ_MAIN_BLOCKS_X + bx;
+
+    float yVal, cbVal, crVal;
+    #if defined(TZ_MAIN_MODE_DCT128)
+        uint4 blk = _TZ_Blob[TZ_MAIN_DCT_U4_OFF + bIdx];
+        float4 cx = TexZeroDctEvalBasis4(bfx);
+        float4 cy = TexZeroDctEvalBasis4(bfy);
+
+        float dcY = (float)(blk.x & 0xFFu) * (1.0 / 255.0);
+        float dcCb = (float)((blk.x >> 8u) & 0x7Fu) * (1.0 / 127.0) - 0.5;
+        float dcCr = (float)((blk.x >> 15u) & 0x7Fu) * (1.0 / 127.0) - 0.5;
+        float tsY = (float)((blk.x >> 22u) & 0x1Fu) * (1.0 / 31.0);
+        float tsC = (float)((blk.x >> 27u) & 0x1Fu) * (1.0 / 31.0);
+        float sY = 0.004 + tsY * tsY * 0.65;
+        float sC = 0.004 + tsC * tsC * 0.55;
+
+        float acY =
+            TexZeroDctUnpackSigned(blk.y & 0x3Fu, 31.0, 1.0 / 31.0) * cx.x +
+            TexZeroDctUnpackSigned((blk.y >> 6u) & 0x3Fu, 31.0, 1.0 / 31.0) * cy.x +
+            TexZeroDctUnpackSigned((blk.y >> 12u) & 0x1Fu, 15.0, 1.0 / 15.0) * cx.y +
+            TexZeroDctUnpackSigned((blk.y >> 17u) & 0x1Fu, 15.0, 1.0 / 15.0) * (cx.x * cy.x) +
+            TexZeroDctUnpackSigned((blk.y >> 22u) & 0x1Fu, 15.0, 1.0 / 15.0) * cy.y +
+            TexZeroDctUnpackSigned((blk.y >> 27u) & 0x1Fu, 15.0, 1.0 / 15.0) * (cx.y * cy.y) +
+            TexZeroDctUnpackSigned(blk.z & 0xFu, 7.0, 1.0 / 7.0) * cx.z +
+            TexZeroDctUnpackSigned((blk.z >> 4u) & 0xFu, 7.0, 1.0 / 7.0) * (cx.y * cy.x) +
+            TexZeroDctUnpackSigned((blk.z >> 8u) & 0xFu, 7.0, 1.0 / 7.0) * (cx.x * cy.y) +
+            TexZeroDctUnpackSigned((blk.z >> 12u) & 0xFu, 7.0, 1.0 / 7.0) * cy.z +
+            TexZeroDctUnpackSigned((blk.z >> 16u) & 0xFu, 7.0, 1.0 / 7.0) * cx.w +
+            TexZeroDctUnpackSigned((blk.z >> 20u) & 0xFu, 7.0, 1.0 / 7.0) * (cx.z * cy.x) +
+            TexZeroDctUnpackSigned((blk.z >> 24u) & 0xFu, 7.0, 1.0 / 7.0) * (cx.x * cy.z) +
+            TexZeroDctUnpackSigned((blk.z >> 28u) & 0xFu, 7.0, 1.0 / 7.0) * cy.w;
+
+        float acCb =
+            TexZeroDctUnpackSigned(blk.w & 0x3Fu, 31.0, 1.0 / 31.0) * cx.x +
+            TexZeroDctUnpackSigned((blk.w >> 6u) & 0x3Fu, 31.0, 1.0 / 31.0) * cy.x +
+            TexZeroDctUnpackSigned((blk.w >> 12u) & 0xFu, 7.0, 1.0 / 7.0) * (cx.x * cy.x);
+
+        float acCr =
+            TexZeroDctUnpackSigned((blk.w >> 16u) & 0x3Fu, 31.0, 1.0 / 31.0) * cx.x +
+            TexZeroDctUnpackSigned((blk.w >> 22u) & 0x3Fu, 31.0, 1.0 / 31.0) * cy.x +
+            TexZeroDctUnpackSigned((blk.w >> 28u) & 0xFu, 7.0, 1.0 / 7.0) * (cx.x * cy.x);
+
+        yVal = dcY + sY * acY;
+        cbVal = dcCb + sC * acCb;
+        crVal = dcCr + sC * acCr;
+    #else
+        uint2 blk = TexZeroBlobReadBc1Block(TZ_MAIN_DCT_U4_OFF, bIdx);
+        float2 cx = TexZeroDctEvalBasis2(bfx);
+        float2 cy = TexZeroDctEvalBasis2(bfy);
+
+        float dcY = (float)(blk.x & 0xFFu) * (1.0 / 255.0);
+        float dcCb = (float)((blk.x >> 8u) & 0x3Fu) * (1.0 / 63.0) - 0.5;
+        float dcCr = (float)((blk.x >> 14u) & 0x3Fu) * (1.0 / 63.0) - 0.5;
+        float tsY = (float)((blk.x >> 20u) & 0xFu) * (1.0 / 15.0);
+        float tsC = (float)((blk.x >> 24u) & 0xFu) * (1.0 / 15.0);
+        float sY = 0.005 + tsY * tsY * 0.65;
+        float sC = 0.005 + tsC * tsC * 0.55;
+        float y11 = TexZeroDctUnpackSigned((blk.x >> 28u) & 0xFu, 7.0, 1.0 / 7.0);
+
+        float acY =
+            TexZeroDctUnpackSigned(blk.y & 0x1Fu, 15.0, 1.0 / 15.0) * cx.x +
+            TexZeroDctUnpackSigned((blk.y >> 5u) & 0x1Fu, 15.0, 1.0 / 15.0) * cy.x +
+            TexZeroDctUnpackSigned((blk.y >> 10u) & 0x7u, 3.0, 1.0 / 3.0) * cx.y +
+            TexZeroDctUnpackSigned((blk.y >> 13u) & 0x7u, 3.0, 1.0 / 3.0) * cy.y +
+            y11 * (cx.x * cy.x);
+
+        float acCb =
+            TexZeroDctUnpackSigned((blk.y >> 16u) & 0xFu, 7.0, 1.0 / 7.0) * cx.x +
+            TexZeroDctUnpackSigned((blk.y >> 20u) & 0xFu, 7.0, 1.0 / 7.0) * cy.x;
+
+        float acCr =
+            TexZeroDctUnpackSigned((blk.y >> 24u) & 0xFu, 7.0, 1.0 / 7.0) * cx.x +
+            TexZeroDctUnpackSigned((blk.y >> 28u) & 0xFu, 7.0, 1.0 / 7.0) * cy.x;
+
+        yVal = dcY + sY * acY;
+        cbVal = dcCb + sC * acCb;
+        crVal = dcCr + sC * acCr;
+    #endif
+
+    float3 rgb = saturate(float3(
+        yVal + 1.402 * crVal,
+        yVal - 0.344136 * cbVal - 0.714136 * crVal,
+        yVal + 1.772 * cbVal));
+    float alpha = 1.0;
+    #if defined(TZ_MAIN_HAS_SMOOTH_ALPHA)
+        alpha = TexZeroSampleMask4BitBilinear(TZ_MAIN_ALPHA_WORD_OFF, TZ_MAIN_ALPHA_W, TZ_MAIN_ALPHA_H, ruv);
+    #endif
+    float4 col = float4(rgb, alpha);
+    #if !defined(UNITY_COLORSPACE_GAMMA)
+        col.rgb = lilSRGBToLinear(col.rgb);
+    #endif
+    return col;
+}
+#elif defined(TZ_MAIN_MODE_VECTORSDF)
+float4 TexZeroReadVectorPalette(uint palIdx)
+{
+    palIdx = min(palIdx, (uint)(TZ_VSDF_PAL_COUNT - 1));
+    uint rgba = TexZeroBlobReadUint(TZ_VSDF_PAL_WORD_OFF + palIdx);
+    return float4(
+        (float)(rgba & 0xFFu) * (1.0 / 255.0),
+        (float)((rgba >> 8u) & 0xFFu) * (1.0 / 255.0),
+        (float)((rgba >> 16u) & 0xFFu) * (1.0 / 255.0),
+        (float)((rgba >> 24u) & 0xFFu) * (1.0 / 255.0));
+}
+
+#if defined(TZ_VSDF_HAS_SMOOTH_BASE)
+float3 TexZeroFetchSmoothBaseTexel(int x, int y)
+{
+    uint wx = (uint)clamp(x, 0, TZ_VSDF_SB_RES - 1);
+    uint wy = (uint)clamp(y, 0, TZ_VSDF_SB_RES - 1);
+    uint idx = wy * (uint)TZ_VSDF_SB_RES + wx;
+    uint word = TexZeroBlobReadUint(TZ_VSDF_SB_WORD_OFF + (idx >> 1u));
+    uint c565 = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return TexZeroUnpackRgb565(c565);
+}
+
+float3 TexZeroSampleSmoothBaseBilinear(float2 uv)
+{
+    float fx = uv.x * (float)TZ_VSDF_SB_RES - 0.5;
+    float fy = uv.y * (float)TZ_VSDF_SB_RES - 0.5;
+    int x0 = (int)floor(fx);
+    int y0 = (int)floor(fy);
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    float3 c00 = TexZeroFetchSmoothBaseTexel(x0, y0);
+    float3 c10 = TexZeroFetchSmoothBaseTexel(x0 + 1, y0);
+    float3 c01 = TexZeroFetchSmoothBaseTexel(x0, y0 + 1);
+    float3 c11 = TexZeroFetchSmoothBaseTexel(x0 + 1, y0 + 1);
+    return lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
+}
 #endif
 
-#if defined(TZ_MAIN_MODE_BC1) || defined(TZ_MAIN_MODE_VQBC1) || defined(TZ_MAIN_MODE_PALETTE)
+float4 TexZeroEvaluateMainBlob(float2 uv)
+{
+    // Compute fwidth BEFORE any branch so FXC emits 0 gradient-in-branch warnings
+    float2 ruv = TexZeroRemapMainUv(uv);
+    #if defined(TZ_HAS_UV_CROP)
+        float2 fw = fwidth(uv * TZ_UV_CROP_RECT.zw);
+    #else
+        float2 fw = fwidth(uv);
+    #endif
+    float aa = max(length(fw) * 0.70710678, 1e-4);
+
+    uint tx = (uint)clamp((int)floor(ruv.x * (float)TZ_VSDF_TILE_GRID), 0, TZ_VSDF_TILE_GRID - 1);
+    uint ty = (uint)clamp((int)floor(ruv.y * (float)TZ_VSDF_TILE_GRID), 0, TZ_VSDF_TILE_GRID - 1);
+    uint hdr = TexZeroBlobReadUint(TZ_VSDF_TILE_HDR_WORD_OFF + ty * (uint)TZ_VSDF_TILE_GRID + tx);
+    uint edgeStart = hdr & 0xFFFFu;
+    uint edgeCount = min((hdr >> 16u) & 0xFFu, (uint)TZ_VSDF_MAX_PER_TILE);
+    uint bgIdx = (hdr >> 24u) & 0xFFu;
+
+    #if defined(TZ_VSDF_HAS_SMOOTH_BASE)
+        float3 smoothBase = TexZeroSampleSmoothBaseBilinear(ruv);
+    #endif
+
+    float4 col;
+    if (edgeCount == 0u || (uint)TZ_VSDF_EDGE_COUNT == 0u)
+    {
+        #if defined(TZ_VSDF_HAS_SMOOTH_BASE)
+            float sa = 1.0;
+            #if defined(TZ_MAIN_HAS_SMOOTH_ALPHA)
+                sa = TexZeroSampleMask4BitBilinear(TZ_MAIN_ALPHA_WORD_OFF, TZ_MAIN_ALPHA_W, TZ_MAIN_ALPHA_H, ruv);
+            #endif
+            col = float4(smoothBase, sa);
+        #else
+            col = TexZeroReadVectorPalette(bgIdx);
+        #endif
+    }
+    else
+    {
+        float bestDist = 1e9;
+        float bestOrth = -1.0;
+        float bestSigned = 0.0;
+        uint bestLeft = bgIdx;
+        uint bestRight = bgIdx;
+
+        [loop]
+        for (uint k = 0u; k < edgeCount; k++)
+        {
+            uint refIdx = edgeStart + k;
+            uint refWord = TexZeroBlobReadUint(TZ_VSDF_TILE_REF_WORD_OFF + (refIdx >> 1u));
+            uint eIdx = ((refIdx & 1u) == 0u) ? (refWord & 0xFFFFu) : (refWord >> 16u);
+            eIdx = min(eIdx, (uint)max(TZ_VSDF_EDGE_COUNT - 1, 0));
+
+            uint2 ed = TexZeroBlobReadBc1Block(TZ_VSDF_EDGE_U4_OFF, eIdx);
+            float2 p0 = float2((float)(ed.x & 0x7FFu), (float)((ed.x >> 11u) & 0x7FFu)) * (1.0 / 2047.0);
+            float2 p1 = float2((float)(ed.y & 0x7FFu), (float)((ed.y >> 11u) & 0x7FFu)) * (1.0 / 2047.0);
+            uint leftIdx = (ed.x >> 22u) & 0x1Fu;
+            uint rightIdx = (ed.x >> 27u) & 0x1Fu;
+
+            float2 ab = p1 - p0;
+            float len2 = max(dot(ab, ab), 1e-10);
+            float t = saturate(dot(ruv - p0, ab) / len2);
+            float2 diff = ruv - (p0 + ab * t);
+            float dist = length(diff);
+            float2 dir = ab * rsqrt(len2);
+            float crossVal = dir.x * diff.y - dir.y * diff.x;
+            float orth = abs(crossVal) / max(dist, 1e-6);
+
+            if (dist < bestDist - 1e-5 || (abs(dist - bestDist) <= 1e-5 && orth > bestOrth))
+            {
+                bestDist = dist;
+                bestOrth = orth;
+                bestSigned = (crossVal >= 0.0) ? dist : -dist;
+                bestLeft = leftIdx;
+                bestRight = rightIdx;
+            }
+        }
+
+        float w = smoothstep(-aa, aa, bestSigned);
+        float4 colL = TexZeroReadVectorPalette(bestLeft);
+        float4 colR = TexZeroReadVectorPalette(bestRight);
+        float4 vecCol = lerp(colR, colL, w);
+
+        #if defined(TZ_VSDF_HAS_SMOOTH_BASE)
+            float band = 1.20 / (float)TZ_VSDF_SB_RES;
+            float edgeProx = 1.0 - smoothstep(band * 0.55, band, bestDist);
+            float outA = vecCol.a;
+            #if defined(TZ_MAIN_HAS_SMOOTH_ALPHA)
+                float sa = TexZeroSampleMask4BitBilinear(TZ_MAIN_ALPHA_WORD_OFF, TZ_MAIN_ALPHA_W, TZ_MAIN_ALPHA_H, ruv);
+                outA = lerp(sa, vecCol.a, edgeProx);
+            #endif
+            col = float4(lerp(smoothBase, vecCol.rgb, edgeProx), outA);
+        #else
+            col = vecCol;
+        #endif
+    }
+
+    col = saturate(col);
+    #if !defined(UNITY_COLORSPACE_GAMMA)
+        col.rgb = lilSRGBToLinear(col.rgb);
+    #endif
+    return col;
+}
+#endif
+
+#if defined(TZ_MAIN_MODE_BC1) || defined(TZ_MAIN_MODE_VQBC1) || defined(TZ_MAIN_MODE_PALETTE) || defined(TZ_MAIN_MODE_DCT128) || defined(TZ_MAIN_MODE_DCT64) || defined(TZ_MAIN_MODE_VECTORSDF)
     // Keep _MainTex live in DX11 reflection so lilToon's sampler_MainTex stays valid for any remaining slots
     #define OVERRIDE_MAIN \
         if (_TZ_PaletteFilter > 10.0) { LIL_GET_MAIN_TEX } \

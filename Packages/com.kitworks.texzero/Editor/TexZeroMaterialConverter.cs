@@ -70,6 +70,9 @@ namespace KitWorks.TexZero.Editor
         public TexZeroMode EffectiveMainMode;
         public BakedMainEncodingKind BakedMainKind;
         public bool PaletteBilinear;
+        public TexZeroDctPreset DctPreset;
+        public TexZeroVectorSdfMode VectorSdfMode;
+        public int VectorSdfPaletteColors = 16;
         public bool OutlineSharesMain;
         public UvCropRect MainUvCrop;
         public TexZeroSecondaryMaskPolicy MaskPolicy;
@@ -200,6 +203,10 @@ namespace KitWorks.TexZero.Editor
             AutoThresholds thresholds = optimizer.BuildAutoThresholds();
             TexZeroPaletteFilterMode filterPref = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
             plan.RequestedMainMode = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
+            plan.DctPreset = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
+            plan.VectorSdfMode = rule != null ? rule.VectorSdfMode : optimizer.DefaultVectorSdfMode;
+            plan.VectorSdfPaletteColors = Mathf.Clamp(
+                rule != null ? rule.VectorSdfPaletteColors : optimizer.DefaultVectorSdfPaletteColors, 4, 24);
 
             Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
             plan.MainTex = mainTex;
@@ -253,20 +260,28 @@ namespace KitWorks.TexZero.Editor
             if (effectiveMain == TexZeroMode.BlockBC1Shader) plan.BakedMainKind = BakedMainEncodingKind.BlockBC1;
             else if (effectiveMain == TexZeroMode.VqBc1Shader) plan.BakedMainKind = BakedMainEncodingKind.VqBc1;
             else if (effectiveMain == TexZeroMode.PackedPaletteShader) plan.BakedMainKind = BakedMainEncodingKind.PackedPalette;
+            else if (effectiveMain == TexZeroMode.BlockDctShader) plan.BakedMainKind = BakedMainEncodingKind.BlockDct;
+            else if (effectiveMain == TexZeroMode.VectorSdfShader) plan.BakedMainKind = BakedMainEncodingKind.VectorSdf;
             else plan.BakedMainKind = BakedMainEncodingKind.KeepTexture;
 
             // For high-resolution 256px BlockBC1 / 512px VQ-BC1, Auto defaults to low-ALU 1-sample (Nearest)
             // while Bilinear (4-sample) remains available via explicit filter selection!
-            if (filterPref == TexZeroPaletteFilterMode.Auto &&
-                (plan.BakedMainKind == BakedMainEncodingKind.BlockBC1 || plan.BakedMainKind == BakedMainEncodingKind.VqBc1))
+            // For BlockDCT, continuous 1D LUT evaluation uses only 1 block load so Auto defaults to continuous (true).
+            if (filterPref == TexZeroPaletteFilterMode.Auto)
             {
-                plan.PaletteBilinear = false;
+                if (plan.BakedMainKind == BakedMainEncodingKind.BlockBC1 || plan.BakedMainKind == BakedMainEncodingKind.VqBc1)
+                    plan.PaletteBilinear = false;
+                else if (plan.BakedMainKind == BakedMainEncodingKind.BlockDct)
+                    plan.PaletteBilinear = true;
             }
 
-            // Compute Active-UV Tight Crop when eligible (for BlockBC1 / VQ-BC1 / PackedPalette)
+            // Compute Active-UV Tight Crop when eligible (for BlockBC1 / VQ-BC1 / BlockDCT / VectorSDF)
             ResolvedProfilePolicies profilePol = optimizer.ResolveProfilePolicies();
             if (profilePol.EnableActiveUvCrop && !disableUvCrop && hasMeshUsers &&
-                (plan.BakedMainKind == BakedMainEncodingKind.BlockBC1 || plan.BakedMainKind == BakedMainEncodingKind.VqBc1))
+                (plan.BakedMainKind == BakedMainEncodingKind.BlockBC1 ||
+                 plan.BakedMainKind == BakedMainEncodingKind.VqBc1 ||
+                 plan.BakedMainKind == BakedMainEncodingKind.BlockDct ||
+                 plan.BakedMainKind == BakedMainEncodingKind.VectorSdf))
             {
                 bool hasScrollRotate = srcMat.HasProperty("_MainTex_ScrollRotate") && srcMat.GetVector("_MainTex_ScrollRotate").sqrMagnitude > 1e-6f;
                 Vector2 mainScale = srcMat.HasProperty("_MainTex") ? srcMat.GetTextureScale("_MainTex") : Vector2.one;
@@ -276,7 +291,11 @@ namespace KitWorks.TexZero.Editor
                 if (!hasScrollRotate && identitySt)
                 {
                     List<Float2> activeUvs = TexZeroTextureReader.ExtractActiveSubmeshUvs(users);
-                    int targetRes = plan.BakedMainKind == BakedMainEncodingKind.VqBc1 ? preset.VqBc1Resolution : preset.BlockBc1Resolution;
+                    int targetRes = plan.BakedMainKind == BakedMainEncodingKind.VqBc1
+                        ? preset.VqBc1Resolution
+                        : (plan.BakedMainKind == BakedMainEncodingKind.BlockDct && plan.DctPreset == TexZeroDctPreset.Dct512_1bpp
+                            ? 512
+                            : preset.BlockBc1Resolution);
                     plan.MainUvCrop = UvCropRect.ComputeFromUvs(activeUvs, targetRes);
                 }
             }
@@ -307,7 +326,7 @@ namespace KitWorks.TexZero.Editor
             }
 
             plan.ActiveFeatures = ComputeMinimalLilFeatures(srcMat, plan);
-            plan.CompositeBakeHash = ComputeCompositeBakeHash(plan, optimizer.QualityPreset);
+            plan.CompositeBakeHash = ComputeCompositeBakeHash(plan, optimizer.QualityPreset, optimizer.StripUnusedShaderVariantsOnBuild);
             return plan;
         }
 
@@ -520,7 +539,8 @@ namespace KitWorks.TexZero.Editor
                     // Missing pre-bake cache -> safe fallback (NEVER generate .shader during NDMF build or preview!)
                     TexZeroMode fb = optimizer.PackedPaletteMissingFallback;
                     if (fb == TexZeroMode.PackedPaletteShader || fb == TexZeroMode.BlockBC1Shader ||
-                        fb == TexZeroMode.VqBc1Shader || fb == TexZeroMode.Auto)
+                        fb == TexZeroMode.VqBc1Shader || fb == TexZeroMode.BlockDctShader ||
+                        fb == TexZeroMode.VectorSdfShader || fb == TexZeroMode.Auto)
                     {
                         fb = TexZeroMode.Parametric2DGS;
                     }
@@ -1153,13 +1173,17 @@ namespace KitWorks.TexZero.Editor
             return mat.GetFloat(toggleProp) > 0.5f;
         }
 
-        private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroQualityPreset quality)
+        private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroQualityPreset quality, bool stripUnusedVariants)
         {
             var sb = new StringBuilder(256);
-            sb.Append("v3b|").Append((int)plan.BakedMainKind)
+            sb.Append("v4a|").Append((int)plan.BakedMainKind)
               .Append('|').Append(plan.MainTexHash ?? "none")
               .Append('|').Append((int)quality)
               .Append('|').Append(plan.PaletteBilinear ? "B" : "N")
+              .Append('|').Append(stripUnusedVariants ? "S1" : "S0")
+              .Append('|').Append((int)plan.DctPreset)
+              .Append('|').Append((int)plan.VectorSdfMode)
+              .Append('|').Append(plan.VectorSdfPaletteColors)
               .Append('|').Append(((uint)plan.ActiveFeatures).ToString("X8"))
               .Append('|').Append(plan.MainUvCrop.ToHashTag());
             for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)

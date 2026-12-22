@@ -520,6 +520,193 @@ namespace KitWorks.TexZero.Tests
             Assert.IsNull(reloadedMlp.GetTexture("_MainTex"));
         }
 
+        [Test]
+        public void Phase4_BlockDctAndVectorSdf_CompileZeroErrZeroWarn_BuildToZeroTex_AndSerializeRoundTrip()
+        {
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Shader lilCutout = Shader.Find("Hidden/lilToonCutout");
+            Assert.IsNotNull(lilOutline);
+            Assert.IsNotNull(lilCutout);
+
+            Texture2D texGrad = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(256), "TexP4Grad");
+            Texture2D texAnime = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(256), "TexP4Anime");
+            Texture2D texLogo = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(256), "TexP4Logo");
+
+            Material matDct256 = CreateLilMaterial(lilOutline, "MatDct256", texGrad);
+            Material matDct512 = CreateLilMaterial(lilOutline, "MatDct512", texAnime);
+            Material matVsPure = CreateLilMaterial(lilCutout, "MatVecPure", texLogo);
+            Material matVsHybrid = CreateLilMaterial(lilOutline, "MatVecHybrid", texAnime);
+
+            Mesh quad = CreateUnityQuadMesh(4, "QuadPhase4");
+            var avatar = new GameObject("Phase4Avatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer rDct256 = AddQuadChild(avatar, "PartDct256", quad, matDct256);
+            MeshRenderer rDct512 = AddQuadChild(avatar, "PartDct512", quad, matDct512);
+            MeshRenderer rVsPure = AddQuadChild(avatar, "PartVsPure", quad, matVsPure);
+            MeshRenderer rVsHybrid = AddQuadChild(avatar, "PartVsHybrid", quad, matVsHybrid);
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
+            opt.QualityPreset = TexZeroQualityPreset.Balanced;
+            opt.PreBakeOutputFolder = TempAssetDir + "/Phase4Cache";
+            opt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = matDct256,
+                MainTexMode = TexZeroMode.BlockDctShader,
+                DctPreset = TexZeroDctPreset.Dct256_2bpp
+            });
+            opt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = matDct512,
+                MainTexMode = TexZeroMode.BlockDctShader,
+                DctPreset = TexZeroDctPreset.Dct512_1bpp
+            });
+            opt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = matVsPure,
+                MainTexMode = TexZeroMode.VectorSdfShader,
+                VectorSdfMode = TexZeroVectorSdfMode.PureVector,
+                VectorSdfPaletteColors = 12
+            });
+            opt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = matVsHybrid,
+                MainTexMode = TexZeroMode.VectorSdfShader,
+                VectorSdfMode = TexZeroVectorSdfMode.SmoothBaseHybrid,
+                VectorSdfPaletteColors = 16
+            });
+
+            int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(4, baked, "Expected all 4 Phase 4 shaders (DCT256, DCT512, VectorPure, VectorHybrid) to pre-bake.");
+            Assert.IsNotNull(opt.BakedShaderCache);
+            foreach (TexZeroBakedShaderEntry e in opt.BakedShaderCache.Entries)
+            {
+                Assert.IsNotNull(e.BakedShader);
+                AssertZeroShaderErrorsAndWarnings(e.BakedShader);
+            }
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            long finalUniqueBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatar, out int finalUniqueTex);
+            Assert.AreEqual(0, finalUniqueTex, "All 4 Phase 4 materials must hit 0 unique textures.");
+            Assert.AreEqual(0L, finalUniqueBytes, "All 4 Phase 4 materials must hit 0 bytes texture VRAM.");
+
+            Assert.IsNull(rDct256.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(rDct512.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(rVsPure.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(rVsHybrid.sharedMaterial.GetTexture("_MainTex"));
+
+            // Serialize & reload round-trip check
+            if (!AssetDatabase.IsValidFolder(TempAssetDir))
+                AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+            string pDct = TempAssetDir + "/SavedDct256.mat";
+            string pVec = TempAssetDir + "/SavedVecHybrid.mat";
+            AssetDatabase.CreateAsset(new Material(rDct256.sharedMaterial), pDct);
+            AssetDatabase.CreateAsset(new Material(rVsHybrid.sharedMaterial), pVec);
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+
+            Material reloadedDct = AssetDatabase.LoadAssetAtPath<Material>(pDct);
+            Material reloadedVec = AssetDatabase.LoadAssetAtPath<Material>(pVec);
+            Assert.IsNotNull(reloadedDct);
+            Assert.IsNotNull(reloadedVec);
+            Assert.AreEqual(rDct256.sharedMaterial.shader.name, reloadedDct.shader.name);
+            Assert.AreEqual(rVsHybrid.sharedMaterial.shader.name, reloadedVec.shader.name);
+            Assert.IsNull(reloadedDct.GetTexture("_MainTex"));
+            Assert.IsNull(reloadedVec.GetTexture("_MainTex"));
+        }
+
+        [Test]
+        public void Phase4_ShaderVariantStripper_StripsUnusedKeywords_PreservesVrchatLighting_AndShrinksRealBundle()
+        {
+            // 1. Verify exact keyword rules: strip baked lightmap / fog / instancing / meta
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "LIGHTMAP_ON" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "DIRLIGHTMAP_COMBINED" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "DYNAMICLIGHTMAP_ON" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "SHADOWS_SHADOWMASK" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "FOG_LINEAR" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "FOG_EXP2" }, UnityEngine.Rendering.PassType.ForwardAdd));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "INSTANCING_ON" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "EDITOR_VISUALIZATION" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(Array.Empty<string>(), UnityEngine.Rendering.PassType.Meta));
+
+            // 2. Verify essential VRChat world lighting & shadow keywords are NEVER stripped
+            Assert.IsFalse(TexZeroShaderVariantStripper.ShouldStripKeywordNames(
+                new[] { "DIRECTIONAL", "VERTEXLIGHT_ON", "SHADOWS_SCREEN", "LIGHTPROBE_SH" },
+                UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsFalse(TexZeroShaderVariantStripper.ShouldStripKeywordNames(
+                new[] { "POINT", "SPOT", "POINT_COOKIE", "DIRECTIONAL_COOKIE" },
+                UnityEngine.Rendering.PassType.ForwardAdd));
+            Assert.IsFalse(TexZeroShaderVariantStripper.ShouldStripKeywordNames(
+                new[] { "SHADOWS_DEPTH", "SHADOWS_CUBE" },
+                UnityEngine.Rendering.PassType.ShadowCaster));
+
+            // 3. Verify real AssetBundle build invokes IPreprocessShaders and reduces compiled variants significantly
+            // Simulate VRChat SDK GraphicsSettings (Custom / Keep All lightmaps, fog, instancing) inside try/finally
+            // so Unity's empty-scene auto-stripper does not mask our IPreprocessShaders callback!
+            Shader fixedShader = Shader.Find("TexZero/lilToonOutline");
+            Assert.IsNotNull(fixedShader);
+            string shaderPath = AssetDatabase.GetAssetPath(fixedShader);
+            Assert.IsNotEmpty(shaderPath);
+
+            string outDir = Path.Combine(Path.GetTempPath(), "TexZeroStripperTest_" + Guid.NewGuid().ToString("N"));
+            bool prevEnabled = TexZeroShaderVariantStripper.Enabled;
+            UnityEngine.Object gfxAsset = AssetDatabase.LoadMainAssetAtPath("ProjectSettings/GraphicsSettings.asset");
+            int prevLm = 0, prevFog = 0, prevInst = 0;
+            try
+            {
+                if (gfxAsset != null)
+                {
+                    using (var so = new SerializedObject(gfxAsset))
+                    {
+                        SerializedProperty pLm = so.FindProperty("m_LightmapStripping");
+                        SerializedProperty pFog = so.FindProperty("m_FogStripping");
+                        SerializedProperty pInst = so.FindProperty("m_InstancingStripping");
+                        if (pLm != null) { prevLm = pLm.intValue; pLm.intValue = 1; }
+                        if (pFog != null) { prevFog = pFog.intValue; pFog.intValue = 1; }
+                        if (pInst != null) { prevInst = pInst.intValue; pInst.intValue = 2; }
+                        so.ApplyModifiedPropertiesWithoutUndo();
+                    }
+                }
+
+                Directory.CreateDirectory(outDir);
+                TexZeroShaderVariantStripper.Enabled = true;
+                TexZeroShaderVariantStripper.ResetStats();
+
+                var builds = new[]
+                {
+                    new AssetBundleBuild { assetBundleName = "stripper_test_shader", assetNames = new[] { shaderPath } }
+                };
+                BuildPipeline.BuildAssetBundles(outDir, builds, BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle, BuildTarget.StandaloneWindows64);
+
+                Debug.Log($"[StripperTest] In={TexZeroShaderVariantStripper.LastBuildInputVariants} Stripped={TexZeroShaderVariantStripper.LastBuildStrippedVariants} Rem={TexZeroShaderVariantStripper.LastBuildRemainingVariants} SeenKws=[{string.Join(", ", TexZeroShaderVariantStripper.LastSeenKeywords)}]");
+
+                Assert.Greater(TexZeroShaderVariantStripper.LastBuildInputVariants, 0, "Expected IPreprocessShaders to receive shader variants.");
+                Assert.Greater(TexZeroShaderVariantStripper.LastBuildStrippedVariants, 0, "Expected unused avatar variants to be stripped.");
+                Assert.Greater(TexZeroShaderVariantStripper.LastBuildRemainingVariants, 0, "Essential ForwardBase/ForwardAdd/ShadowCaster variants must remain!");
+                Assert.Less(TexZeroShaderVariantStripper.LastBuildRemainingVariants, TexZeroShaderVariantStripper.LastBuildInputVariants / 2,
+                    $"Expected >50% variant reduction, got {TexZeroShaderVariantStripper.LastBuildInputVariants} -> {TexZeroShaderVariantStripper.LastBuildRemainingVariants}");
+            }
+            finally
+            {
+                TexZeroShaderVariantStripper.Enabled = prevEnabled;
+                if (gfxAsset != null)
+                {
+                    using (var so = new SerializedObject(gfxAsset))
+                    {
+                        SerializedProperty pLm = so.FindProperty("m_LightmapStripping");
+                        SerializedProperty pFog = so.FindProperty("m_FogStripping");
+                        SerializedProperty pInst = so.FindProperty("m_InstancingStripping");
+                        if (pLm != null) pLm.intValue = prevLm;
+                        if (pFog != null) pFog.intValue = prevFog;
+                        if (pInst != null) pInst.intValue = prevInst;
+                        so.ApplyModifiedPropertiesWithoutUndo();
+                    }
+                }
+                if (Directory.Exists(outDir)) { try { Directory.Delete(outDir, true); } catch { } }
+            }
+        }
+
         private static Vector4[] SnapshotBank(Material m)
         {
             var arr = new Vector4[66];

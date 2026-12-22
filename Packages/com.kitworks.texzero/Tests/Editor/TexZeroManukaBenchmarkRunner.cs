@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using KitWorks.TexZero.Core;
@@ -7,14 +8,20 @@ using KitWorks.TexZero.Editor;
 using nadena.dev.ndmf;
 using UnityEditor;
 using UnityEngine;
+using Debug = UnityEngine.Debug;
 
 namespace KitWorks.TexZero.Tests
 {
     /// <summary>
-    /// Phase 3 Real-Avatar End-to-End NDMF + 3D GPU Rendering + AssetBundle Size Benchmark (MANUKA).
-    /// Compares Original (40.00 MB) vs Practical Auto vs High Compression vs Extreme / True ZeroTex (0.00 MB),
-    /// computes real 3D-render PSNR/SSIM, measures real LZ4 &amp; Uncompressed AssetBundle sizes (avatar + per-shader),
-    /// exports 4-col x 3-row visual comparison PNG (outside git), and writes docs/benchmarks/manuka_phase3_report.md.
+    /// Phase 4 Real-Avatar End-to-End NDMF + 3D GPU Rendering + AssetBundle + Variant Stripping Benchmark (MANUKA).
+    /// Compares:
+    ///   1. Original (40.00 MB, 2048/1024px)
+    ///   2. Tex2D MaxSize=512 (Standard VRChat Downscale Baseline)
+    ///   3. VQ-BC1 (0.00 MB) — also measures IPreprocessShaders Variant Stripping Before vs After!
+    ///   4. BlockDCT (GPU-JPEG, 0.00 MB)
+    ///   5. VectorSDF (SVG-style Hybrid, 0.00 MB)
+    ///   6. High Compression (Face Protected)
+    /// Exports 6-col x 3-row visual comparison PNG (outside git) and docs/benchmarks/manuka_phase4_report.md.
     /// </summary>
     public static class TexZeroManukaBenchmarkRunner
     {
@@ -26,10 +33,10 @@ namespace KitWorks.TexZero.Tests
             if (string.IsNullOrEmpty(prefabPath)) prefabPath = DefaultPrefabPath;
 
             string reportOut = Environment.GetEnvironmentVariable("TEXZERO_MANUKA_REPORT_OUT");
-            if (string.IsNullOrEmpty(reportOut)) reportOut = Path.GetFullPath("manuka_phase3_report.md");
+            if (string.IsNullOrEmpty(reportOut)) reportOut = Path.GetFullPath("manuka_phase4_report.md");
 
             string imageOut = Environment.GetEnvironmentVariable("TEXZERO_MANUKA_IMAGE_OUT");
-            if (string.IsNullOrEmpty(imageOut)) imageOut = Path.GetFullPath("Benchmarks/manuka_phase3_comparison.png");
+            if (string.IsNullOrEmpty(imageOut)) imageOut = Path.GetFullPath("Benchmarks/manuka_phase4_comparison.png");
 
             Run(prefabPath, reportOut, imageOut);
         }
@@ -43,9 +50,27 @@ namespace KitWorks.TexZero.Tests
             public long BlobConstantBytes;
             public long BundleLz4Bytes;
             public long BundleUncompressedBytes;
-            public ulong VariantCount;
+            public ulong DeclaredVariants;
+            public int CompiledInputVariants;
+            public int CompiledRemainingVariants;
             public int Errors;
             public int Warnings;
+        }
+
+        private sealed class StripCompareResult
+        {
+            public ulong UnstrippedDeclaredVariants;
+            public ulong StrippedDeclaredVariants;
+            public int UnstrippedCompiledVariants;
+            public int StrippedCompiledVariants;
+            public long UnstrippedShaderAbLz4;
+            public long UnstrippedShaderAbUnc;
+            public long StrippedShaderAbLz4;
+            public long StrippedShaderAbUnc;
+            public long UnstrippedAvatarAbLz4;
+            public long StrippedAvatarAbLz4;
+            public double UnstrippedBuildSec;
+            public double StrippedBuildSec;
         }
 
         private sealed class AvatarRunMetrics
@@ -57,10 +82,14 @@ namespace KitWorks.TexZero.Tests
             public int TotalBlendShapes;
             public int ShaderErrors;
             public int ShaderWarnings;
-            public ulong TotalShaderVariants;
+            public ulong TotalDeclaredVariants;
+            public int CompiledRemainingVariants;
+            public long TotalShaderAbLz4Bytes;
+            public long TotalShaderAbUncBytes;
             public double AvgGpuFrameMs;
             public long AvatarBundleLz4Bytes;
             public long AvatarBundleUncompressedBytes;
+            public double BundleBuildSeconds;
             public TexZeroBuildReport BuildReport;
             public RgbaImage FullBodyShot;
             public RgbaImage UpperBodyShot;
@@ -81,15 +110,17 @@ namespace KitWorks.TexZero.Tests
             if (prefab == null)
                 throw new FileNotFoundException("Avatar prefab not found at: " + prefabAssetPath);
 
-            const string cacheDir = "Assets/TexZeroManukaBenchCache";
-            const string tempBundleAssetDir = "Assets/TexZeroBundleTemp";
-            string tempBundleOutDir = Path.Combine(Path.GetTempPath(), "TexZeroPhase3Bundles_" + Guid.NewGuid().ToString("N"));
+            const string cacheDir = "Assets/TexZeroManukaPhase4Cache";
+            const string tempBundleAssetDir = "Assets/TexZeroBundleTempP4";
+            string tempBundleOutDir = Path.Combine(Path.GetTempPath(), "TexZeroPhase4Bundles_" + Guid.NewGuid().ToString("N"));
 
+            bool prevStripEnabled = TexZeroShaderVariantStripper.Enabled;
             var lightGo = new GameObject("TexZeroStudioKeyLight");
             var fillGo = new GameObject("TexZeroStudioFillLight");
             try
             {
                 Directory.CreateDirectory(tempBundleOutDir);
+                TexZeroShaderVariantStripper.Enabled = true;
 
                 var key = lightGo.AddComponent<Light>();
                 key.type = LightType.Directional;
@@ -106,120 +137,154 @@ namespace KitWorks.TexZero.Tests
                 RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
                 RenderSettings.ambientLight = new Color(0.45f, 0.45f, 0.48f);
 
-                // 1. Original (unmodified)
+                // 1. Original (unmodified 2048/1024px)
                 AvatarRunMetrics origMetrics = CaptureAvatarVariant(
-                    prefab, "ORIGINAL", null, cacheDir, tempBundleAssetDir, tempBundleOutDir);
+                    prefab, "ORIGINAL", null, false, cacheDir, tempBundleAssetDir, tempBundleOutDir, stripperEnabledForBuild: true);
 
-                // 2. Practical Auto (protects Face/Option; low-ALU 1-sample 512px VQ-BC1 / 256px BlockBC1 on Hair/Body/Costume)
-                AvatarRunMetrics practicalMetrics = CaptureAvatarVariant(prefab, "PRACTICAL AUTO", opt =>
+                // 2. Tex2D MaxSize=512 (Standard VRChat Downscale Baseline — temporary 512px BC7 textures, never mutating source assets!)
+                AvatarRunMetrics tex512Metrics = CaptureAvatarVariant(
+                    prefab, "TEX2D 512PX", null, true, cacheDir, tempBundleAssetDir, tempBundleOutDir, stripperEnabledForBuild: true);
+
+                // 3a. VQ-BC1 (0.00 MB) — Phase 3 Unstripped Baseline (StripUnusedVariants = false, IPreprocessShaders OFF)
+                // Keeps project's normal GraphicsSettings so build finishes fast while still demonstrating
+                // exact 6,114 declared variants -> Phase 4 stripped reduction + real Shader AB & build time savings!
+                TexZeroShaderVariantStripper.Enabled = false;
+                AvatarRunMetrics vqUnstripped = CaptureAvatarVariant(
+                    prefab, "VQ-BC1 UNSTRIPPED", opt =>
+                    {
+                        opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                        opt.QualityPreset = TexZeroQualityPreset.Balanced;
+                        opt.DefaultMainTexMode = TexZeroMode.VqBc1Shader;
+                        opt.DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
+                        opt.RespectAnimatorGuards = true;
+                        opt.EnableActiveUvCrop = true;
+                        opt.StripUnusedShaderVariantsOnBuild = false;
+                    }, false, cacheDir, tempBundleAssetDir, tempBundleOutDir, stripperEnabledForBuild: false);
+
+                // 3b. VQ-BC1 (0.00 MB) — Phase 4 Stripped Default (skip_variants + IPreprocessShaders ON)
+                TexZeroShaderVariantStripper.Enabled = true;
+                AvatarRunMetrics vqMetrics = CaptureAvatarVariant(
+                    prefab, "VQ-BC1 (0MB)", opt =>
+                    {
+                        opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                        opt.QualityPreset = TexZeroQualityPreset.Balanced;
+                        opt.DefaultMainTexMode = TexZeroMode.VqBc1Shader;
+                        opt.DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
+                        opt.RespectAnimatorGuards = true;
+                        opt.EnableActiveUvCrop = true;
+                        opt.StripUnusedShaderVariantsOnBuild = true;
+                    }, false, cacheDir, tempBundleAssetDir, tempBundleOutDir, stripperEnabledForBuild: true);
+
+                var stripCompare = new StripCompareResult
                 {
-                    opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.PracticalAuto);
-                    opt.QualityPreset = TexZeroQualityPreset.Balanced;
-                    opt.DefaultMainTexMode = TexZeroMode.Auto;
-                    opt.DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
-                    opt.RespectAnimatorGuards = true;
-                    opt.EnableActiveUvCrop = true;
-                    opt.AllowBlockShadersInAuto = true;
-                }, cacheDir, tempBundleAssetDir, tempBundleOutDir);
-
-                // 3. High Compression (protects Face/Option _MainTex; bakes masks & normals on Hair/Body/Costume, 1-sample)
-                AvatarRunMetrics highCompMetrics = CaptureAvatarVariant(prefab, "HIGH COMPRESSION", opt =>
-                {
-                    opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.HighCompression);
-                    opt.QualityPreset = TexZeroQualityPreset.Balanced;
-                    opt.DefaultMainTexMode = TexZeroMode.Auto;
-                    opt.DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
-                    opt.RespectAnimatorGuards = true;
-                    opt.EnableActiveUvCrop = true;
-                    opt.AllowBlockShadersInAuto = true;
-                }, cacheDir, tempBundleAssetDir, tempBundleOutDir);
-
-                // 4. Extreme / True ZeroTex (0.00 MB / 0 Unique Textures — 1-sample low-ALU default)
-                AvatarRunMetrics extremeMetrics = CaptureAvatarVariant(prefab, "EXTREME ZEROTEX", opt =>
-                {
-                    opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
-                    opt.QualityPreset = TexZeroQualityPreset.Balanced;
-                    opt.DefaultMainTexMode = TexZeroMode.Auto;
-                    opt.DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
-                    opt.RespectAnimatorGuards = true;
-                    opt.EnableActiveUvCrop = true;
-                    opt.AllowBlockShadersInAuto = true;
-                }, cacheDir, tempBundleAssetDir, tempBundleOutDir);
-
-                // 5. Extreme ZeroTex (4-sample Bilinear) for direct 1-sample vs 4-sample GPU ALU & quality comparison
-                AvatarRunMetrics extremeBilinearMetrics = CaptureAvatarVariant(prefab, "EXTREME ZEROTEX BILINEAR", opt =>
-                {
-                    opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
-                    opt.QualityPreset = TexZeroQualityPreset.Balanced;
-                    opt.DefaultMainTexMode = TexZeroMode.Auto;
-                    opt.DefaultPaletteFilter = TexZeroPaletteFilterMode.Bilinear;
-                    opt.RespectAnimatorGuards = true;
-                    opt.EnableActiveUvCrop = true;
-                    opt.AllowBlockShadersInAuto = true;
-                }, cacheDir, tempBundleAssetDir, tempBundleOutDir);
-
-                // Compute 3D Render PSNR & SSIM against Original render
-                ComputeRenderQualityAgainst(origMetrics, practicalMetrics);
-                ComputeRenderQualityAgainst(origMetrics, highCompMetrics);
-                ComputeRenderQualityAgainst(origMetrics, extremeMetrics);
-                ComputeRenderQualityAgainst(origMetrics, extremeBilinearMetrics);
-
-                // Build 3-row x 4-col visual comparison PNG (384px cells for crystal-clear plaid/hair/eye inspection)
-                string[] rowLabels = { "FULL BODY", "UPPER/OUTFIT", "FACE CLOSEUP" };
-                string[] colLabels = { "ORIGINAL", "PRACTICAL AUTO", "HIGH COMPRESSION", "EXTREME ZEROTEX" };
-                var cells = new RgbaImage[3, 4]
-                {
-                    { origMetrics.FullBodyShot,  practicalMetrics.FullBodyShot,  highCompMetrics.FullBodyShot,  extremeMetrics.FullBodyShot },
-                    { origMetrics.UpperBodyShot, practicalMetrics.UpperBodyShot, highCompMetrics.UpperBodyShot, extremeMetrics.UpperBodyShot },
-                    { origMetrics.FaceShot,      practicalMetrics.FaceShot,      highCompMetrics.FaceShot,      extremeMetrics.FaceShot }
+                    UnstrippedDeclaredVariants = vqUnstripped.TotalDeclaredVariants,
+                    StrippedDeclaredVariants = vqMetrics.TotalDeclaredVariants,
+                    UnstrippedCompiledVariants = vqUnstripped.CompiledRemainingVariants,
+                    StrippedCompiledVariants = vqMetrics.CompiledRemainingVariants,
+                    UnstrippedShaderAbLz4 = vqUnstripped.TotalShaderAbLz4Bytes,
+                    UnstrippedShaderAbUnc = vqUnstripped.TotalShaderAbUncBytes,
+                    StrippedShaderAbLz4 = vqMetrics.TotalShaderAbLz4Bytes,
+                    StrippedShaderAbUnc = vqMetrics.TotalShaderAbUncBytes,
+                    UnstrippedAvatarAbLz4 = vqUnstripped.AvatarBundleLz4Bytes,
+                    StrippedAvatarAbLz4 = vqMetrics.AvatarBundleLz4Bytes,
+                    UnstrippedBuildSec = vqUnstripped.BundleBuildSeconds,
+                    StrippedBuildSec = vqMetrics.BundleBuildSeconds
                 };
+
+                // 4. BlockDCT (GPU-JPEG, 0.00 MB) — 512px 1bpp
+                AvatarRunMetrics dctMetrics = CaptureAvatarVariant(
+                    prefab, "BLOCKDCT (0MB)", opt =>
+                    {
+                        opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                        opt.QualityPreset = TexZeroQualityPreset.Balanced;
+                        opt.DefaultMainTexMode = TexZeroMode.BlockDctShader;
+                        opt.DefaultDctPreset = TexZeroDctPreset.Dct512_1bpp;
+                        opt.DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto; // Continuous 17-entry LUT
+                        opt.RespectAnimatorGuards = true;
+                        opt.EnableActiveUvCrop = true;
+                        opt.StripUnusedShaderVariantsOnBuild = true;
+                    }, false, cacheDir, tempBundleAssetDir, tempBundleOutDir, stripperEnabledForBuild: true);
+
+                // 5. VectorSDF (SVG-style Hybrid, 0.00 MB)
+                AvatarRunMetrics vecMetrics = CaptureAvatarVariant(
+                    prefab, "VECTORSDF (0MB)", opt =>
+                    {
+                        opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                        opt.QualityPreset = TexZeroQualityPreset.Balanced;
+                        opt.DefaultMainTexMode = TexZeroMode.VectorSdfShader;
+                        opt.DefaultVectorSdfMode = TexZeroVectorSdfMode.SmoothBaseHybrid;
+                        opt.DefaultVectorSdfPaletteColors = 20;
+                        opt.RespectAnimatorGuards = true;
+                        opt.EnableActiveUvCrop = true;
+                        opt.StripUnusedShaderVariantsOnBuild = true;
+                    }, false, cacheDir, tempBundleAssetDir, tempBundleOutDir, stripperEnabledForBuild: true);
+
+                // 6. High Compression (Face Protected)
+                AvatarRunMetrics highCompMetrics = CaptureAvatarVariant(
+                    prefab, "HIGH COMP (FACE)", opt =>
+                    {
+                        opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.HighCompression);
+                        opt.QualityPreset = TexZeroQualityPreset.Balanced;
+                        opt.DefaultMainTexMode = TexZeroMode.Auto;
+                        opt.DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
+                        opt.RespectAnimatorGuards = true;
+                        opt.EnableActiveUvCrop = true;
+                        opt.StripUnusedShaderVariantsOnBuild = true;
+                    }, false, cacheDir, tempBundleAssetDir, tempBundleOutDir, stripperEnabledForBuild: true);
+
+                ComputeRenderQualityAgainst(origMetrics, tex512Metrics);
+                ComputeRenderQualityAgainst(origMetrics, vqMetrics);
+                ComputeRenderQualityAgainst(origMetrics, dctMetrics);
+                ComputeRenderQualityAgainst(origMetrics, vecMetrics);
+                ComputeRenderQualityAgainst(origMetrics, highCompMetrics);
+
+                // Build 3-row x 6-col visual comparison PNG
+                string[] rowLabels = { "FULL BODY", "UPPER/OUTFIT", "FACE CLOSEUP" };
+                string[] colLabels = { "ORIGINAL", "TEX2D 512PX", "VQ-BC1 (0MB)", "BLOCKDCT (0MB)", "VECTORSDF (0MB)", "HIGH COMP" };
+                var all = new[] { origMetrics, tex512Metrics, vqMetrics, dctMetrics, vecMetrics, highCompMetrics };
+                var cells = new RgbaImage[3, 6];
+                var subs = new string[3, 6];
 
                 double origMb = VramEstimator.BytesToMegabytes(origMetrics.UniqueTextureBytes);
-                double pracMb = VramEstimator.BytesToMegabytes(practicalMetrics.UniqueTextureBytes);
-                double highMb = VramEstimator.BytesToMegabytes(highCompMetrics.UniqueTextureBytes);
-                double extMb = VramEstimator.BytesToMegabytes(extremeMetrics.UniqueTextureBytes);
-                double pracPct = origMb > 0 ? 100.0 * (origMb - pracMb) / origMb : 0.0;
-                double highPct = origMb > 0 ? 100.0 * (origMb - highMb) / origMb : 0.0;
-                double extPct = origMb > 0 ? 100.0 * (origMb - extMb) / origMb : 0.0;
-
-                var subs = new string[3, 4]
+                for (int c = 0; c < 6; c++)
                 {
-                    {
-                        $"{origMb:F2}MB {origMetrics.UniqueTextureCount}TEX",
-                        $"{pracMb:F2}MB -{pracPct:F0}% {practicalMetrics.FullPsnrDb:F1}DB",
-                        $"{highMb:F2}MB -{highPct:F0}% {highCompMetrics.FullPsnrDb:F1}DB",
-                        $"{extMb:F2}MB -{extPct:F0}% {extremeMetrics.FullPsnrDb:F1}DB"
-                    },
-                    {
-                        $"AB:{VramEstimator.BytesToMegabytes(origMetrics.AvatarBundleLz4Bytes):F1}MB LZ4",
-                        $"UP {practicalMetrics.UpperPsnrDb:F1}DB SSIM {practicalMetrics.UpperSsim:F3}",
-                        $"UP {highCompMetrics.UpperPsnrDb:F1}DB SSIM {highCompMetrics.UpperSsim:F3}",
-                        $"UP {extremeMetrics.UpperPsnrDb:F1}DB SSIM {extremeMetrics.UpperSsim:F3}"
-                    },
-                    {
-                        $"BS:{origMetrics.TotalBlendShapes} {origMetrics.ActiveTriangles}T",
-                        $"FACE {practicalMetrics.FacePsnrDb:F1}DB {practicalMetrics.UniqueTextureCount}TEX",
-                        $"FACE {highCompMetrics.FacePsnrDb:F1}DB {highCompMetrics.UniqueTextureCount}TEX",
-                        $"FACE {extremeMetrics.FacePsnrDb:F1}DB {extremeMetrics.UniqueTextureCount}TEX"
-                    }
-                };
+                    AvatarRunMetrics m = all[c];
+                    cells[0, c] = m.FullBodyShot;
+                    cells[1, c] = m.UpperBodyShot;
+                    cells[2, c] = m.FaceShot;
 
-                RgbaImage sheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, cells, subs, cellSize: 384);
+                    double mb = VramEstimator.BytesToMegabytes(m.UniqueTextureBytes);
+                    double pct = origMb > 0 ? 100.0 * (origMb - mb) / origMb : 0.0;
+                    if (c == 0)
+                    {
+                        subs[0, c] = $"{mb:F2}MB {m.UniqueTextureCount}TEX";
+                        subs[1, c] = $"AB:{VramEstimator.BytesToMegabytes(m.AvatarBundleLz4Bytes):F1}MB LZ4";
+                        subs[2, c] = $"{m.AvgGpuFrameMs:F2}MS ORIG";
+                    }
+                    else
+                    {
+                        subs[0, c] = $"{mb:F2}MB -{pct:F0}% {m.FullPsnrDb:F1}DB";
+                        subs[1, c] = $"UP {m.UpperPsnrDb:F1}DB {m.UpperSsim:F3}";
+                        subs[2, c] = $"FACE {m.FacePsnrDb:F1}DB {m.AvgGpuFrameMs:F2}MS";
+                    }
+                }
+
+                RgbaImage sheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, cells, subs, cellSize: 320);
                 string imgDir = Path.GetDirectoryName(comparisonImageOutPath);
                 if (!string.IsNullOrEmpty(imgDir)) Directory.CreateDirectory(imgDir);
                 SimplePngWriter.SavePng(comparisonImageOutPath, sheet);
-                Debug.Log("[TexZero MANUKA Phase 3] Saved 4-preset 3D comparison PNG: " + comparisonImageOutPath);
+                Debug.Log("[TexZero MANUKA Phase 4] Saved 6-mode 3D comparison PNG: " + comparisonImageOutPath);
 
-                // Write comprehensive Phase 3 Markdown report
-                string md = BuildPhase3MarkdownReport(
-                    comparisonImageOutPath, origMetrics, practicalMetrics, highCompMetrics, extremeMetrics, extremeBilinearMetrics);
+                string md = BuildPhase4MarkdownReport(
+                    comparisonImageOutPath, origMetrics, tex512Metrics, vqMetrics, dctMetrics, vecMetrics, highCompMetrics, stripCompare);
                 string repDir = Path.GetDirectoryName(reportOutPath);
                 if (!string.IsNullOrEmpty(repDir)) Directory.CreateDirectory(repDir);
                 File.WriteAllText(reportOutPath, md, new UTF8Encoding(false));
-                Debug.Log("[TexZero MANUKA Phase 3] Saved report: " + reportOutPath);
+                Debug.Log("[TexZero MANUKA Phase 4] Saved report: " + reportOutPath);
             }
             finally
             {
+                TexZeroShaderVariantStripper.Enabled = prevStripEnabled;
                 UnityEngine.Object.DestroyImmediate(lightGo);
                 UnityEngine.Object.DestroyImmediate(fillGo);
                 if (AssetDatabase.IsValidFolder(cacheDir)) AssetDatabase.DeleteAsset(cacheDir);
@@ -231,78 +296,114 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
-        private static string BuildPhase3MarkdownReport(
+        private static string BuildPhase4MarkdownReport(
             string comparisonImageOutPath,
             AvatarRunMetrics orig,
-            AvatarRunMetrics prac,
+            AvatarRunMetrics tex512,
+            AvatarRunMetrics vq,
+            AvatarRunMetrics dct,
+            AvatarRunMetrics vec,
             AvatarRunMetrics high,
-            AvatarRunMetrics ext,
-            AvatarRunMetrics extBilin)
+            StripCompareResult stripCompare)
         {
             double origMb = VramEstimator.BytesToMegabytes(orig.UniqueTextureBytes);
 
             var sb = new StringBuilder();
-            sb.AppendLine("# TexZero NDMF Phase 3 Real-Avatar Report (MANUKA — High-Fidelity BC1/VQ-BC1 + Secondary Integration + VRAM/ALU/AssetBundle)");
+            sb.AppendLine("# TexZero NDMF Phase 4 Real-Avatar Report (MANUKA — Multi-Mode Switch + BlockDCT + VectorSDF + Variant Stripping)");
             sb.AppendLine();
             sb.AppendLine($"- Unity Version: `{Application.unityVersion}` | Color Space: `{QualitySettings.activeColorSpace}` | GPU: `{SystemInfo.graphicsDeviceName}`");
             sb.AppendLine("- Target Avatar: `MANUKA_lilToon.prefab` (verified locally in `TexZero-Review`, third-party assets strictly excluded from git)");
-            sb.AppendLine($"- 4-Preset 3D Visual Comparison Sheet (local only): `{comparisonImageOutPath}`");
+            sb.AppendLine($"- 6-Mode 3D Visual Comparison Sheet (local only): `{comparisonImageOutPath}`");
             sb.AppendLine();
 
-            sb.AppendLine("## 1. Avatar-Wide VRAM, AssetBundle, Shader Variants & GPU Render Time Summary");
-            sb.AppendLine("| Preset | Unique VRAM (MB) | VRAM Reduction | Unique Tex | Avatar AB (LZ4) | Avatar AB (Uncomp.) | Shader Variants | Avg GPU Frame (1024px) | Triangles (Delta) | BlendShapes | Shader Compile |");
-            sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
-            AppendSummaryRow(sb, "**Original**", orig, origMb, orig.ActiveTriangles);
-            AppendSummaryRow(sb, "**Practical Auto (1-sample)**", prac, origMb, orig.ActiveTriangles);
-            AppendSummaryRow(sb, "**High Compression (1-sample)**", high, origMb, orig.ActiveTriangles);
-            AppendSummaryRow(sb, "**Extreme / True ZeroTex (1-sample)**", ext, origMb, orig.ActiveTriangles);
-            AppendSummaryRow(sb, "_Extreme ZeroTex (4-sample Bilinear)_", extBilin, origMb, orig.ActiveTriangles);
+            sb.AppendLine("## 1. Avatar-Wide VRAM, AssetBundle, Shader AB, Variants & GPU Render Time Summary");
+            sb.AppendLine("| Mode / Preset | Unique VRAM (MB) | VRAM Reduction | Unique Tex | Avatar AB (LZ4) | Avatar AB (Uncomp.) | Shader AB Total (LZ4 / Unc.) | Shader Variants (Post-Strip) | Avg GPU Frame (1024px) | Shader Compile |");
+            sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
+            AppendSummaryRow(sb, "**Original (2048/1024px)**", orig, origMb);
+            AppendSummaryRow(sb, "**Tex2D MaxSize=512 (Baseline)**", tex512, origMb);
+            AppendSummaryRow(sb, "**VQ-BC1 (0 MB)**", vq, origMb);
+            AppendSummaryRow(sb, "**BlockDCT / GPU-JPEG (0 MB)**", dct, origMb);
+            AppendSummaryRow(sb, "**VectorSDF / SVG風 (0 MB)**", vec, origMb);
+            AppendSummaryRow(sb, "**High Compression (顔保護)**", high, origMb);
             sb.AppendLine();
 
-            sb.AppendLine("## 2. Real 3D GPU Render Fidelity & 1-Sample vs 4-Sample Bilinear Comparison");
-            sb.AppendLine("| Preset | Filter | Avg GPU Frame (ms) | Full Body PSNR / SSIM | Upper / Outfit PSNR / SSIM | Face Closeup PSNR / SSIM |");
-            sb.AppendLine("| :--- | :--- | ---: | ---: | ---: | ---: |");
-            sb.AppendLine($"| **Original** | Texture2D | {orig.AvgGpuFrameMs:F3} ms | Reference | Reference | Reference |");
-            sb.AppendLine($"| **Practical Auto** | 1-sample (Low ALU) | {prac.AvgGpuFrameMs:F3} ms | {prac.FullPsnrDb:F2} dB / {prac.FullSsim:F4} | {prac.UpperPsnrDb:F2} dB / {prac.UpperSsim:F4} | {prac.FacePsnrDb:F2} dB / {prac.FaceSsim:F4} |");
-            sb.AppendLine($"| **High Compression** | 1-sample (Low ALU) | {high.AvgGpuFrameMs:F3} ms | {high.FullPsnrDb:F2} dB / {high.FullSsim:F4} | {high.UpperPsnrDb:F2} dB / {high.UpperSsim:F4} | {high.FacePsnrDb:F2} dB / {high.FaceSsim:F4} |");
-            sb.AppendLine($"| **Extreme / True ZeroTex** | 1-sample (Low ALU) | {ext.AvgGpuFrameMs:F3} ms | {ext.FullPsnrDb:F2} dB / {ext.FullSsim:F4} | {ext.UpperPsnrDb:F2} dB / {ext.UpperSsim:F4} | {ext.FacePsnrDb:F2} dB / {ext.FaceSsim:F4} |");
-            sb.AppendLine($"| _Extreme ZeroTex_ | 4-sample Bilinear | {extBilin.AvgGpuFrameMs:F3} ms | {extBilin.FullPsnrDb:F2} dB / {extBilin.FullSsim:F4} | {extBilin.UpperPsnrDb:F2} dB / {extBilin.UpperSsim:F4} | {extBilin.FacePsnrDb:F2} dB / {extBilin.FaceSsim:F4} |");
+            sb.AppendLine("## 2. Real 3D GPU Render Fidelity (PSNR / SSIM vs Original 2048/1024px Render)");
+            sb.AppendLine("| Mode / Preset | Unique VRAM | Avg GPU Frame (ms) | Full Body PSNR / SSIM | Upper / Outfit PSNR / SSIM | Face Closeup PSNR / SSIM |");
+            sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: |");
+            sb.AppendLine($"| **Original** | {origMb:F2} MB | {orig.AvgGpuFrameMs:F3} ms | Reference | Reference | Reference |");
+            AppendQualityRow(sb, "**Tex2D MaxSize=512 (Baseline)**", tex512);
+            AppendQualityRow(sb, "**VQ-BC1 (0 MB)**", vq);
+            AppendQualityRow(sb, "**BlockDCT / GPU-JPEG (0 MB)**", dct);
+            AppendQualityRow(sb, "**VectorSDF / SVG風 (0 MB)**", vec);
+            AppendQualityRow(sb, "**High Compression (顔保護)**", high);
             sb.AppendLine();
 
-            sb.AppendLine("## 3. Pre-Baked Shader Size & Variant Breakdown (Dead `LIL_FEATURE_*` Pruned + Opaque ShadowCaster Excluded)");
-            sb.AppendLine("> Every pre-baked SM 5.0 shader prunes unused `LIL_FEATURE_*` defines per material, compiles 1-sample natively (`TZ_STATIC_1SAMPLE`), and excludes `_TZ_Blob` from Opaque `SHADOW_CASTER` via Unity predefined pass guards (`#if defined(UNITY_PASS_FORWARDBASE) || ...`).");
-            sb.AppendLine();
-            AppendShaderSizeTable(sb, "Practical Auto (1-sample)", prac);
-            AppendShaderSizeTable(sb, "High Compression (1-sample)", high);
-            AppendShaderSizeTable(sb, "Extreme / True ZeroTex (1-sample)", ext);
-
-            AppendMaterialBreakdown(sb, "4. Per-Material Breakdown — Practical Auto", prac);
-            AppendMaterialBreakdown(sb, "5. Per-Material Breakdown — High Compression", high);
-            AppendMaterialBreakdown(sb, "6. Per-Material Breakdown — Extreme / True ZeroTex", ext);
-
-            sb.AppendLine("## 7. Animator Guard & Remaining Unique Textures");
-            if (ext.BuildReport != null)
+            if (stripCompare != null)
             {
-                sb.AppendLine($"- **FX Animator Guard Scan**: Scanned `{ext.BuildReport.ScannedAnimatorControllers}` controller(s) / `{ext.BuildReport.ScannedAnimationClips}` clip(s) on MANUKA (`{ext.BuildReport.GuardedMaterials}` material(s) had material-swap/property curves).");
+                double declPct = stripCompare.UnstrippedDeclaredVariants > 0
+                    ? 100.0 * (stripCompare.UnstrippedDeclaredVariants - stripCompare.StrippedDeclaredVariants) / stripCompare.UnstrippedDeclaredVariants : 0.0;
+                double compPct = stripCompare.UnstrippedCompiledVariants > 0
+                    ? 100.0 * (stripCompare.UnstrippedCompiledVariants - stripCompare.StrippedCompiledVariants) / stripCompare.UnstrippedCompiledVariants : 0.0;
+                double lz4Pct = stripCompare.UnstrippedShaderAbLz4 > 0
+                    ? 100.0 * (stripCompare.UnstrippedShaderAbLz4 - stripCompare.StrippedShaderAbLz4) / stripCompare.UnstrippedShaderAbLz4 : 0.0;
+                double uncPct = stripCompare.UnstrippedShaderAbUnc > 0
+                    ? 100.0 * (stripCompare.UnstrippedShaderAbUnc - stripCompare.StrippedShaderAbUnc) / stripCompare.UnstrippedShaderAbUnc : 0.0;
+                double timePct = stripCompare.UnstrippedBuildSec > 0
+                    ? 100.0 * (stripCompare.UnstrippedBuildSec - stripCompare.StrippedBuildSec) / stripCompare.UnstrippedBuildSec : 0.0;
+
+                sb.AppendLine("## 3. Build-Time Shader Variant Stripping (`IPreprocessShaders` + `skip_variants`) — Before vs After (VQ-BC1 5 Shaders)");
+                sb.AppendLine("> Strips unused VRChat-avatar keywords (`LIGHTMAP_ON`, `DIRLIGHTMAP_COMBINED`, `DYNAMICLIGHTMAP_ON`, `LIGHTMAP_SHADOW_MIXING`, `SHADOWS_SHADOWMASK`, `FOG_LINEAR/EXP/EXP2`, `INSTANCING_ON`, `PROCEDURAL_INSTANCING_ON`, `EDITOR_VISUALIZATION`, `PassType.Meta`) while preserving ALL real-time VRChat world lighting & shadow keywords (`DIRECTIONAL`, `VERTEXLIGHT_ON`, `SHADOWS_SCREEN`, `POINT`, `SPOT`, `LIGHTPROBE_SH`, `POINT_COOKIE`, `DIRECTIONAL_COOKIE`, `SHADOWS_DEPTH`, `SHADOWS_CUBE`).");
+                sb.AppendLine();
+                sb.AppendLine("| Metric | Stripper OFF (Phase 3 Baseline) | Stripper ON (Phase 4 Default) | Improvement |");
+                sb.AppendLine("| :--- | ---: | ---: | ---: |");
+                sb.AppendLine($"| **Declared Shader Variants (`ShaderUtil`, 5 Shaders)** | {stripCompare.UnstrippedDeclaredVariants:N0} | **{stripCompare.StrippedDeclaredVariants:N0}** | **-{stripCompare.UnstrippedDeclaredVariants - stripCompare.StrippedDeclaredVariants:N0} (-{declPct:F1}%)** |");
+                sb.AppendLine($"| **Compiled Shader Programs (`IPreprocessShaders`, 5 Shaders)** | {stripCompare.UnstrippedCompiledVariants:N0} | **{stripCompare.StrippedCompiledVariants:N0}** | **-{stripCompare.UnstrippedCompiledVariants - stripCompare.StrippedCompiledVariants:N0} (-{compPct:F1}%)** |");
+                sb.AppendLine($"| **Shader AB Total (LZ4)** | {VramEstimator.BytesToKilobytes(stripCompare.UnstrippedShaderAbLz4):F1} KB | **{VramEstimator.BytesToKilobytes(stripCompare.StrippedShaderAbLz4):F1} KB** | **-{lz4Pct:F1}%** |");
+                sb.AppendLine($"| **Shader AB Total (Uncompressed)** | {VramEstimator.BytesToKilobytes(stripCompare.UnstrippedShaderAbUnc):F1} KB | **{VramEstimator.BytesToKilobytes(stripCompare.StrippedShaderAbUnc):F1} KB** | **-{uncPct:F1}%** |");
+                sb.AppendLine($"| **Avatar AB (LZ4)** | {VramEstimator.BytesToMegabytes(stripCompare.UnstrippedAvatarAbLz4):F2} MB | **{VramEstimator.BytesToMegabytes(stripCompare.StrippedAvatarAbLz4):F2} MB** | -{VramEstimator.BytesToKilobytes(stripCompare.UnstrippedAvatarAbLz4 - stripCompare.StrippedAvatarAbLz4):F1} KB |");
+                sb.AppendLine($"| **AssetBundle Build Time** | {stripCompare.UnstrippedBuildSec:F2} s | **{stripCompare.StrippedBuildSec:F2} s** | **-{timePct:F1}%** |");
+                sb.AppendLine();
             }
-            sb.AppendLine("- **Practical Auto remaining**: " + (prac.RemainingTextures.Count > 0 ? string.Join(", ", prac.RemainingTextures) : "None (0 textures)"));
-            sb.AppendLine("- **High Compression remaining**: " + (high.RemainingTextures.Count > 0 ? string.Join(", ", high.RemainingTextures) : "None (0 textures)"));
-            sb.AppendLine("- **Extreme / True ZeroTex remaining**: " + (ext.RemainingTextures.Count > 0 ? string.Join(", ", ext.RemainingTextures) : "**None — 0 Unique Textures (0.00 MB VRAM!)**"));
+
+            sb.AppendLine("## 4. Per-Mode Pre-Baked Shader Breakdown (Post-Strip)");
+            AppendShaderSizeTable(sb, "VQ-BC1 (0 MB)", vq);
+            AppendShaderSizeTable(sb, "BlockDCT / GPU-JPEG (0 MB)", dct);
+            AppendShaderSizeTable(sb, "VectorSDF / SVG風 (0 MB)", vec);
+            AppendShaderSizeTable(sb, "High Compression (顔保護)", high);
+
+            sb.AppendLine("## 5. Remaining Unique Textures Verification");
+            sb.AppendLine($"- **Tex2D MaxSize=512 remaining**: {tex512.UniqueTextureCount} textures ({VramEstimator.BytesToMegabytes(tex512.UniqueTextureBytes):F2} MB)");
+            sb.AppendLine($"- **VQ-BC1 (0 MB) remaining**: {(vq.RemainingTextures.Count == 0 ? "**None — 0 Unique Textures (0.00 MB VRAM!)**" : string.Join(", ", vq.RemainingTextures))}");
+            sb.AppendLine($"- **BlockDCT (0 MB) remaining**: {(dct.RemainingTextures.Count == 0 ? "**None — 0 Unique Textures (0.00 MB VRAM!)**" : string.Join(", ", dct.RemainingTextures))}");
+            sb.AppendLine($"- **VectorSDF (0 MB) remaining**: {(vec.RemainingTextures.Count == 0 ? "**None — 0 Unique Textures (0.00 MB VRAM!)**" : string.Join(", ", vec.RemainingTextures))}");
+            sb.AppendLine($"- **High Compression remaining**: {(high.RemainingTextures.Count > 0 ? string.Join(", ", high.RemainingTextures) : "None")}");
             sb.AppendLine();
 
             return sb.ToString();
         }
 
-        private static void AppendSummaryRow(StringBuilder sb, string name, AvatarRunMetrics m, double origMb, int origTris)
+        private static void AppendSummaryRow(StringBuilder sb, string name, AvatarRunMetrics m, double origMb)
         {
             double mb = VramEstimator.BytesToMegabytes(m.UniqueTextureBytes);
-            string red = m.BuildReport == null ? "—" : $"-{(origMb - mb):F2} MB (-{(origMb > 0 ? 100.0 * (origMb - mb) / origMb : 0.0):F1}%)";
+            string red = m.Label == "ORIGINAL" ? "—" : $"-{(origMb - mb):F2} MB (-{(origMb > 0 ? 100.0 * (origMb - mb) / origMb : 0.0):F1}%)";
+            string shaderAbStr = m.ShaderSizes.Count > 0
+                ? $"{VramEstimator.BytesToKilobytes(m.TotalShaderAbLz4Bytes):F1} / {VramEstimator.BytesToKilobytes(m.TotalShaderAbUncBytes):F1} KB"
+                : "—";
+            string varStr = m.CompiledRemainingVariants > 0
+                ? $"{m.CompiledRemainingVariants:N0} (decl {m.TotalDeclaredVariants:N0})"
+                : $"{m.TotalDeclaredVariants:N0}";
             sb.AppendLine(
                 $"| {name} | **{mb:F2} MB** | {red} | {m.UniqueTextureCount} | " +
-                $"{VramEstimator.BytesToMegabytes(m.AvatarBundleLz4Bytes):F2} MB ({VramEstimator.BytesToKilobytes(m.AvatarBundleLz4Bytes):F0} KB) | " +
-                $"{VramEstimator.BytesToMegabytes(m.AvatarBundleUncompressedBytes):F2} MB ({VramEstimator.BytesToKilobytes(m.AvatarBundleUncompressedBytes):F0} KB) | " +
-                $"{m.TotalShaderVariants:N0} | {m.AvgGpuFrameMs:F3} ms | " +
-                $"{m.ActiveTriangles:N0} (+{m.ActiveTriangles - origTris:N0}) | {m.TotalBlendShapes} | {m.ShaderErrors} err / {m.ShaderWarnings} warn |");
+                $"{VramEstimator.BytesToMegabytes(m.AvatarBundleLz4Bytes):F2} MB | " +
+                $"{VramEstimator.BytesToMegabytes(m.AvatarBundleUncompressedBytes):F2} MB | " +
+                $"{shaderAbStr} | {varStr} | {m.AvgGpuFrameMs:F3} ms | {m.ShaderErrors} err / {m.ShaderWarnings} warn |");
+        }
+
+        private static void AppendQualityRow(StringBuilder sb, string name, AvatarRunMetrics m)
+        {
+            sb.AppendLine(
+                $"| {name} | {VramEstimator.BytesToMegabytes(m.UniqueTextureBytes):F2} MB | {m.AvgGpuFrameMs:F3} ms | " +
+                $"{m.FullPsnrDb:F2} dB / {m.FullSsim:F4} | {m.UpperPsnrDb:F2} dB / {m.UpperSsim:F4} | {m.FacePsnrDb:F2} dB / {m.FaceSsim:F4} |");
         }
 
         private static void AppendShaderSizeTable(StringBuilder sb, string label, AvatarRunMetrics m)
@@ -313,49 +414,29 @@ namespace KitWorks.TexZero.Tests
                 sb.AppendLine("_No pre-baked shaders used._\n");
                 return;
             }
-            sb.AppendLine("| Material | Shader | Baked Content | Variants | `.shader` Source | `_TZ_Blob` Const | Shader AB (LZ4) | Shader AB (Uncomp.) | Compile |");
-            sb.AppendLine("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |");
-            long sumSrc = 0, sumBlob = 0, sumLz4 = 0, sumUnc = 0;
-            ulong sumVar = 0;
+            sb.AppendLine("| Material | Baked Content | Variants (In -> Post-Strip) | `_TZ_Blob` Const | Shader AB (LZ4) | Shader AB (Uncomp.) | Compile |");
+            sb.AppendLine("| :--- | :--- | ---: | ---: | ---: | ---: | :--- |");
+            long sumBlob = 0, sumLz4 = 0, sumUnc = 0;
+            int sumIn = 0, sumRem = 0;
             foreach (ShaderSizeEntry s in m.ShaderSizes)
             {
-                sumSrc += s.SourceBytes;
                 sumBlob += s.BlobConstantBytes;
                 sumLz4 += s.BundleLz4Bytes;
                 sumUnc += s.BundleUncompressedBytes;
-                sumVar += s.VariantCount;
+                sumIn += s.CompiledInputVariants;
+                sumRem += s.CompiledRemainingVariants;
                 sb.AppendLine(
-                    $"| `{s.MaterialName}` | `{s.ShaderName}` | {s.EncodingSummary} | {s.VariantCount:N0} | " +
-                    $"{VramEstimator.BytesToKilobytes(s.SourceBytes):F1} KB | " +
+                    $"| `{s.MaterialName}` | {s.EncodingSummary} | {s.CompiledInputVariants:N0} -> **{s.CompiledRemainingVariants:N0}** | " +
                     $"{VramEstimator.BytesToKilobytes(s.BlobConstantBytes):F1} KB | " +
                     $"{VramEstimator.BytesToKilobytes(s.BundleLz4Bytes):F1} KB | " +
                     $"{VramEstimator.BytesToKilobytes(s.BundleUncompressedBytes):F1} KB | " +
                     $"{s.Errors} err / {s.Warnings} warn |");
             }
             sb.AppendLine(
-                $"| **Total ({m.ShaderSizes.Count} shaders)** | — | — | **{sumVar:N0}** | **{VramEstimator.BytesToKilobytes(sumSrc):F1} KB** | " +
+                $"| **Total ({m.ShaderSizes.Count} shaders)** | — | **{sumIn:N0} -> {sumRem:N0}** | " +
                 $"**{VramEstimator.BytesToKilobytes(sumBlob):F1} KB** | " +
                 $"**{VramEstimator.BytesToKilobytes(sumLz4):F1} KB** | " +
                 $"**{VramEstimator.BytesToKilobytes(sumUnc):F1} KB** | — |");
-            sb.AppendLine();
-        }
-
-        private static void AppendMaterialBreakdown(StringBuilder sb, string heading, AvatarRunMetrics m)
-        {
-            sb.AppendLine("## " + heading);
-            sb.AppendLine("| Material | Applied Mode | Baked Sec | Fold/Strip Sec | ActiveUV | VRAM Before -> After | Saved (MB) | Notes |");
-            sb.AppendLine("| :--- | :--- | ---: | ---: | :---: | :--- | ---: | :--- |");
-            if (m.BuildReport != null)
-            {
-                foreach (TexZeroMaterialReportEntry e in m.BuildReport.Entries)
-                {
-                    double beforeMb = VramEstimator.BytesToMegabytes(e.OriginalTextureBytes);
-                    double afterMb = VramEstimator.BytesToMegabytes(e.FinalTextureBytes);
-                    sb.AppendLine(
-                        $"| `{e.MaterialName}` | `{e.AppliedMode}` | {e.BakedSecondarySlots} | {e.FoldedSecondarySlots + e.ReducedOrStrippedSecondarySlots} | " +
-                        $"{(e.UsedActiveUvCrop ? "YES" : "No")} | {beforeMb:F2} MB -> {afterMb:F2} MB | {(beforeMb - afterMb):F2} | {e.Note} |");
-                }
-            }
             sb.AppendLine();
         }
 
@@ -376,12 +457,14 @@ namespace KitWorks.TexZero.Tests
             GameObject prefab,
             string label,
             Action<TexZeroAvatarOptimizer> configureOptimizer,
+            bool downscaleTexturesTo512,
             string cacheDir,
             string tempBundleAssetDir,
-            string tempBundleOutDir)
+            string tempBundleOutDir,
+            bool stripperEnabledForBuild)
         {
             GameObject instance = UnityEngine.Object.Instantiate(prefab);
-            instance.name = "MANUKA_" + label.Replace(" ", "_");
+            instance.name = "MANUKA_" + label.Replace(" ", "_").Replace("(", "").Replace(")", "");
             instance.transform.position = Vector3.zero;
             instance.transform.rotation = Quaternion.identity;
 
@@ -392,7 +475,11 @@ namespace KitWorks.TexZero.Tests
                 TexZeroBuildReport report = null;
                 TexZeroBakedShaderCache usedCache = null;
 
-                if (configureOptimizer != null)
+                if (downscaleTexturesTo512)
+                {
+                    ApplyTemporaryTex2DMaxSize512(instance, tempBundleAssetDir + "/tex512_baseline");
+                }
+                else if (configureOptimizer != null)
                 {
                     var opt = instance.AddComponent<TexZeroAvatarOptimizer>();
                     opt.PreBakeOutputFolder = cacheDir;
@@ -400,7 +487,7 @@ namespace KitWorks.TexZero.Tests
 
                     int bakedCount = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
                     usedCache = opt.BakedShaderCache;
-                    Debug.Log($"[TexZero MANUKA - {label}] Pre-baked {bakedCount} shader(s).");
+                    Debug.Log($"[TexZero MANUKA Phase 4 - {label}] Pre-baked {bakedCount} shader(s).");
 
                     AvatarProcessor.ProcessAvatar(instance);
                     report = TexZeroPlugin.LastBuildReport;
@@ -417,19 +504,27 @@ namespace KitWorks.TexZero.Tests
                 RgbaImage upperShot = RenderAvatarCamera(new Vector3(c.x, minY + h * 0.68f, c.z + h * 0.72f), new Vector3(c.x, minY + h * 0.66f, c.z), 28f, 384);
                 RgbaImage faceShot = RenderAvatarCamera(new Vector3(c.x, maxY - h * 0.14f, c.z + h * 0.36f), new Vector3(c.x, maxY - h * 0.14f, c.z), 26f, 384);
 
-                // Benchmark real GPU frame time (N=120 frames at 1024x1024 after warmup + GPU sync)
                 double avgGpuMs = MeasureGpuRenderFrameTimeMs(
                     new Vector3(c.x, minY + h * 0.68f, c.z + h * 0.72f),
                     new Vector3(c.x, minY + h * 0.66f, c.z),
-                    28f, 1024, warmupFrames: 12, sampleFrames: 120);
+                    28f, 1024, warmupFrames: 10, sampleFrames: 90);
 
                 long uniqueBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(instance, out int uniqueCount);
-                CollectShaderMessagesAndTextures(instance, out int errs, out int warns, out ulong totalVariants, out List<string> remainingTexList);
+                CollectShaderMessagesAndTextures(instance, out int errs, out int warns, out ulong totalDeclaredVars, out List<string> remainingTexList);
 
-                // Measure real AssetBundle sizes (LZ4 + Uncompressed) for the full avatar AND per-baked shader!
+                TexZeroShaderVariantStripper.Enabled = stripperEnabledForBuild;
                 MeasureAssetBundles(
                     instance, label, usedCache, tempBundleAssetDir, tempBundleOutDir,
-                    out long abLz4, out long abUncomp, out List<ShaderSizeEntry> shaderSizes);
+                    out long abLz4, out long abUncomp, out List<ShaderSizeEntry> shaderSizes, out double buildSec);
+
+                long totShaderLz4 = 0, totShaderUnc = 0;
+                int totRem = 0;
+                foreach (var s in shaderSizes)
+                {
+                    totShaderLz4 += s.BundleLz4Bytes;
+                    totShaderUnc += s.BundleUncompressedBytes;
+                    totRem += s.CompiledRemainingVariants;
+                }
 
                 return new AvatarRunMetrics
                 {
@@ -440,10 +535,14 @@ namespace KitWorks.TexZero.Tests
                     TotalBlendShapes = totalBlendShapes,
                     ShaderErrors = errs,
                     ShaderWarnings = warns,
-                    TotalShaderVariants = totalVariants,
+                    TotalDeclaredVariants = totalDeclaredVars,
+                    CompiledRemainingVariants = totRem,
+                    TotalShaderAbLz4Bytes = totShaderLz4,
+                    TotalShaderAbUncBytes = totShaderUnc,
                     AvgGpuFrameMs = avgGpuMs,
                     AvatarBundleLz4Bytes = abLz4,
                     AvatarBundleUncompressedBytes = abUncomp,
+                    BundleBuildSeconds = buildSec,
                     BuildReport = report,
                     FullBodyShot = fullShot,
                     UpperBodyShot = upperShot,
@@ -458,6 +557,81 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
+        /// <summary>
+        /// Builds a non-destructive standard VRChat "MaxSize=512" Texture2D downscale baseline inside tempAssetDir,
+        /// preserving original sRGB/Normal/Alpha settings and BC7 compression so VRAM, AssetBundle, and 3D render
+        /// fidelity are 100% real-measured without touching source MANUKA assets!
+        /// </summary>
+        private static void ApplyTemporaryTex2DMaxSize512(GameObject avatarInstance, string tempTexDir)
+        {
+            EnsureAssetFolder(tempTexDir);
+            var texRemap = new Dictionary<Texture2D, Texture2D>();
+            var matClones = new Dictionary<Material, Material>();
+            int texIdx = 0;
+
+            Renderer[] renderers = avatarInstance.GetComponentsInChildren<Renderer>(true);
+            foreach (Renderer r in renderers)
+            {
+                if (r == null) continue;
+                Material[] mats = r.sharedMaterials;
+                if (mats == null) continue;
+                bool changed = false;
+
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    Material m = mats[i];
+                    if (m == null) continue;
+                    if (!matClones.TryGetValue(m, out Material cloned))
+                    {
+                        cloned = new Material(m) { name = m.name + "_Tex512" };
+                        string[] props = cloned.GetTexturePropertyNames();
+                        foreach (string prop in props)
+                        {
+                            Texture2D origTex = cloned.GetTexture(prop) as Texture2D;
+                            if (origTex == null) continue;
+                            if (origTex.width <= 512 && origTex.height <= 512) continue;
+
+                            if (!texRemap.TryGetValue(origTex, out Texture2D downTex))
+                            {
+                                string srcPath = AssetDatabase.GetAssetPath(origTex);
+                                var srcImp = !string.IsNullOrEmpty(srcPath) ? AssetImporter.GetAtPath(srcPath) as TextureImporter : null;
+                                bool isNormal = srcImp != null && srcImp.textureType == TextureImporterType.NormalMap;
+                                bool isSrgb = srcImp == null || srcImp.sRGBTexture;
+
+                                RgbaImage img = isNormal
+                                    ? TexZeroTextureReader.ReadNormalImage(origTex, 512)
+                                    : (isSrgb ? TexZeroTextureReader.ReadRgbaImage(origTex, 512)
+                                              : TexZeroTextureReader.ReadLinearMaskImage(origTex, 512));
+
+                                string dstPath = $"{tempTexDir}/t512_{texIdx++}_{origTex.name}.png";
+                                SimplePngWriter.SavePng(dstPath, img);
+                                AssetDatabase.ImportAsset(dstPath, ImportAssetOptions.ForceUpdate);
+
+                                var dstImp = AssetImporter.GetAtPath(dstPath) as TextureImporter;
+                                if (dstImp != null)
+                                {
+                                    dstImp.maxTextureSize = 512;
+                                    dstImp.mipmapEnabled = true;
+                                    dstImp.textureCompression = TextureImporterCompression.CompressedHQ;
+                                    dstImp.sRGBTexture = isSrgb;
+                                    if (isNormal) dstImp.textureType = TextureImporterType.NormalMap;
+                                    dstImp.SaveAndReimport();
+                                }
+                                downTex = AssetDatabase.LoadAssetAtPath<Texture2D>(dstPath);
+                                texRemap[origTex] = downTex;
+                            }
+
+                            if (downTex != null) cloned.SetTexture(prop, downTex);
+                        }
+                        matClones[m] = cloned;
+                    }
+                    mats[i] = cloned;
+                    changed = true;
+                }
+                if (changed) r.sharedMaterials = mats;
+            }
+        }
+
         private static void MeasureAssetBundles(
             GameObject avatarInstance,
             string label,
@@ -466,17 +640,18 @@ namespace KitWorks.TexZero.Tests
             string bundleOutRoot,
             out long avatarLz4Bytes,
             out long avatarUncompBytes,
-            out List<ShaderSizeEntry> shaderSizes)
+            out List<ShaderSizeEntry> shaderSizes,
+            out double buildSeconds)
         {
             avatarLz4Bytes = 0L;
             avatarUncompBytes = 0L;
             shaderSizes = new List<ShaderSizeEntry>();
+            buildSeconds = 0.0;
 
-            string safeLabel = label.Replace(" ", "_").Replace("/", "_").ToLowerInvariant();
+            string safeLabel = label.Replace(" ", "_").Replace("/", "_").Replace("(", "").Replace(")", "").ToLowerInvariant();
             string runAssetDir = tempAssetDir + "/" + safeLabel;
             EnsureAssetFolder(runAssetDir);
 
-            // Persist any runtime-cloned Materials / Meshes so PrefabUtility saves real references into the AssetBundle
             var savedMats = new Dictionary<Material, Material>();
             var savedMeshes = new Dictionary<Mesh, Mesh>();
             var shaderToMatName = new Dictionary<Shader, string>();
@@ -535,7 +710,6 @@ namespace KitWorks.TexZero.Tests
                 new AssetBundleBuild { assetBundleName = "avatar_" + safeLabel, assetNames = new[] { prefabPath } }
             };
 
-            // Add individual per-shader AssetBundle builds for all TexZero baked shaders used on this avatar
             var uniqueBakedShaders = new List<Shader>();
             foreach (var kv in shaderToMatName)
             {
@@ -557,7 +731,47 @@ namespace KitWorks.TexZero.Tests
             }
 
             AssetBundleBuild[] buildArr = builds.ToArray();
-            BuildPipeline.BuildAssetBundles(lz4Dir, buildArr, BuildAssetBundleOptions.ChunkBasedCompression, BuildTarget.StandaloneWindows64);
+
+            // Build LZ4 bundles once and record per-shader compiled variant stats!
+            // Note: shader_i bundles and avatar bundle share the same shaders; if each shader appears in both
+            // avatar + shader_i, divide by 2 when building both in one call, or build shader_i first cleanly.
+            var lz4StatsSnapshot = new Dictionary<string, (int input, int stripped, int remaining)>();
+            if (uniqueBakedShaders.Count > 0)
+            {
+                var shaderOnlyBuilds = new AssetBundleBuild[uniqueBakedShaders.Count];
+                for (int i = 0; i < uniqueBakedShaders.Count; i++)
+                {
+                    shaderOnlyBuilds[i] = new AssetBundleBuild
+                    {
+                        assetBundleName = $"shader_{safeLabel}_{i}",
+                        assetNames = new[] { AssetDatabase.GetAssetPath(uniqueBakedShaders[i]) }
+                    };
+                }
+                TexZeroShaderVariantStripper.ResetStats();
+                var swShaderBuild = Stopwatch.StartNew();
+                BuildPipeline.BuildAssetBundles(lz4Dir, shaderOnlyBuilds, BuildAssetBundleOptions.ChunkBasedCompression, BuildTarget.StandaloneWindows64);
+                swShaderBuild.Stop();
+                lz4StatsSnapshot = new Dictionary<string, (int input, int stripped, int remaining)>(TexZeroShaderVariantStripper.LastPerShaderStats);
+
+                // Also build avatar bundle (reuses compiled shaders from cache!)
+                var avatarOnlyBuild = new[]
+                {
+                    new AssetBundleBuild { assetBundleName = "avatar_" + safeLabel, assetNames = new[] { prefabPath } }
+                };
+                var swAvBuild = Stopwatch.StartNew();
+                BuildPipeline.BuildAssetBundles(lz4Dir, avatarOnlyBuild, BuildAssetBundleOptions.ChunkBasedCompression, BuildTarget.StandaloneWindows64);
+                swAvBuild.Stop();
+                buildSeconds = swShaderBuild.Elapsed.TotalSeconds + swAvBuild.Elapsed.TotalSeconds;
+            }
+            else
+            {
+                TexZeroShaderVariantStripper.ResetStats();
+                var swBuild = Stopwatch.StartNew();
+                BuildPipeline.BuildAssetBundles(lz4Dir, buildArr, BuildAssetBundleOptions.ChunkBasedCompression, BuildTarget.StandaloneWindows64);
+                swBuild.Stop();
+                buildSeconds = swBuild.Elapsed.TotalSeconds;
+            }
+
             BuildPipeline.BuildAssetBundles(uncDir, buildArr, BuildAssetBundleOptions.UncompressedAssetBundle, BuildTarget.StandaloneWindows64);
 
             string avLz4File = Path.Combine(lz4Dir, "avatar_" + safeLabel);
@@ -597,6 +811,7 @@ namespace KitWorks.TexZero.Tests
                     else if (msg.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Warning) warns++;
                 }
 
+                lz4StatsSnapshot.TryGetValue(s.name, out var st);
                 shaderSizes.Add(new ShaderSizeEntry
                 {
                     ShaderName = s.name,
@@ -606,7 +821,9 @@ namespace KitWorks.TexZero.Tests
                     BlobConstantBytes = blobBytes,
                     BundleLz4Bytes = sLz4,
                     BundleUncompressedBytes = sUnc,
-                    VariantCount = QueryShaderVariantCount(s),
+                    DeclaredVariants = QueryShaderVariantCount(s),
+                    CompiledInputVariants = st.input,
+                    CompiledRemainingVariants = st.remaining,
                     Errors = errs,
                     Warnings = warns
                 });
@@ -668,17 +885,12 @@ namespace KitWorks.TexZero.Tests
                 cam.transform.position = camPos;
                 cam.transform.LookAt(lookAt, Vector3.up);
 
-                // Warm up shader variants & GPU pipeline
                 for (int i = 0; i < warmupFrames; i++) cam.Render();
                 RenderTexture.active = rt;
                 syncTex.ReadPixels(new Rect(0, 0, 1, 1), 0, 0, false);
 
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                for (int i = 0; i < sampleFrames; i++)
-                {
-                    cam.Render();
-                }
-                // Force full GPU completion barrier via 1x1 ReadPixels
+                var sw = Stopwatch.StartNew();
+                for (int i = 0; i < sampleFrames; i++) cam.Render();
                 RenderTexture.active = rt;
                 syncTex.ReadPixels(new Rect(0, 0, 1, 1), 0, 0, false);
                 sw.Stop();
@@ -821,8 +1033,42 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
+        private static void SetGraphicsStrippingMode(
+            UnityEngine.Object gfxAsset, int lm, int fog, int inst,
+            out int prevLm, out int prevFog, out int prevInst)
+        {
+            prevLm = 0; prevFog = 0; prevInst = 0;
+            if (gfxAsset == null) return;
+            using (var so = new SerializedObject(gfxAsset))
+            {
+                SerializedProperty pLm = so.FindProperty("m_LightmapStripping");
+                SerializedProperty pFog = so.FindProperty("m_FogStripping");
+                SerializedProperty pInst = so.FindProperty("m_InstancingStripping");
+                if (pLm != null) { prevLm = pLm.intValue; pLm.intValue = lm; }
+                if (pFog != null) { prevFog = pFog.intValue; pFog.intValue = fog; }
+                if (pInst != null) { prevInst = pInst.intValue; pInst.intValue = inst; }
+                so.ApplyModifiedPropertiesWithoutUndo();
+            }
+        }
+
+        private static void RestoreGraphicsStrippingMode(UnityEngine.Object gfxAsset, int prevLm, int prevFog, int prevInst)
+        {
+            if (gfxAsset == null) return;
+            using (var so = new SerializedObject(gfxAsset))
+            {
+                SerializedProperty pLm = so.FindProperty("m_LightmapStripping");
+                SerializedProperty pFog = so.FindProperty("m_FogStripping");
+                SerializedProperty pInst = so.FindProperty("m_InstancingStripping");
+                if (pLm != null) pLm.intValue = prevLm;
+                if (pFog != null) pFog.intValue = prevFog;
+                if (pInst != null) pInst.intValue = prevInst;
+                so.ApplyModifiedPropertiesWithoutUndo();
+            }
+        }
+
         private static void SetLayerRecursively(GameObject go, int layer)
         {
+            if (go == null) return;
             go.layer = layer;
             Transform t = go.transform;
             for (int i = 0; i < t.childCount; i++)

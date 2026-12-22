@@ -531,5 +531,173 @@ namespace KitWorks.TexZero.Core.Tests
             byte[] gridPng = SimplePngWriter.EncodePng(grid);
             Assert.True(gridPng.Length > 200);
         }
+
+        [Fact]
+        public void BlockDct_128BitAnd64Bit_PackRoundTrip_AndContinuousVsIntegerComparison()
+        {
+            RgbaImage grad = ProceduralTextureFactory.CreateSmoothGradient(512);
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+
+            // 1. Dct256_2bpp (128-bit = 1 uint4/block = 16 KB)
+            BlockDctResult dct256Grad = BlockDctEncoder.Encode(grad, TexZeroDctPreset.Dct256_2bpp);
+            Assert.Equal(256, dct256Grad.Width);
+            Assert.Equal(4, dct256Grad.WordsPerBlock);
+            Assert.Equal(1024, dct256Grad.TotalUint4s);
+            Assert.Equal(16384, dct256Grad.TotalConstantBytes);
+
+            QualityMetrics qGradCont = ImageMetrics.Compute(grad, BlockDctEncoder.Decode(dct256Grad, 512, 512, continuous: true));
+            QualityMetrics qGradInt = ImageMetrics.Compute(grad, BlockDctEncoder.Decode(dct256Grad, 512, 512, continuous: false));
+            Assert.True(qGradCont.PsnrRgbDb >= 38.0, $"Expected DCT256 Gradient continuous PSNR >= 38 dB, got {qGradCont.PsnrRgbDb:F2}");
+            Assert.True(qGradCont.PsnrRgbDb >= qGradInt.PsnrRgbDb,
+                $"Expected continuous DCT ({qGradCont.PsnrRgbDb:F2} dB) >= integer DCT ({qGradInt.PsnrRgbDb:F2} dB) on 512px gradient!");
+
+            BlockDctResult dct256Anime = BlockDctEncoder.Encode(anime, TexZeroDctPreset.Dct256_2bpp);
+            QualityMetrics qAnime256Cont = ImageMetrics.Compute(anime, BlockDctEncoder.Decode(dct256Anime, 512, 512, continuous: true));
+            QualityMetrics qAnime256Int = ImageMetrics.Compute(anime, BlockDctEncoder.Decode(dct256Anime, 512, 512, continuous: false));
+            Assert.True(qAnime256Cont.PsnrRgbDb >= 27.0, $"Expected DCT256 Anime PSNR >= 27 dB, got {qAnime256Cont.PsnrRgbDb:F2}");
+
+            // 2. Dct512_1bpp (64-bit = uint2/block = 32 KB)
+            BlockDctResult dct512Grad = BlockDctEncoder.Encode(grad, TexZeroDctPreset.Dct512_1bpp);
+            Assert.Equal(512, dct512Grad.Width);
+            Assert.Equal(2, dct512Grad.WordsPerBlock);
+            Assert.Equal(2048, dct512Grad.TotalUint4s);
+            Assert.Equal(32768, dct512Grad.TotalConstantBytes);
+
+            QualityMetrics qGrad512Cont = ImageMetrics.Compute(grad, BlockDctEncoder.Decode(dct512Grad, 512, 512, continuous: true));
+            BlockDctResult dct512Anime = BlockDctEncoder.Encode(anime, TexZeroDctPreset.Dct512_1bpp);
+            QualityMetrics qAnime512Cont = ImageMetrics.Compute(anime, BlockDctEncoder.Decode(dct512Anime, 512, 512, continuous: true));
+            Assert.True(qGrad512Cont.PsnrRgbDb >= 38.0, $"Expected DCT512 Gradient PSNR >= 38 dB, got {qGrad512Cont.PsnrRgbDb:F2}");
+            Assert.True(qAnime512Cont.PsnrRgbDb >= 28.0, $"Expected DCT512 Anime PSNR >= 28 dB, got {qAnime512Cont.PsnrRgbDb:F2}");
+
+            // 3. Smooth alpha preservation
+            var alphaImg = new RgbaImage(128, 128);
+            for (int y = 0; y < 128; y++)
+                for (int x = 0; x < 128; x++)
+                    alphaImg.SetPixel(x, y, new Float4(0.8f, 0.4f, 0.3f, x / 127f));
+            BlockDctResult dctAlpha = BlockDctEncoder.Encode(alphaImg, TexZeroDctPreset.Dct256_2bpp);
+            Assert.True(dctAlpha.HasVaryingAlpha);
+            Assert.True(BlockDctEncoder.Evaluate(dctAlpha, 0.95f, 0.5f).W - BlockDctEncoder.Evaluate(dctAlpha, 0.05f, 0.5f).W > 0.7f);
+
+            _output.WriteLine($"DCT256 Grad: cont={qGradCont.PsnrRgbDb:F2} dB vs int={qGradInt.PsnrRgbDb:F2} dB ({dct256Grad.EncodeTimeMs:F1} ms)");
+            _output.WriteLine($"DCT256 Anime: cont={qAnime256Cont.PsnrRgbDb:F2} dB vs int={qAnime256Int.PsnrRgbDb:F2} dB");
+            _output.WriteLine($"DCT512 Grad={qGrad512Cont.PsnrRgbDb:F2} dB, Anime={qAnime512Cont.PsnrRgbDb:F2} dB ({dct512Anime.EncodeTimeMs:F1} ms)");
+        }
+
+        [Fact]
+        public void VectorSdf_DirectedEdgeEvaluation_PureAndHybrid_AchieveHigh1024pxAccuracyAndSubpixelSharpness()
+        {
+            RgbaImage logo1024 = ProceduralTextureFactory.CreateSharpLogoAndStripes(1024);
+            RgbaImage anime1024 = ProceduralTextureFactory.CreateAnimeCostumePattern(1024);
+            RgbaImage grad512 = ProceduralTextureFactory.CreateSmoothGradient(512);
+
+            // 1. PureVector on 1024x1024 Logo (sub-pixel accurate contours!)
+            VectorSdfResult vecLogo = VectorSdfEncoder.Encode(
+                logo1024, TexZeroVectorSdfMode.PureVector, maxColors: 12, tileGrid: 32, maxEdgesPerTile: 6, traceResolution: 1024);
+            Assert.True(vecLogo.TotalConstantBytes <= VectorSdfEncoder.HardMaxConstantBytes);
+            Assert.True(vecLogo.EdgeCount > 10);
+            RgbaImage decLogo = VectorSdfEncoder.Decode(vecLogo, 1024, 1024);
+            QualityMetrics qLogo = ImageMetrics.Compute(logo1024, decLogo);
+            Assert.True(qLogo.PsnrRgbDb >= 28.0, $"Expected VectorSDF Pure 1024px Logo PSNR >= 28 dB, got {qLogo.PsnrRgbDb:F2}");
+            Assert.True(qLogo.Ssim >= 0.95, $"Expected VectorSDF Pure 1024px Logo SSIM >= 0.95, got {qLogo.Ssim:F4}");
+
+            // 2. SmoothBaseHybrid on 512px Gradient (should be smooth with zero banding)
+            VectorSdfResult vecGradHybrid = VectorSdfEncoder.Encode(
+                grad512, TexZeroVectorSdfMode.SmoothBaseHybrid, maxColors: 16, tileGrid: 24, maxEdgesPerTile: 6, traceResolution: 256);
+            Assert.True(vecGradHybrid.HasSmoothBase);
+            RgbaImage decGrad = VectorSdfEncoder.Decode(vecGradHybrid, 512, 512);
+            QualityMetrics qGrad = ImageMetrics.Compute(grad512, decGrad);
+            Assert.True(qGrad.PsnrRgbDb >= 36.0, $"Expected VectorSDF Hybrid Gradient PSNR >= 36 dB, got {qGrad.PsnrRgbDb:F2}");
+
+            // 3. SmoothBaseHybrid on 1024px Anime (smooth folds + sharp ribbon/brooch/stripe!)
+            VectorSdfResult vecAnimeHybrid = VectorSdfEncoder.Encode(
+                anime1024, TexZeroVectorSdfMode.SmoothBaseHybrid, maxColors: 16, tileGrid: 32, maxEdgesPerTile: 6, traceResolution: 1024);
+            RgbaImage decAnime = VectorSdfEncoder.Decode(vecAnimeHybrid, 1024, 1024);
+            QualityMetrics qAnime = ImageMetrics.Compute(anime1024, decAnime);
+            Assert.True(qAnime.PsnrRgbDb >= 28.0, $"Expected VectorSDF Hybrid 1024px Anime PSNR >= 28 dB, got {qAnime.PsnrRgbDb:F2}");
+
+            // 4. Cutout alpha edge preservation in PureVector
+            var cutout = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+                for (int x = 0; x < 256; x++)
+                {
+                    float dx = (x + 0.5f) / 256f - 0.5f;
+                    float dy = (y + 0.5f) / 256f - 0.5f;
+                    float a = (dx * dx + dy * dy < 0.09f) ? 1f : 0f;
+                    cutout.SetPixel(x, y, new Float4(0.9f, 0.25f, 0.35f, a));
+                }
+            VectorSdfResult vecCutout = VectorSdfEncoder.Encode(cutout, TexZeroVectorSdfMode.PureVector, maxColors: 4, tileGrid: 16, maxEdgesPerTile: 6);
+            Assert.True(VectorSdfEncoder.Evaluate(vecCutout, 0.5f, 0.5f).W > 0.9f);
+            Assert.True(VectorSdfEncoder.Evaluate(vecCutout, 0.05f, 0.05f).W < 0.1f);
+
+            _output.WriteLine($"VectorSDF Pure 1024px Logo: PSNR={qLogo.PsnrRgbDb:F2} dB, SSIM={qLogo.Ssim:F4}, edges={vecLogo.EdgeCount}, {vecLogo.TotalConstantBytes / 1024.0:F1} KB, {vecLogo.EncodeTimeMs:F1} ms");
+            _output.WriteLine($"VectorSDF Hybrid 512px Grad: PSNR={qGrad.PsnrRgbDb:F2} dB, SSIM={qGrad.Ssim:F4}, edges={vecGradHybrid.EdgeCount}, {vecGradHybrid.TotalConstantBytes / 1024.0:F1} KB");
+            _output.WriteLine($"VectorSDF Hybrid 1024px Anime: PSNR={qAnime.PsnrRgbDb:F2} dB, SSIM={qAnime.Ssim:F4}, edges={vecAnimeHybrid.EdgeCount}, {vecAnimeHybrid.TotalConstantBytes / 1024.0:F1} KB, {vecAnimeHybrid.EncodeTimeMs:F1} ms");
+
+            // 5. Extreme high-frequency noise stress test -> MUST strictly obey budget cap!
+            var noise = new RgbaImage(256, 256);
+            var rng = new Random(1234);
+            for (int y = 0; y < 256; y++)
+                for (int x = 0; x < 256; x++)
+                    noise.SetPixel(x, y, new Float4((float)rng.NextDouble(), (float)rng.NextDouble(), (float)rng.NextDouble(), 1f));
+            VectorSdfResult vecNoise = VectorSdfEncoder.Encode(
+                noise, TexZeroVectorSdfMode.SmoothBaseHybrid, maxColors: 20, tileGrid: 32, maxEdgesPerTile: 8, maxConstantBytes: 32768);
+            Assert.True(vecNoise.TotalConstantBytes <= 32768, $"Noise VectorSDF exceeded 32KB budget: {vecNoise.TotalConstantBytes} B");
+            Assert.True(vecNoise.WasBudgetTrimmed);
+        }
+
+        [Fact]
+        public void BakedShaderGenerator_GeneratesValidBlobShaders_ForBlockDctAndVectorSdf()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(256);
+            BlockDctResult dct128 = BlockDctEncoder.Encode(anime, TexZeroDctPreset.Dct256_2bpp);
+            BlockDctResult dct64 = BlockDctEncoder.Encode(anime, TexZeroDctPreset.Dct512_1bpp);
+            VectorSdfResult vsPure = VectorSdfEncoder.Encode(anime, TexZeroVectorSdfMode.PureVector, 12, 24, 6);
+            VectorSdfResult vsHybrid = VectorSdfEncoder.Encode(anime, TexZeroVectorSdfMode.SmoothBaseHybrid, 16, 24, 6);
+
+            GeneratedBlobShaderInfo gDct128 = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "dct1280011223344",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.BlockDct,
+                BilinearFilter = true,
+                MainBlockDct = dct128
+            });
+            Assert.True(gDct128.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_MAIN_MODE_DCT128", gDct128.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_Blob[TZ_BLOB_UINT4S]", gDct128.ShaderSource);
+
+            GeneratedBlobShaderInfo gDct64 = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "dct0640011223344",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.BlockDct,
+                BilinearFilter = true,
+                MainBlockDct = dct64
+            });
+            Assert.True(gDct64.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_MAIN_MODE_DCT64", gDct64.ShaderSource);
+
+            GeneratedBlobShaderInfo gVsPure = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "vsdfp00011223344",
+                Variant = LilToonRenderVariant.Cutout,
+                MainKind = BakedMainEncodingKind.VectorSdf,
+                MainVectorSdf = vsPure
+            });
+            Assert.True(gVsPure.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_MAIN_MODE_VECTORSDF", gVsPure.ShaderSource);
+            Assert.DoesNotContain("#define TZ_VSDF_HAS_SMOOTH_BASE", gVsPure.ShaderSource);
+
+            GeneratedBlobShaderInfo gVsHybrid = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "vsdfh00011223344",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.VectorSdf,
+                MainVectorSdf = vsHybrid
+            });
+            Assert.True(gVsHybrid.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_MAIN_MODE_VECTORSDF", gVsHybrid.ShaderSource);
+            Assert.Contains("#define TZ_VSDF_HAS_SMOOTH_BASE", gVsHybrid.ShaderSource);
+        }
     }
 }

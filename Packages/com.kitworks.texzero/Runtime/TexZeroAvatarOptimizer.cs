@@ -28,6 +28,11 @@ namespace KitWorks.TexZero
         public TexZeroNormalPolicy NormalPolicy = TexZeroNormalPolicy.KeepTexture;
         public bool IgnoreAnimatorGuard = false;
 
+        // Phase 4: Mode-specific inline options (BlockDCT & VectorSDF)
+        public TexZeroDctPreset DctPreset = TexZeroDctPreset.Dct256_2bpp;
+        public TexZeroVectorSdfMode VectorSdfMode = TexZeroVectorSdfMode.SmoothBaseHybrid;
+        [Range(4, 24)] public int VectorSdfPaletteColors = 16;
+
         public List<TexZeroSlotRule> ExtraSlotOverrides = new List<TexZeroSlotRule>();
     }
 
@@ -44,6 +49,11 @@ namespace KitWorks.TexZero
         public TexZeroMode DefaultMainTexMode = TexZeroMode.Auto;
         public TexZeroQualityPreset QualityPreset = TexZeroQualityPreset.Balanced;
         public TexZeroPaletteFilterMode DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
+        public TexZeroDctPreset DefaultDctPreset = TexZeroDctPreset.Dct256_2bpp;
+        public TexZeroVectorSdfMode DefaultVectorSdfMode = TexZeroVectorSdfMode.SmoothBaseHybrid;
+        [Range(4, 24)] public int DefaultVectorSdfPaletteColors = 16;
+        [Tooltip("Strip unused VRChat-avatar shader variants (lightmaps, fog, instancing, meta) via IPreprocessShaders on build.")]
+        public bool StripUnusedShaderVariantsOnBuild = true;
 
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
@@ -169,10 +179,14 @@ namespace KitWorks.TexZero
             {
                 TargetMaterial = mat,
                 MainTexMode = DefaultMainTexMode,
+                PaletteFilter = DefaultPaletteFilter,
                 FoldConstantSecondarySlots = FoldConstantSecondarySlots,
                 SecondaryMaskPolicy = profile.SecondaryMaskPolicy,
                 EmissionPolicy = profile.EmissionPolicy,
-                NormalPolicy = profile.NormalPolicy
+                NormalPolicy = profile.NormalPolicy,
+                DctPreset = DefaultDctPreset,
+                VectorSdfMode = DefaultVectorSdfMode,
+                VectorSdfPaletteColors = DefaultVectorSdfPaletteColors
             };
             MaterialRules.Add(created);
             return created;

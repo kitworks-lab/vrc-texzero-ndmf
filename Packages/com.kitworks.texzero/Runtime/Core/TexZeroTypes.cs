@@ -14,7 +14,21 @@ namespace KitWorks.TexZero.Core
         VertexColorBake = 5,
         PackedPaletteShader = 6,
         BlockBC1Shader = 7,
-        VqBc1Shader = 8
+        VqBc1Shader = 8,
+        BlockDctShader = 9,
+        VectorSdfShader = 10
+    }
+
+    public enum TexZeroDctPreset
+    {
+        Dct256_2bpp = 0,
+        Dct512_1bpp = 1
+    }
+
+    public enum TexZeroVectorSdfMode
+    {
+        PureVector = 0,
+        SmoothBaseHybrid = 1
     }
 
     public enum TexZeroQualityPreset
@@ -507,6 +521,14 @@ namespace KitWorks.TexZero.Core
         public int SecondaryEmissionResolution;
         public int SecondaryNormalResolution;
 
+        // Phase 4: BlockDCT (GPU-JPEG) & VectorSDF (SVG-style) settings
+        public TexZeroDctPreset DefaultDctPreset;
+        public int VectorSdfTraceResolution;
+        public int VectorSdfPaletteColors;
+        public int VectorSdfTileGrid;
+        public int VectorSdfMaxEdgesPerTile;
+        public int VectorSdfSmoothBaseResolution;
+
         public static TexZeroPresetSettings ForPreset(TexZeroQualityPreset preset)
         {
             switch (preset)
@@ -530,7 +552,13 @@ namespace KitWorks.TexZero.Core
                         ShaderMaxConstantBytes = 40960,
                         SecondaryMaskResolution = 64,
                         SecondaryEmissionResolution = 64,
-                        SecondaryNormalResolution = 48
+                        SecondaryNormalResolution = 48,
+                        DefaultDctPreset = TexZeroDctPreset.Dct256_2bpp,
+                        VectorSdfTraceResolution = 512,
+                        VectorSdfPaletteColors = 12,
+                        VectorSdfTileGrid = 24,
+                        VectorSdfMaxEdgesPerTile = 6,
+                        VectorSdfSmoothBaseResolution = 32
                     };
                 case TexZeroQualityPreset.High:
                     return new TexZeroPresetSettings
@@ -551,7 +579,13 @@ namespace KitWorks.TexZero.Core
                         ShaderMaxConstantBytes = 61440,
                         SecondaryMaskResolution = 128,
                         SecondaryEmissionResolution = 128,
-                        SecondaryNormalResolution = 96
+                        SecondaryNormalResolution = 96,
+                        DefaultDctPreset = TexZeroDctPreset.Dct512_1bpp,
+                        VectorSdfTraceResolution = 1024,
+                        VectorSdfPaletteColors = 24,
+                        VectorSdfTileGrid = 32,
+                        VectorSdfMaxEdgesPerTile = 8,
+                        VectorSdfSmoothBaseResolution = 32
                     };
                 case TexZeroQualityPreset.Balanced:
                 default:
@@ -573,7 +607,13 @@ namespace KitWorks.TexZero.Core
                         ShaderMaxConstantBytes = 61440,
                         SecondaryMaskResolution = 96,
                         SecondaryEmissionResolution = 128,
-                        SecondaryNormalResolution = 64
+                        SecondaryNormalResolution = 64,
+                        DefaultDctPreset = TexZeroDctPreset.Dct256_2bpp,
+                        VectorSdfTraceResolution = 1024,
+                        VectorSdfPaletteColors = 16,
+                        VectorSdfTileGrid = 32,
+                        VectorSdfMaxEdgesPerTile = 8,
+                        VectorSdfSmoothBaseResolution = 32
                     };
             }
         }
