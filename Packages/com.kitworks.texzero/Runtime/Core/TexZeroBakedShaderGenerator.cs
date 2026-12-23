@@ -13,7 +13,8 @@ namespace KitWorks.TexZero.Core
         VqBc1 = 3,
         BlockDct = 4,
         AdaptiveVqBc1_1024 = 5,
-        AdaptiveDct_1024 = 6
+        AdaptiveDct_1024 = 6,
+        YCoCgResidual1024 = 7
     }
 
     [Flags]
@@ -61,7 +62,12 @@ namespace KitWorks.TexZero.Core
         public bool BilinearFilter = false;
         public TexZeroBlockFilter BlockFilter = TexZeroBlockFilter.Rgss4x;
         public bool UseRepackedUv = false;
+        public bool RepackedUvOnUv0 = false;
+        public bool OutlineUsesMain = false;
+        public bool FastForwardAdd = true;
         public bool StripUnusedVariants = true;
+        public bool StripLowPriorityAddVariants = true;
+        public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
         public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
         public UvCropRect MainUvCrop = UvCropRect.Full;
 
@@ -72,18 +78,22 @@ namespace KitWorks.TexZero.Core
         public BlockDctResult MainBlockDct;
         public AdaptiveVqBc1Result MainAdaptiveVqBc1;
         public AdaptiveDctResult MainAdaptiveDct;
+        public YCoCgResidualResult MainYCoCgResidual;
 
         // Optional baked secondary payloads (all packed into the SAME single static const uint4 _TZ_Blob[])
         public PackedMask4BitResult AlphaMask;
         public PackedNormal2ChResult BumpMap;
+        public PackedNormalBc5Result BumpMapBc5;
         public BlockBC1Result EmissionMap;
         public PackedMask4BitResult EmissionBlendMask;
         public PackedMask4BitResult ShadowStrengthMask;
         public BlockBC1Result ShadowColorTex;
         public PackedMask4BitResult OutlineWidthMask;
         public PackedMask4BitResult RimColorMask;
+        public BlockBC1Result RimColorTex;
         public PackedMask4BitResult MatCapBlendMask;
         public PackedMask4BitResult BacklightColorMask;
+        public BlockBC1Result BacklightColorTex;
     }
 
     public sealed class GeneratedBlobShaderInfo
@@ -129,8 +139,17 @@ namespace KitWorks.TexZero.Core
                 return (wOff, u4Off);
             };
 
-            // Compile-time filter & repacked UV defines (eliminates dynamic branching & guarantees 0 FXC X4121 warnings)
+            // Compile-time filter, repacked UV, outline, and pass optimization defines (zero FXC X4121 warnings)
             defines.AppendLine("        #define TZ_BLOCK_FILTER " + (int)payload.BlockFilter);
+            defines.AppendLine("        #define TZ_OUTLINE_USES_MAIN " + (payload.OutlineUsesMain ? "1" : "0"));
+            if (payload.FastForwardAdd)
+            {
+                defines.AppendLine("        #define TZ_FAST_FORWARD_ADD 1");
+            }
+            if (payload.DisableBlockShare)
+            {
+                defines.AppendLine("        #define TZ_DISABLE_BLOCK_SHARE 1");
+            }
             if (payload.BlockFilter == TexZeroBlockFilter.Point1Sample)
             {
                 defines.AppendLine("        #define TZ_STATIC_1SAMPLE");
@@ -138,6 +157,8 @@ namespace KitWorks.TexZero.Core
             if (payload.UseRepackedUv)
             {
                 defines.AppendLine("        #define TZ_USE_REPACKED_UV");
+                if (payload.RepackedUvOnUv0)
+                    defines.AppendLine("        #define TZ_REPACKED_ON_UV0");
             }
 
             // 1. Pack MainTex payload
@@ -242,6 +263,13 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine("        #define TZ_MAIN_DICT_SIZE " + avq.DictSize);
                 defines.AppendLine("        #define TZ_MAIN_BPI " + avq.BitsPerIndex);
                 defines.AppendLine("        #define TZ_MAIN_IDX_MASK " + ((1u << avq.BitsPerIndex) - 1u) + "u");
+                if (avq.UseD4Symmetry)
+                {
+                    int dBits = avq.DictIndexBits > 0 ? avq.DictIndexBits : Math.Max(1, avq.BitsPerIndex - 3);
+                    defines.AppendLine("        #define TZ_MAIN_D4_SYM 1");
+                    defines.AppendLine("        #define TZ_MAIN_DICT_BITS " + dBits + "u");
+                    defines.AppendLine("        #define TZ_MAIN_DICT_MASK " + ((1u << dBits) - 1u) + "u");
+                }
                 if (avq.HasSmoothAlpha && avq.AlphaWords != null)
                 {
                     var (aWordOff, _) = appendAligned(avq.AlphaWords);
@@ -251,7 +279,43 @@ namespace KitWorks.TexZero.Core
                     defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + avq.AlphaHeight + "u");
                 }
                 if (!payload.UseRepackedUv && avq.UvCrop.IsCropped) AppendUvCropDefine(defines, avq.UvCrop);
-                bakedSlots.Add("_MainTex(AdaptiveVQ-1024 D=" + avq.DictSize + " L2=" + avq.Level2TileCount + "/1024 " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
+                bakedSlots.Add("_MainTex(AdaptiveVQ-1024 D=" + avq.DictSize + (avq.UseD4Symmetry ? "x8D4" : "") + " L2=" + avq.Level2TileCount + "/1024 " + payload.BlockFilter + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
+            }
+            else if (payload.MainKind == BakedMainEncodingKind.YCoCgResidual1024 && payload.MainYCoCgResidual != null)
+            {
+                YCoCgResidualResult res = payload.MainYCoCgResidual;
+                var (baseWordOff, _) = appendAligned(res.BaseRgbWords);
+                var (hdrWordOff, _) = appendAligned(res.TileHeaderWords);
+                var (_, shapeU4Off) = appendAligned(res.ShapeDictWords);
+                var (gainWordOff, _) = appendAligned(res.GainDictWords);
+                var (blkWordOff, _) = appendAligned(res.PackedBlockWords);
+
+                defines.AppendLine("        #define TZ_MAIN_MODE_YCOCG_RESIDUAL");
+                defines.AppendLine("        #define TZ_RES_BASE_WORD_OFF " + baseWordOff + "u");
+                defines.AppendLine("        #define TZ_RES_BASE_W " + res.BaseWidth);
+                defines.AppendLine("        #define TZ_RES_BASE_H " + res.BaseHeight);
+                defines.AppendLine("        #define TZ_RES_HDR_WORD_OFF " + hdrWordOff + "u");
+                defines.AppendLine("        #define TZ_RES_SHAPE_U4_OFF " + shapeU4Off + "u");
+                defines.AppendLine("        #define TZ_RES_SHAPE_COUNT " + res.ShapeDictSize);
+                defines.AppendLine("        #define TZ_RES_SHAPE_BITS " + res.ShapeBits + "u");
+                defines.AppendLine("        #define TZ_RES_SHAPE_MASK " + ((1u << res.ShapeBits) - 1u) + "u");
+                defines.AppendLine("        #define TZ_RES_GAIN_WORD_OFF " + gainWordOff + "u");
+                defines.AppendLine("        #define TZ_RES_GAIN_COUNT " + res.GainDictSize);
+                defines.AppendLine("        #define TZ_RES_GAIN_BITS " + res.GainBits + "u");
+                defines.AppendLine("        #define TZ_RES_GAIN_MASK " + ((1u << res.GainBits) - 1u) + "u");
+                defines.AppendLine("        #define TZ_RES_BLK_WORD_OFF " + blkWordOff + "u");
+                defines.AppendLine("        #define TZ_RES_BPB " + res.BitsPerBlock + "u");
+                defines.AppendLine("        #define TZ_RES_CODE_MASK " + ((1u << res.BitsPerBlock) - 1u) + "u");
+                if (res.HasVaryingAlpha && res.AlphaWords != null)
+                {
+                    var (aWordOff, _) = appendAligned(res.AlphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + res.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + res.AlphaHeight + "u");
+                }
+                if (!payload.UseRepackedUv && res.UvCrop.IsCropped) AppendUvCropDefine(defines, res.UvCrop);
+                bakedSlots.Add("_MainTex(YCoCgResidual-1024 Base=" + res.BaseWidth + "px S=" + res.ShapeDictSize + "x8D4 G=" + res.GainDictSize + " L2=" + res.Level2TileCount + "/1024 " + payload.BlockFilter + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
             }
             else if (payload.MainKind == BakedMainEncodingKind.AdaptiveDct_1024 && payload.MainAdaptiveDct != null)
             {
@@ -287,7 +351,27 @@ namespace KitWorks.TexZero.Core
                 bakedSlots.Add("_AlphaMask(" + payload.AlphaMask.Width + "px)");
             }
 
-            if (payload.BumpMap != null)
+            if (payload.BumpMapBc5 != null)
+            {
+                PackedNormalBc5Result bc5 = payload.BumpMapBc5;
+                var (blkWordOff, _) = appendAligned(bc5.BlockWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_BUMPMAP_BC5");
+                defines.AppendLine("        #define TZ_SEC_BUMP_BC5_WORD_OFF " + blkWordOff + "u");
+                defines.AppendLine("        #define TZ_SEC_BUMP_W " + bc5.Width);
+                defines.AppendLine("        #define TZ_SEC_BUMP_H " + bc5.Height);
+                defines.AppendLine("        #define TZ_SEC_BUMP_BX " + bc5.BlocksX);
+                if (bc5.IsVq && bc5.PackedIndexWords != null)
+                {
+                    var (idxWordOff, _) = appendAligned(bc5.PackedIndexWords);
+                    defines.AppendLine("        #define TZ_SEC_BUMP_BC5_IS_VQ 1");
+                    defines.AppendLine("        #define TZ_SEC_BUMP_BC5_IDX_WORD_OFF " + idxWordOff + "u");
+                    defines.AppendLine("        #define TZ_SEC_BUMP_BC5_DICT_SIZE " + bc5.DictSize);
+                    defines.AppendLine("        #define TZ_SEC_BUMP_BC5_BPI " + bc5.BitsPerIndex + "u");
+                    defines.AppendLine("        #define TZ_SEC_BUMP_BC5_IDX_MASK " + ((1u << bc5.BitsPerIndex) - 1u) + "u");
+                }
+                bakedSlots.Add("_BumpMap(" + bc5.Width + "px " + (bc5.IsVq ? ("VQ-BC5 D=" + bc5.DictSize) : "BC5") + ")");
+            }
+            else if (payload.BumpMap != null)
             {
                 var (wOff, _) = appendAligned(payload.BumpMap.PackedWords);
                 int tpu = payload.BumpMap.BitsPerChannel >= 8 ? 2 : 4;
@@ -353,7 +437,17 @@ namespace KitWorks.TexZero.Core
                 bakedSlots.Add("_OutlineWidthMask(" + payload.OutlineWidthMask.Width + "px)");
             }
 
-            if (payload.RimColorMask != null)
+            if (payload.RimColorTex != null)
+            {
+                var (_, u4Off) = appendAligned(payload.RimColorTex.BlockWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_RIM_COLOR_BC1");
+                defines.AppendLine("        #define TZ_SEC_RIM_U4_OFF " + u4Off + "u");
+                defines.AppendLine("        #define TZ_SEC_RIM_W " + payload.RimColorTex.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_RIM_H " + payload.RimColorTex.Height + "u");
+                defines.AppendLine("        #define TZ_SEC_RIM_BX " + payload.RimColorTex.BlocksX + "u");
+                bakedSlots.Add("_RimColorTex(" + payload.RimColorTex.Width + "px BC1)");
+            }
+            else if (payload.RimColorMask != null)
             {
                 var (wOff, _) = appendAligned(payload.RimColorMask.PackedWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_RIM_COLOR");
@@ -373,7 +467,17 @@ namespace KitWorks.TexZero.Core
                 bakedSlots.Add("_MatCapBlendMask(" + payload.MatCapBlendMask.Width + "px)");
             }
 
-            if (payload.BacklightColorMask != null)
+            if (payload.BacklightColorTex != null)
+            {
+                var (_, u4Off) = appendAligned(payload.BacklightColorTex.BlockWords);
+                defines.AppendLine("        #define TZ_HAS_SEC_BACKLIGHT_COLOR_BC1");
+                defines.AppendLine("        #define TZ_SEC_BACKLIGHT_U4_OFF " + u4Off + "u");
+                defines.AppendLine("        #define TZ_SEC_BACKLIGHT_W " + payload.BacklightColorTex.Width + "u");
+                defines.AppendLine("        #define TZ_SEC_BACKLIGHT_H " + payload.BacklightColorTex.Height + "u");
+                defines.AppendLine("        #define TZ_SEC_BACKLIGHT_BX " + payload.BacklightColorTex.BlocksX + "u");
+                bakedSlots.Add("_BacklightColorTex(" + payload.BacklightColorTex.Width + "px BC1)");
+            }
+            else if (payload.BacklightColorMask != null)
             {
                 var (wOff, _) = appendAligned(payload.BacklightColorMask.PackedWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_BACKLIGHT_COLOR");
@@ -455,10 +559,13 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine("    {");
             sb.AppendLine("        Tags " + tags);
             sb.AppendLine("        HLSLINCLUDE");
-            sb.AppendLine(BuildPrunedFeatureDefines(payload.ActiveFeatures, hasBakedOutlineWidth));
+            sb.AppendLine(BuildPrunedFeatureDefines(payload.ActiveFeatures, hasBakedOutlineWidth, hasOutline));
             if (payload.StripUnusedVariants)
             {
-                sb.AppendLine("            #pragma skip_variants LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK FOG_LINEAR FOG_EXP FOG_EXP2 INSTANCING_ON PROCEDURAL_INSTANCING_ON EDITOR_VISUALIZATION");
+                string skipKws = "LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK FOG_LINEAR FOG_EXP FOG_EXP2 INSTANCING_ON PROCEDURAL_INSTANCING_ON EDITOR_VISUALIZATION";
+                if (payload.StripLowPriorityAddVariants)
+                    skipKws += " POINT_COOKIE DIRECTIONAL_COOKIE";
+                sb.AppendLine("            #pragma skip_variants " + skipKws);
             }
             sb.AppendLine("            #pragma target 5.0");
             sb.AppendLine("            #pragma fragmentoption ARB_precision_hint_fastest");
@@ -466,24 +573,28 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine();
 
             string extraPreInclude = hasBakedOutlineWidth ? "#define LIL_REQUIRE_APP_COLOR\n            " : "";
+            string addMultiCompile = payload.StripLowPriorityAddVariants
+                ? "#pragma multi_compile_fragment POINT DIRECTIONAL SPOT"
+                : "#pragma multi_compile_fragment POINT DIRECTIONAL SPOT POINT_COOKIE DIRECTIONAL_COOKIE";
+            bool outlineNeedsBlob = payload.OutlineUsesMain || hasBakedOutlineWidth || payload.AlphaMask != null;
 
             sb.AppendLine(BuildPassBlock("FORWARD", "ForwardBase", false,
                 "#pragma multi_compile_fwdbase\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARD",
-                "lil_pass_forward.hlsl", false, extraPreInclude));
+                "lil_pass_forward.hlsl", false, true, extraPreInclude));
             if (hasOutline)
             {
                 sb.AppendLine(BuildPassBlock("FORWARD_OUTLINE", "ForwardBase", true,
                     "#pragma multi_compile_fwdbase\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARD\n            #define LIL_OUTLINE",
-                    "lil_pass_forward.hlsl", false, extraPreInclude));
+                    "lil_pass_forward.hlsl", false, outlineNeedsBlob, outlineNeedsBlob ? extraPreInclude : ""));
             }
             sb.AppendLine(BuildPassBlock("FORWARD_ADD", "ForwardAdd", false,
-                "#pragma multi_compile_fragment POINT DIRECTIONAL SPOT POINT_COOKIE DIRECTIONAL_COOKIE\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARDADD",
-                "lil_pass_forward.hlsl", true, extraPreInclude));
+                addMultiCompile + "\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARDADD",
+                "lil_pass_forward.hlsl", true, true, extraPreInclude));
             if (hasOutline)
             {
                 sb.AppendLine(BuildPassBlock("FORWARD_ADD_OUTLINE", "ForwardAdd", true,
-                    "#pragma multi_compile_fragment POINT DIRECTIONAL SPOT POINT_COOKIE DIRECTIONAL_COOKIE\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARDADD\n            #define LIL_OUTLINE",
-                    "lil_pass_forward.hlsl", true, extraPreInclude));
+                    addMultiCompile + "\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARDADD\n            #define LIL_OUTLINE",
+                    "lil_pass_forward.hlsl", true, outlineNeedsBlob, outlineNeedsBlob ? extraPreInclude : ""));
             }
             sb.AppendLine(BuildShadowCasterPass(false, lilRender > 0, extraPreInclude));
             if (hasOutline) sb.AppendLine(BuildShadowCasterPass(true, lilRender > 0 || hasBakedOutlineWidth, extraPreInclude));
@@ -516,7 +627,7 @@ namespace KitWorks.TexZero.Core
                 r.X, r.Y, r.Z, r.W));
         }
 
-        private static string BuildPrunedFeatureDefines(BakedLilFeatureMask f, bool omitOutlineWidthMaskFeature)
+        private static string BuildPrunedFeatureDefines(BakedLilFeatureMask f, bool omitOutlineWidthMaskFeature, bool hasOutline)
         {
             var sb = new StringBuilder(1024);
             if ((f & BakedLilFeatureMask.AnimateMainUv) != 0) sb.AppendLine("            #define LIL_FEATURE_ANIMATE_MAIN_UV");
@@ -581,18 +692,21 @@ namespace KitWorks.TexZero.Core
                 sb.AppendLine("            #define LIL_FEATURE_BACKLIGHT");
                 if ((f & BakedLilFeatureMask.BacklightColorTex) != 0) sb.AppendLine("            #define LIL_FEATURE_BacklightColorTex");
             }
-            if ((f & BakedLilFeatureMask.OutlineToneCorrection) != 0) sb.AppendLine("            #define LIL_FEATURE_OUTLINE_TONE_CORRECTION");
-            sb.AppendLine("            #define LIL_FEATURE_OUTLINE_RECEIVE_SHADOW");
-            if ((f & BakedLilFeatureMask.OutlineTex) != 0) sb.AppendLine("            #define LIL_FEATURE_OutlineTex");
-            if (!omitOutlineWidthMaskFeature && (f & BakedLilFeatureMask.OutlineWidthMask) != 0)
-                sb.AppendLine("            #define LIL_FEATURE_OutlineWidthMask");
+            if (hasOutline)
+            {
+                if ((f & BakedLilFeatureMask.OutlineToneCorrection) != 0) sb.AppendLine("            #define LIL_FEATURE_OUTLINE_TONE_CORRECTION");
+                sb.AppendLine("            #define LIL_FEATURE_OUTLINE_RECEIVE_SHADOW");
+                if ((f & BakedLilFeatureMask.OutlineTex) != 0) sb.AppendLine("            #define LIL_FEATURE_OutlineTex");
+                if (!omitOutlineWidthMaskFeature && (f & BakedLilFeatureMask.OutlineWidthMask) != 0)
+                    sb.AppendLine("            #define LIL_FEATURE_OutlineWidthMask");
+            }
             sb.AppendLine("            #define LIL_OPTIMIZE_APPLY_SHADOW_FA");
             sb.AppendLine("            #define LIL_OPTIMIZE_USE_FORWARDADD");
             sb.Append("            #define LIL_OPTIMIZE_USE_VERTEXLIGHT");
             return sb.ToString();
         }
 
-        private static string BuildPassBlock(string passName, string lightMode, bool outline, string pragmas, string passInclude, bool isAdd, string extraPreInclude)
+        private static string BuildPassBlock(string passName, string lightMode, bool outline, string pragmas, string passInclude, bool isAdd, bool needsBlob, string extraPreInclude)
         {
             string pfx = outline ? "_Outline" : "_";
             string zWrite = isAdd ? "Off" : "[" + pfx + "ZWrite]";
@@ -603,6 +717,10 @@ namespace KitWorks.TexZero.Core
             string blendOp = isAdd
                 ? "[" + pfx + "BlendOpFA], [" + pfx + "BlendOpAlphaFA]"
                 : "[" + pfx + "BlendOp], [" + pfx + "BlendOpAlpha]";
+            string blobDef = needsBlob ? "\n            #define TZ_INCLUDE_BLOB" : "";
+            string blockInclude = needsBlob
+                ? "\n            #include \"Packages/com.kitworks.texzero/Shaders/Includes/TexZeroBlockCommon.hlsl\""
+                : "";
 
             return
 @"        Pass
@@ -631,13 +749,11 @@ namespace KitWorks.TexZero.Core
 
             HLSLPROGRAM
             #pragma vertex vert
-            #pragma fragment frag
-            #define TZ_INCLUDE_BLOB
+            #pragma fragment frag" + blobDef + @"
             " + pragmas + @"
             " + extraPreInclude + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
-            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""
-            #include ""Packages/com.kitworks.texzero/Shaders/Includes/TexZeroBlockCommon.hlsl""
+            #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/" + passInclude + @"""
             ENDHLSL
         }";

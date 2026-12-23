@@ -17,7 +17,14 @@ namespace KitWorks.TexZero.Core
         VqBc1Shader = 8,
         BlockDctShader = 9,
         AdaptiveVqBc1_1024 = 10,
-        AdaptiveDct_1024 = 11
+        AdaptiveDct_1024 = 11,
+        YCoCgResidual1024 = 12
+    }
+
+    public enum TexZeroUvRepackChannelMode
+    {
+        AutoOverwriteUv0WhenNoTextures = 0,
+        AlwaysUseUv3 = 1
     }
 
     public enum TexZeroBlockFilter
@@ -524,11 +531,15 @@ namespace KitWorks.TexZero.Core
         public int SecondaryEmissionResolution;
         public int SecondaryNormalResolution;
 
-        // Phase 4/5: BlockDCT & Adaptive 1024x1024 settings
+        // Phase 4/5/6: BlockDCT, Adaptive 1024x1024, YCoCgResidual1024 & BC5 Normal settings
         public TexZeroDctPreset DefaultDctPreset;
         public int AdaptiveVqDictSize;
         public int UvRepackResolution;
         public int UvRepackPadding;
+        public int ResidualBaseResolution;
+        public int ResidualShapeDictSize;
+        public int ResidualGainDictSize;
+        public int SecondaryNormalBc5Resolution;
 
         public static TexZeroPresetSettings ForPreset(TexZeroQualityPreset preset)
         {
@@ -557,7 +568,11 @@ namespace KitWorks.TexZero.Core
                         DefaultDctPreset = TexZeroDctPreset.Dct256_2bpp,
                         AdaptiveVqDictSize = 512,
                         UvRepackResolution = 1024,
-                        UvRepackPadding = 6
+                        UvRepackPadding = 6,
+                        ResidualBaseResolution = 64,
+                        ResidualShapeDictSize = 128,
+                        ResidualGainDictSize = 128,
+                        SecondaryNormalBc5Resolution = 128
                     };
                 case TexZeroQualityPreset.High:
                     return new TexZeroPresetSettings
@@ -582,7 +597,11 @@ namespace KitWorks.TexZero.Core
                         DefaultDctPreset = TexZeroDctPreset.Dct512_1bpp,
                         AdaptiveVqDictSize = 1024,
                         UvRepackResolution = 1024,
-                        UvRepackPadding = 6
+                        UvRepackPadding = 6,
+                        ResidualBaseResolution = 96,
+                        ResidualShapeDictSize = 128,
+                        ResidualGainDictSize = 128,
+                        SecondaryNormalBc5Resolution = 192
                     };
                 case TexZeroQualityPreset.Balanced:
                 default:
@@ -608,7 +627,11 @@ namespace KitWorks.TexZero.Core
                         DefaultDctPreset = TexZeroDctPreset.Dct256_2bpp,
                         AdaptiveVqDictSize = 1024,
                         UvRepackResolution = 1024,
-                        UvRepackPadding = 6
+                        UvRepackPadding = 6,
+                        ResidualBaseResolution = 80,
+                        ResidualShapeDictSize = 128,
+                        ResidualGainDictSize = 128,
+                        SecondaryNormalBc5Resolution = 160
                     };
             }
         }

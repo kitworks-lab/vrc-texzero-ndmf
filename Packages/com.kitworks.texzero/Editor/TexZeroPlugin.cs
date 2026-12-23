@@ -37,6 +37,7 @@ namespace KitWorks.TexZero.Editor
             }
 
             TexZeroShaderVariantStripper.Enabled = optimizer.StripUnusedShaderVariantsOnBuild;
+            TexZeroShaderVariantStripper.StripLowPriorityAddVariants = optimizer.StripLowPriorityAddVariants;
 
             var report = new TexZeroBuildReport();
             report.UniqueAvatarOriginalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out _);

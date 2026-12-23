@@ -16,7 +16,7 @@ namespace KitWorks.TexZero.Core
         /// <summary>
         /// 1024 uints (32x32 macro-tiles):
         ///   bits [31:30] = level (0=Solid/Unused [0B], 1=Smooth256 1x1 DCT64 [8B], 2=Mid512 2x2 DCT64 [32B], 3=Full1024 4x4 DCT64 [128B])
-        ///   if level==0: bits [15:0]=rgb565, bits [23:16]=alpha8
+        ///   if level==0: bits [7:0]=R8, [15:8]=G8, [23:16]=B8, [29:24]=A6 (24-bit RGB888, zero extra bytes!)
         ///   if level>=1: bits [29:0]=baseBlockIndex into BlockWords (2 uints per 64-bit DCT block)
         /// </summary>
         public uint[] TileHeaderWords;
@@ -166,7 +166,7 @@ namespace KitWorks.TexZero.Core
                     mse1[tIdx] = sse1;
                     mse2[tIdx] = sse2;
 
-                    if (maxDev <= 0.004f)
+                    if (maxDev <= 0.0015f)
                         isSolid[tIdx] = true;
                     else
                         nonSolidActiveCount++;
@@ -307,9 +307,7 @@ namespace KitWorks.TexZero.Core
                     {
                         l0Count++;
                         Float4 m = tileMean[tIdx];
-                        uint rgb565 = BlockBC1Encoder.PackRgb565(m.X, m.Y, m.Z);
-                        uint a8 = (uint)ClampInt((int)Math.Round(Clamp01(m.W) * 255f), 0, 255);
-                        tileHeaders[tIdx] = (a8 << 16) | rgb565;
+                        tileHeaders[tIdx] = AdaptiveVqBc1Encoder.PackSolidRgb888A6(m.X, m.Y, m.Z, m.W);
                         continue;
                     }
 
@@ -413,9 +411,7 @@ namespace KitWorks.TexZero.Core
             Float4 col;
             if (lvl == 0)
             {
-                BlockBC1Encoder.UnpackRgb565(hdr & 0xFFFFu, out float r, out float g, out float b);
-                float a = ((hdr >> 16) & 0xFFu) * (1f / 255f);
-                col = new Float4(r, g, b, a);
+                col = AdaptiveVqBc1Encoder.UnpackSolidRgb888A6(hdr);
             }
             else
             {

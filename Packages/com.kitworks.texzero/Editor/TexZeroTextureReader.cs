@@ -8,6 +8,45 @@ namespace KitWorks.TexZero.Editor
 {
     public static class TexZeroTextureReader
     {
+        private struct ReadCacheKey : IEquatable<ReadCacheKey>
+        {
+            public readonly int TextureId;
+            public readonly bool LinearRead;
+            public readonly bool IsNormalMap;
+
+            public ReadCacheKey(int textureId, bool linearRead, bool isNormalMap)
+            {
+                TextureId = textureId;
+                LinearRead = linearRead;
+                IsNormalMap = isNormalMap;
+            }
+
+            public bool Equals(ReadCacheKey other) =>
+                TextureId == other.TextureId && LinearRead == other.LinearRead && IsNormalMap == other.IsNormalMap;
+
+            public override bool Equals(object obj) => obj is ReadCacheKey other && Equals(other);
+
+            public override int GetHashCode() => (TextureId * 397) ^ ((LinearRead ? 1 : 0) | (IsNormalMap ? 2 : 0));
+        }
+
+        private static int _readSessionDepth;
+        private static readonly Dictionary<ReadCacheKey, RgbaImage> _sessionReadCache = new Dictionary<ReadCacheKey, RgbaImage>(32);
+
+        /// <summary>
+        /// Begins a scoped intra-bake GPU Blit read cache session (single-threaded, ref-counted).
+        /// Eliminates duplicate Graphics.Blit + ReadPixels stalls when the same texture is read for analysis and baking.
+        /// </summary>
+        public static void BeginReadSession()
+        {
+            _readSessionDepth++;
+        }
+
+        public static void EndReadSession()
+        {
+            if (_readSessionDepth > 0) _readSessionDepth--;
+            if (_readSessionDepth == 0) _sessionReadCache.Clear();
+        }
+
         /// <summary>
         /// Reads perceptual sRGB RGBA pixels without modifying texture import settings.
         /// Prefers CPU GetPixels() when readable (works in -batchmode -nographics as well as normal Editor),
@@ -42,6 +81,18 @@ namespace KitWorks.TexZero.Editor
             int srcW = texture.width;
             int srcH = texture.height;
             if (srcW <= 0 || srcH <= 0) return null;
+
+            int desiredW = Math.Min(srcW, maxWorkingSize);
+            int desiredH = Math.Min(srcH, maxWorkingSize);
+            var cacheKey = new ReadCacheKey(texture.GetInstanceID(), linearRead, isNormalMap);
+
+            if (_readSessionDepth > 0 && _sessionReadCache.TryGetValue(cacheKey, out RgbaImage cached))
+            {
+                if (cached.Width == desiredW && cached.Height == desiredH)
+                    return cached;
+                if (cached.Width >= desiredW && cached.Height >= desiredH)
+                    return cached.ResizeBilinear(desiredW, desiredH);
+            }
 
             bool isDxt5nm = false;
             if (isNormalMap)
@@ -160,6 +211,11 @@ namespace KitWorks.TexZero.Editor
                         p[o + 3] = 1f;
                     }
                 }
+            }
+
+            if (_readSessionDepth > 0 && raw != null)
+            {
+                _sessionReadCache[cacheKey] = raw;
             }
 
             return raw;

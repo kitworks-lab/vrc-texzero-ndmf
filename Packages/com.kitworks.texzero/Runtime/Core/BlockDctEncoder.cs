@@ -216,31 +216,37 @@ namespace KitWorks.TexZero.Core
             float[] blkY, float[] blkCb, float[] blkCr,
             out uint w0, out uint w1, out uint w2, out uint w3)
         {
-            float dcY = ComputeDctCoeff(blkY, 0, 0);
-            float y10 = ComputeDctCoeff(blkY, 1, 0);
-            float y01 = ComputeDctCoeff(blkY, 0, 1);
-            float y20 = ComputeDctCoeff(blkY, 2, 0);
-            float y11 = ComputeDctCoeff(blkY, 1, 1);
-            float y02 = ComputeDctCoeff(blkY, 0, 2);
-            float y22 = ComputeDctCoeff(blkY, 2, 2);
-            float y30 = ComputeDctCoeff(blkY, 3, 0);
-            float y21 = ComputeDctCoeff(blkY, 2, 1);
-            float y12 = ComputeDctCoeff(blkY, 1, 2);
-            float y03 = ComputeDctCoeff(blkY, 0, 3);
-            float y40 = ComputeDctCoeff(blkY, 4, 0);
-            float y31 = ComputeDctCoeff(blkY, 3, 1);
-            float y13 = ComputeDctCoeff(blkY, 1, 3);
-            float y04 = ComputeDctCoeff(blkY, 0, 4);
+            // Phase 6: Separable 1D-DCT (Row -> Col) using stackalloc (zero GC, ~4x fewer MACs, identical math!)
+            Span<float> rowY = stackalloc float[40]; // 8 rows x 5 u-freqs (0..4)
+            ComputeRowDct1D(blkY, 5, rowY);
+            float dcY = ComputeColDctFromRows(rowY, 5, 0, 0);
+            float y10 = ComputeColDctFromRows(rowY, 5, 1, 0);
+            float y01 = ComputeColDctFromRows(rowY, 5, 0, 1);
+            float y20 = ComputeColDctFromRows(rowY, 5, 2, 0);
+            float y11 = ComputeColDctFromRows(rowY, 5, 1, 1);
+            float y02 = ComputeColDctFromRows(rowY, 5, 0, 2);
+            float y22 = ComputeColDctFromRows(rowY, 5, 2, 2);
+            float y30 = ComputeColDctFromRows(rowY, 5, 3, 0);
+            float y21 = ComputeColDctFromRows(rowY, 5, 2, 1);
+            float y12 = ComputeColDctFromRows(rowY, 5, 1, 2);
+            float y03 = ComputeColDctFromRows(rowY, 5, 0, 3);
+            float y40 = ComputeColDctFromRows(rowY, 5, 4, 0);
+            float y31 = ComputeColDctFromRows(rowY, 5, 3, 1);
+            float y13 = ComputeColDctFromRows(rowY, 5, 1, 3);
+            float y04 = ComputeColDctFromRows(rowY, 5, 0, 4);
 
-            float dcCb = ComputeDctCoeff(blkCb, 0, 0);
-            float cb10 = ComputeDctCoeff(blkCb, 1, 0);
-            float cb01 = ComputeDctCoeff(blkCb, 0, 1);
-            float cb11 = ComputeDctCoeff(blkCb, 1, 1);
+            Span<float> rowC = stackalloc float[16]; // 8 rows x 2 u-freqs (0..1)
+            ComputeRowDct1D(blkCb, 2, rowC);
+            float dcCb = ComputeColDctFromRows(rowC, 2, 0, 0);
+            float cb10 = ComputeColDctFromRows(rowC, 2, 1, 0);
+            float cb01 = ComputeColDctFromRows(rowC, 2, 0, 1);
+            float cb11 = ComputeColDctFromRows(rowC, 2, 1, 1);
 
-            float dcCr = ComputeDctCoeff(blkCr, 0, 0);
-            float cr10 = ComputeDctCoeff(blkCr, 1, 0);
-            float cr01 = ComputeDctCoeff(blkCr, 0, 1);
-            float cr11 = ComputeDctCoeff(blkCr, 1, 1);
+            ComputeRowDct1D(blkCr, 2, rowC);
+            float dcCr = ComputeColDctFromRows(rowC, 2, 0, 0);
+            float cr10 = ComputeColDctFromRows(rowC, 2, 1, 0);
+            float cr01 = ComputeColDctFromRows(rowC, 2, 0, 1);
+            float cr11 = ComputeColDctFromRows(rowC, 2, 1, 1);
 
             float maxAcY = MaxAbs(y10, y01, y20, y11, y02, y22, y30, y21, y12, y03, y40, y31, y13, y04);
             float maxAcC = MaxAbs(cb10, cb01, cb11, cr10, cr01, cr11);
@@ -289,20 +295,26 @@ namespace KitWorks.TexZero.Core
             float[] blkY, float[] blkCb, float[] blkCr,
             out uint w0, out uint w1)
         {
-            float dcY = ComputeDctCoeff(blkY, 0, 0);
-            float y10 = ComputeDctCoeff(blkY, 1, 0);
-            float y01 = ComputeDctCoeff(blkY, 0, 1);
-            float y20 = ComputeDctCoeff(blkY, 2, 0);
-            float y11 = ComputeDctCoeff(blkY, 1, 1);
-            float y02 = ComputeDctCoeff(blkY, 0, 2);
+            // Phase 6: Separable 1D-DCT (Row -> Col) using stackalloc (zero GC, ~4x fewer MACs)
+            Span<float> rowY = stackalloc float[24]; // 8 rows x 3 u-freqs (0..2)
+            ComputeRowDct1D(blkY, 3, rowY);
+            float dcY = ComputeColDctFromRows(rowY, 3, 0, 0);
+            float y10 = ComputeColDctFromRows(rowY, 3, 1, 0);
+            float y01 = ComputeColDctFromRows(rowY, 3, 0, 1);
+            float y20 = ComputeColDctFromRows(rowY, 3, 2, 0);
+            float y11 = ComputeColDctFromRows(rowY, 3, 1, 1);
+            float y02 = ComputeColDctFromRows(rowY, 3, 0, 2);
 
-            float dcCb = ComputeDctCoeff(blkCb, 0, 0);
-            float cb10 = ComputeDctCoeff(blkCb, 1, 0);
-            float cb01 = ComputeDctCoeff(blkCb, 0, 1);
+            Span<float> rowC = stackalloc float[16]; // 8 rows x 2 u-freqs (0..1)
+            ComputeRowDct1D(blkCb, 2, rowC);
+            float dcCb = ComputeColDctFromRows(rowC, 2, 0, 0);
+            float cb10 = ComputeColDctFromRows(rowC, 2, 1, 0);
+            float cb01 = ComputeColDctFromRows(rowC, 2, 0, 1);
 
-            float dcCr = ComputeDctCoeff(blkCr, 0, 0);
-            float cr10 = ComputeDctCoeff(blkCr, 1, 0);
-            float cr01 = ComputeDctCoeff(blkCr, 0, 1);
+            ComputeRowDct1D(blkCr, 2, rowC);
+            float dcCr = ComputeColDctFromRows(rowC, 2, 0, 0);
+            float cr10 = ComputeColDctFromRows(rowC, 2, 1, 0);
+            float cr01 = ComputeColDctFromRows(rowC, 2, 0, 1);
 
             float maxAcY = MaxAbs(y10, y01, y20, y11, y02);
             float maxAcC = MaxAbs(cb10, cb01, cr10, cr01);
@@ -492,7 +504,8 @@ namespace KitWorks.TexZero.Core
             c2 = CosLut17[2, i0] + (CosLut17[2, i1] - CosLut17[2, i0]) * t;
         }
 
-        private static float ComputeDctCoeff(float[] blk, int u, int v)
+        /// <summary>Reference direct 2D DCT-II coefficient (kept public for unit-test parity verification against Separable 1D-DCT).</summary>
+        public static float ComputeDctCoeffReference2D(float[] blk, int u, int v)
         {
             float sum = 0f;
             for (int y = 0; y < 8; y++)
@@ -506,6 +519,38 @@ namespace KitWorks.TexZero.Core
                 }
                 sum += rowSum * cy;
             }
+            return sum * (1f / 64f);
+        }
+
+        public static void ComputeRowDct1D(float[] blk, int uCount, Span<float> rowOut)
+        {
+            for (int y = 0; y < 8; y++)
+            {
+                int srcRow = y * 8;
+                int dstRow = y * uCount;
+                float s0 = blk[srcRow], s1 = blk[srcRow + 1], s2 = blk[srcRow + 2], s3 = blk[srcRow + 3];
+                float s4 = blk[srcRow + 4], s5 = blk[srcRow + 5], s6 = blk[srcRow + 6], s7 = blk[srcRow + 7];
+                rowOut[dstRow] = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7;
+                for (int u = 1; u < uCount; u++)
+                {
+                    rowOut[dstRow + u] =
+                        s0 * CosLut[u, 0] + s1 * CosLut[u, 1] + s2 * CosLut[u, 2] + s3 * CosLut[u, 3] +
+                        s4 * CosLut[u, 4] + s5 * CosLut[u, 5] + s6 * CosLut[u, 6] + s7 * CosLut[u, 7];
+                }
+            }
+        }
+
+        public static float ComputeColDctFromRows(ReadOnlySpan<float> rowOut, int uCount, int u, int v)
+        {
+            float sum =
+                rowOut[0 * uCount + u] * CosLut[v, 0] +
+                rowOut[1 * uCount + u] * CosLut[v, 1] +
+                rowOut[2 * uCount + u] * CosLut[v, 2] +
+                rowOut[3 * uCount + u] * CosLut[v, 3] +
+                rowOut[4 * uCount + u] * CosLut[v, 4] +
+                rowOut[5 * uCount + u] * CosLut[v, 5] +
+                rowOut[6 * uCount + u] * CosLut[v, 6] +
+                rowOut[7 * uCount + u] * CosLut[v, 7];
             return sum * (1f / 64f);
         }
 

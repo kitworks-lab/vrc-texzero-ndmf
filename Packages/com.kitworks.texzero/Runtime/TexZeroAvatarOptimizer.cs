@@ -53,10 +53,16 @@ namespace KitWorks.TexZero
         public TexZeroBlockFilter DefaultBlockFilter = TexZeroBlockFilter.Rgss4x;
         public TexZeroPaletteFilterMode DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
         public TexZeroDctPreset DefaultDctPreset = TexZeroDctPreset.Dct256_2bpp;
-        [Tooltip("Non-destructively repack UV islands into UV3 by detail importance (zero extra GPU cost, +0 triangles, 100% BlendShapes preserved).")]
+        [Tooltip("Non-destructively repack UV islands by detail importance (zero extra GPU cost, +0 triangles, 100% BlendShapes preserved).")]
         public bool EnableImportanceUvRepack = false;
+        [Tooltip("AutoOverwriteUv0WhenNoTextures overwrites UV0 on cloned meshes (+0 bytes mesh overhead) when no UV0 textures or shared-vertex collisions exist; otherwise falls back to UV3.")]
+        public TexZeroUvRepackChannelMode UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
         [Tooltip("Strip unused VRChat-avatar shader variants (lightmaps, fog, instancing, meta) via IPreprocessShaders on build.")]
         public bool StripUnusedShaderVariantsOnBuild = true;
+        [Tooltip("Also strip low-priority ForwardAdd cookie variants (POINT_COOKIE, DIRECTIONAL_COOKIE) while preserving 100% of VRChat essential lights & shadows.")]
+        public bool StripLowPriorityAddVariants = true;
+        [Tooltip("Use lightweight Bilinear/Point filter in ForwardAdd point-light passes for faster runtime GPU and smaller Shader AB.")]
+        public bool FastForwardAdd = true;
 
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;

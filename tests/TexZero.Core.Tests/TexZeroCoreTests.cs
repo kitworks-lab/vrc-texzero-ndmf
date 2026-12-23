@@ -793,5 +793,326 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Contains("#define TZ_USE_REPACKED_UV", gAdct.ShaderSource);
             Assert.Contains("static const uint4 _TZ_Blob[TZ_BLOB_UINT4S]", gAdct.ShaderSource);
         }
+
+        [Fact]
+        public void Phase6_YCoCgResidual1024_BreaksSolidCeiling_AndExcelsAcrossAllFour1024pxPatterns()
+        {
+            var patterns = new (string name, RgbaImage img, double minPsnr)[]
+            {
+                ("1. SOLID", ProceduralTextureFactory.CreateSolidColor(1024), 50.0),
+                ("2. GRADIENT", ProceduralTextureFactory.CreateSmoothGradient(1024), 45.0),
+                ("3. ANIME", ProceduralTextureFactory.CreateAnimeCostumePattern(1024), 34.0),
+                ("4. LOGO", ProceduralTextureFactory.CreateSharpLogoAndStripes(1024), 34.0)
+            };
+
+            foreach (var (name, orig, minPsnr) in patterns)
+            {
+                YCoCgResidualResult enc = YCoCgResidualEncoder.Encode(orig, targetBaseRes: 80, maxShapeDict: 128, maxGainDict: 128);
+                Assert.True(enc.TotalUint4s <= YCoCgResidualEncoder.HardMaxUint4s, $"{name} exceeded 60 KB: {enc.TotalConstantBytes} B");
+                RgbaImage dec = YCoCgResidualEncoder.Decode(enc, 1024, 1024, bilinear: true);
+                QualityMetrics qm = ImageMetrics.Compute(orig, dec);
+                _output.WriteLine($"[YCoCgResidual1024] {name}: PSNR={qm.PsnrRgbDb:F2} dB, SSIM={qm.Ssim:F4}, Blob={enc.TotalConstantBytes / 1024.0:F1} KB, Time={enc.EncodeTimeMs:F1} ms | {enc.BuildLevelSummary()}");
+                Assert.True(qm.PsnrRgbDb >= minPsnr, $"{name} PSNR {qm.PsnrRgbDb:F2} < expected {minPsnr:F2} dB");
+            }
+        }
+
+        [Fact]
+        public void Phase6_AdaptiveVqBc1_Rgb888Level0_D4Symmetry_AndGlobalLbgRefinement_EmpiricalComparison()
+        {
+            // 1. Level 0 RGB888+A6 breaks the old 39.58 dB RGB565 ceiling on 1. SOLID -> 50+ dB!
+            RgbaImage solid = ProceduralTextureFactory.CreateSolidColor(1024);
+            AdaptiveVqBc1Result solidEnc = AdaptiveVqBc1Encoder.Encode(solid, maxDictSize: 512, useD4Symmetry: true);
+            RgbaImage solidDec = AdaptiveVqBc1Encoder.Decode(solidEnc, 1024, 1024, bilinear: true);
+            QualityMetrics solidQm = ImageMetrics.Compute(solid, solidDec);
+            _output.WriteLine($"[AdaptiveVqBc1 Phase 6 SOLID] PSNR={solidQm.PsnrRgbDb:F2} dB, SSIM={solidQm.Ssim:F4}, Blob={solidEnc.TotalConstantBytes / 1024.0:F1} KB");
+            Assert.True(solidQm.PsnrRgbDb > 50.0, $"Expected SOLID PSNR > 50 dB with RGB888 Level 0, got {solidQm.PsnrRgbDb:F2} dB");
+
+            // 2. Empirically compare D4=true (D=512, 12b) vs D4=true (D=256, 11b) vs D4=false (D=1024, 10b) vs YCoCgResidual1024
+            // Including a dense synthetic avatar-like texture (hair strands + plaid + blush + eye highlights) that saturates 60 KB!
+            var denseAvatar = new RgbaImage(1024, 1024);
+            for (int y = 0; y < 1024; y++)
+            {
+                float v = y / 1023f;
+                for (int x = 0; x < 1024; x++)
+                {
+                    float u = x / 1023f;
+                    float r, g, b;
+                    if (y < 512 && x < 512)
+                    {
+                        // Smooth skin + cheek blush + sharp eye iris & eyelash
+                        float dx = (u - 0.25f) * 4f, dy = (v - 0.25f) * 4f;
+                        float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+                        r = 0.96f - 0.08f * (float)Math.Exp(-((u - 0.15f) * (u - 0.15f) + (v - 0.15f) * (v - 0.15f)) * 40f);
+                        g = 0.85f - 0.14f * (float)Math.Exp(-((u - 0.15f) * (u - 0.15f) + (v - 0.15f) * (v - 0.15f)) * 40f);
+                        b = 0.80f - 0.10f * (float)Math.Exp(-((u - 0.15f) * (u - 0.15f) + (v - 0.15f) * (v - 0.15f)) * 40f);
+                        if (dist < 0.35f) { r = 0.15f + 0.45f * dist; g = 0.55f + 0.35f * (1f - dist); b = 0.85f; }
+                        if (Math.Abs(dist - 0.35f) < 0.03f) { r = 0.12f; g = 0.10f; b = 0.15f; }
+                    }
+                    else if (y < 512)
+                    {
+                        // Fine diagonal hair strands with specular highlight band
+                        float strand = 0.5f + 0.5f * (float)Math.Sin((u * 90f + v * 28f + 0.4f * Math.Sin(v * 18f)) * Math.PI);
+                        float spec = (float)Math.Exp(-(v - 0.25f) * (v - 0.25f) * 80f);
+                        r = Math.Min(1f, 0.58f + 0.18f * strand + 0.22f * spec);
+                        g = Math.Min(1f, 0.50f + 0.16f * strand + 0.20f * spec);
+                        b = Math.Min(1f, 0.44f + 0.14f * strand + 0.18f * spec);
+                    }
+                    else
+                    {
+                        // Crisp costume plaid + thin lace border
+                        bool sx = ((x % 24) < 3) || ((x % 24) == 12);
+                        bool sy = ((y % 24) < 3) || ((y % 24) == 12);
+                        float shade = 0.85f + 0.12f * (float)Math.Sin(u * 14f) * (float)Math.Cos(v * 10f);
+                        r = (sx || sy ? 0.65f : 0.32f) * shade;
+                        g = (sx && sy ? 0.20f : (sx || sy ? 0.28f : 0.29f)) * shade;
+                        b = (sx || sy ? 0.24f : 0.34f) * shade;
+                    }
+                    denseAvatar.SetPixel(x, y, new Float4(r, g, b, 1f));
+                }
+            }
+
+            var testImgs = new (string name, RgbaImage img)[]
+            {
+                ("2. GRADIENT", ProceduralTextureFactory.CreateSmoothGradient(1024)),
+                ("3. ANIME", ProceduralTextureFactory.CreateAnimeCostumePattern(1024)),
+                ("4. LOGO", ProceduralTextureFactory.CreateSharpLogoAndStripes(1024)),
+                ("5. DENSE_AVATAR", denseAvatar)
+            };
+
+            foreach (var (name, orig) in testImgs)
+            {
+                AdaptiveVqBc1Result d4On512 = AdaptiveVqBc1Encoder.Encode(orig, maxDictSize: 512, useD4Symmetry: true);
+                QualityMetrics qD4On512 = ImageMetrics.Compute(orig, AdaptiveVqBc1Encoder.Decode(d4On512, 1024, 1024, true));
+
+                AdaptiveVqBc1Result d4On256 = AdaptiveVqBc1Encoder.Encode(orig, maxDictSize: 256, useD4Symmetry: true);
+                QualityMetrics qD4On256 = ImageMetrics.Compute(orig, AdaptiveVqBc1Encoder.Decode(d4On256, 1024, 1024, true));
+
+                AdaptiveVqBc1Result d4Off1024 = AdaptiveVqBc1Encoder.Encode(orig, maxDictSize: 1024, useD4Symmetry: false);
+                QualityMetrics qD4Off1024 = ImageMetrics.Compute(orig, AdaptiveVqBc1Encoder.Decode(d4Off1024, 1024, 1024, true));
+
+                YCoCgResidualResult res18b = YCoCgResidualEncoder.Encode(orig, targetBaseRes: 80, maxShapeDict: 128, maxGainDict: 128);
+                QualityMetrics qRes18b = ImageMetrics.Compute(orig, YCoCgResidualEncoder.Decode(res18b, 1024, 1024, true));
+
+                YCoCgResidualResult res16b = YCoCgResidualEncoder.Encode(orig, targetBaseRes: 80, maxShapeDict: 64, maxGainDict: 64);
+                QualityMetrics qRes16b = ImageMetrics.Compute(orig, YCoCgResidualEncoder.Decode(res16b, 1024, 1024, true));
+
+                YCoCgResidualResult res15b = YCoCgResidualEncoder.Encode(orig, targetBaseRes: 80, maxShapeDict: 64, maxGainDict: 32);
+                QualityMetrics qRes15b = ImageMetrics.Compute(orig, YCoCgResidualEncoder.Decode(res15b, 1024, 1024, true));
+
+                YCoCgResidualResult res14b = YCoCgResidualEncoder.Encode(orig, targetBaseRes: 80, maxShapeDict: 64, maxGainDict: 16);
+                QualityMetrics qRes14b = ImageMetrics.Compute(orig, YCoCgResidualEncoder.Decode(res14b, 1024, 1024, true));
+
+                _output.WriteLine($"=== {name} ===");
+                _output.WriteLine($"  AVQ D=512+D4(12b): PSNR={qD4On512.PsnrRgbDb:F2} dB, SSIM={qD4On512.Ssim:F4}, L2={d4On512.Level2TileCount}, Blob={d4On512.TotalConstantBytes / 1024.0:F1} KB, {d4On512.EncodeTimeMs:F0}ms");
+                _output.WriteLine($"  AVQ D=256+D4(11b): PSNR={qD4On256.PsnrRgbDb:F2} dB, SSIM={qD4On256.Ssim:F4}, L2={d4On256.Level2TileCount}, Blob={d4On256.TotalConstantBytes / 1024.0:F1} KB, {d4On256.EncodeTimeMs:F0}ms");
+                _output.WriteLine($"  AVQ D=1024(10b)  : PSNR={qD4Off1024.PsnrRgbDb:F2} dB, SSIM={qD4Off1024.Ssim:F4}, L2={d4Off1024.Level2TileCount}, Blob={d4Off1024.TotalConstantBytes / 1024.0:F1} KB, {d4Off1024.EncodeTimeMs:F0}ms");
+                _output.WriteLine($"  Res 18b(128/128) : PSNR={qRes18b.PsnrRgbDb:F2} dB, SSIM={qRes18b.Ssim:F4}, Base={res18b.BaseWidth}, L2={res18b.Level2TileCount}, Blob={res18b.TotalConstantBytes / 1024.0:F1} KB, {res18b.EncodeTimeMs:F0}ms");
+                _output.WriteLine($"  Res 16b(64/64)   : PSNR={qRes16b.PsnrRgbDb:F2} dB, SSIM={qRes16b.Ssim:F4}, Base={res16b.BaseWidth}, L2={res16b.Level2TileCount}, Blob={res16b.TotalConstantBytes / 1024.0:F1} KB, {res16b.EncodeTimeMs:F0}ms");
+                _output.WriteLine($"  Res 15b(64/32)   : PSNR={qRes15b.PsnrRgbDb:F2} dB, SSIM={qRes15b.Ssim:F4}, Base={res15b.BaseWidth}, L2={res15b.Level2TileCount}, Blob={res15b.TotalConstantBytes / 1024.0:F1} KB, {res15b.EncodeTimeMs:F0}ms");
+                _output.WriteLine($"  Res 14b(64/16)   : PSNR={qRes14b.PsnrRgbDb:F2} dB, SSIM={qRes14b.Ssim:F4}, Base={res14b.BaseWidth}, L2={res14b.Level2TileCount}, Blob={res14b.TotalConstantBytes / 1024.0:F1} KB, {res14b.EncodeTimeMs:F0}ms");
+
+                Assert.True(d4On512.TotalUint4s <= AdaptiveVqBc1Encoder.HardMaxUint4s);
+                Assert.True(d4On512.UseD4Symmetry);
+                Assert.True(qD4On512.PsnrRgbDb > 30.0);
+            }
+        }
+
+        [Fact]
+        public void Phase6_Bc5CompressedNormal_Achieves4xTo6xPixelsInSame8KbBudget_WithHigherAccuracyThan64pxUncompressed()
+        {
+            // Synthesize a detailed 256x256 tangent-space hair/cloth normal map
+            const int res = 256;
+            var normImg = new RgbaImage(res, res);
+            for (int y = 0; y < res; y++)
+            {
+                float v = (y + 0.5f) / res;
+                for (int x = 0; x < res; x++)
+                {
+                    float u = (x + 0.5f) / res;
+                    float nx = 0.45f * (float)Math.Sin(u * 48.0 * Math.PI + Math.Sin(v * 12.0) * 2.0);
+                    float ny = 0.35f * (float)Math.Cos(v * 36.0 * Math.PI);
+                    float nz = (float)Math.Sqrt(Math.Max(0.01f, 1f - nx * nx - ny * ny));
+                    normImg.SetPixel(x, y, new Float4(nx * 0.5f + 0.5f, ny * 0.5f + 0.5f, nz * 0.5f + 0.5f, 1f));
+                }
+            }
+
+            // Phase 5 baseline: 64x64 8bpc uncompressed (8 KB = 512 uint4)
+            PackedNormal2ChResult legacy = SecondarySlotEncoder.EncodeNormal2Ch(normImg, targetResolution: 64, bitsPerChannel: 8, maxUint4Budget: 512);
+            // Phase 6: 160x160 VQ-BC5-96 inside the SAME 8 KB (512 uint4) budget! (6.25x more pixels!)
+            PackedNormalBc5Result bc5 = SecondarySlotEncoder.EncodeNormalBc5(normImg, targetResolution: 160, maxUint4Budget: 512);
+
+            Assert.True(bc5.TotalUint4s <= 512, $"BC5 normal exceeded 512 uint4 budget: {bc5.TotalUint4s}");
+            Assert.True(bc5.Width >= 128, $"Expected BC5 normal resolution >= 128, got {bc5.Width}");
+
+            double mseLegacy = 0.0, mseBc5 = 0.0;
+            for (int y = 0; y < res; y++)
+            {
+                float v = (y + 0.5f) / res;
+                for (int x = 0; x < res; x++)
+                {
+                    float u = (x + 0.5f) / res;
+                    Float4 orig = normImg.GetPixel(x, y);
+                    float ox = orig.X * 2f - 1f, oy = orig.Y * 2f - 1f, oz = orig.Z * 2f - 1f;
+                    Float3 l = SecondarySlotEncoder.EvaluateNormal2Ch(legacy, u, v, 1f);
+                    Float3 b = SecondarySlotEncoder.EvaluateNormalBc5(bc5, u, v, 1f);
+                    mseLegacy += (ox - l.X) * (ox - l.X) + (oy - l.Y) * (oy - l.Y) + (oz - l.Z) * (oz - l.Z);
+                    mseBc5 += (ox - b.X) * (ox - b.X) + (oy - b.Y) * (oy - b.Y) + (oz - b.Z) * (oz - b.Z);
+                }
+            }
+            mseLegacy /= (res * res * 3.0);
+            mseBc5 /= (res * res * 3.0);
+            _output.WriteLine($"Normal Map MSE (256px high-freq folds): Legacy 64px 8bpc ({legacy.TotalBytes} B) = {mseLegacy:F5} vs Phase 6 {bc5.Width}px BC5 ({bc5.TotalBytes} B, VQ={bc5.IsVq}, D={bc5.DictSize}) = {mseBc5:F5}");
+            Assert.True(mseBc5 < mseLegacy * 0.5, $"Expected BC5 normal MSE ({mseBc5:F5}) to be <50% of 64px legacy ({mseLegacy:F5})!");
+        }
+
+        [Fact]
+        public void Phase6_Separable1DDct_MatchesDirect2DDctReferenceExactly()
+        {
+            var rng = new Random(12345);
+            var blk = new float[64];
+            for (int i = 0; i < 64; i++) blk[i] = (float)rng.NextDouble();
+
+            Span<float> rowOut = stackalloc float[40];
+            BlockDctEncoder.ComputeRowDct1D(blk, 5, rowOut);
+
+            float maxDiff = 0f;
+            for (int v = 0; v < 5; v++)
+            {
+                for (int u = 0; u < 5; u++)
+                {
+                    float refVal = BlockDctEncoder.ComputeDctCoeffReference2D(blk, u, v);
+                    float sepVal = BlockDctEncoder.ComputeColDctFromRows(rowOut, 5, u, v);
+                    float diff = Math.Abs(refVal - sepVal);
+                    if (diff > maxDiff) maxDiff = diff;
+                }
+            }
+            _output.WriteLine($"Separable 1D-DCT vs 2D-DCT max abs diff = {maxDiff:E3}");
+            Assert.True(maxDiff < 1e-5f, $"Separable 1D-DCT diverged from 2D reference: {maxDiff}");
+        }
+
+        [Fact]
+        public void Phase6_UvRepacker_FrontierBfsDilate_AndSubmeshVertexCollisionCheck()
+        {
+            // 1. Submesh vertex collision checks
+            var disjointSubmeshes = new List<int[]>
+            {
+                new[] { 0, 1, 2, 0, 2, 3 },
+                new[] { 4, 5, 6, 4, 6, 7 }
+            };
+            Assert.False(UvImportanceRepacker.HasSubmeshVertexCollision(disjointSubmeshes, new[] { 0 }));
+            Assert.False(UvImportanceRepacker.HasSubmeshVertexCollision(disjointSubmeshes, new[] { 1 }));
+
+            var collidingSubmeshes = new List<int[]>
+            {
+                new[] { 0, 1, 2 },
+                new[] { 2, 3, 4 } // vertex 2 shared!
+            };
+            Assert.True(UvImportanceRepacker.HasSubmeshVertexCollision(collidingSubmeshes, new[] { 0 }));
+            Assert.True(UvImportanceRepacker.HasSubmeshVertexCollision(collidingSubmeshes, new[] { 1 }));
+            // Both submeshes owned by the same material -> no collision with OTHER materials!
+            Assert.False(UvImportanceRepacker.HasSubmeshVertexCollision(collidingSubmeshes, new[] { 0, 1 }));
+
+            // 2. Frontier BFS Dilate speed & correctness on 1024x1024 canvas
+            const int res = 1024;
+            var pixels = new float[res * res * 4];
+            var valid = new bool[res * res];
+            var owner = new int[res * res];
+            // Seed a 128x128 red island at (100,100) and a 128x128 green island at (300,300)
+            for (int y = 100; y < 228; y++)
+            {
+                for (int x = 100; x < 228; x++)
+                {
+                    int idx = y * res + x;
+                    valid[idx] = true; owner[idx] = 1;
+                    pixels[idx * 4] = 0.9f; pixels[idx * 4 + 1] = 0.1f; pixels[idx * 4 + 2] = 0.1f; pixels[idx * 4 + 3] = 1f;
+                }
+            }
+            for (int y = 300; y < 428; y++)
+            {
+                for (int x = 300; x < 428; x++)
+                {
+                    int idx = y * res + x;
+                    valid[idx] = true; owner[idx] = 2;
+                    pixels[idx * 4] = 0.1f; pixels[idx * 4 + 1] = 0.9f; pixels[idx * 4 + 2] = 0.1f; pixels[idx * 4 + 3] = 1f;
+                }
+            }
+            var islands = new List<UvRepackedIsland>
+            {
+                new UvRepackedIsland { IslandId = 0, DstX = 100, DstY = 100, DstW = 128, DstH = 128 },
+                new UvRepackedIsland { IslandId = 1, DstX = 300, DstY = 300, DstW = 128, DstH = 128 }
+            };
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            UvImportanceRepacker.DilateFrontierBfs(pixels, valid, owner, res, dilatePasses: 8, islands: islands);
+            sw.Stop();
+            _output.WriteLine($"Frontier BFS Dilate (1024x1024, 8 passes): {sw.Elapsed.TotalMilliseconds:F2} ms");
+
+            // Pixel 7px outside red island must be red and owned by island 1
+            int pRed = 150 * res + (228 + 6);
+            Assert.True(valid[pRed]);
+            Assert.Equal(1, owner[pRed]);
+            Assert.True(pixels[pRed * 4] > 0.85f && pixels[pRed * 4 + 1] < 0.15f);
+
+            // Pixel 12px outside red island must still be untouched (8 passes only)
+            int pFar = 150 * res + (228 + 12);
+            Assert.False(valid[pFar]);
+        }
+
+        [Fact]
+        public void Phase6_BakedShaderGenerator_EmitsYCoCgResidual_Bc5Normal_RimBc1_PassPruning_AndUv0Overwrite()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            YCoCgResidualResult res = YCoCgResidualEncoder.Encode(anime, targetBaseRes: 64, maxConstantBytes: 40000);
+            PackedNormalBc5Result bc5 = SecondarySlotEncoder.EncodeNormalBc5(anime, targetResolution: 128, maxUint4Budget: 400);
+            BlockBC1Result rimBc1 = BlockBC1Encoder.Encode(anime, targetResolution: 64, maxConstantBytes: 4096);
+            BlockBC1Result blBc1 = BlockBC1Encoder.Encode(anime, targetResolution: 64, maxConstantBytes: 4096);
+
+            // OutlineUsesMain=false, no OutlineWidthMask, no AlphaMask -> FORWARD_OUTLINE must NOT include TZ_INCLUDE_BLOB!
+            GeneratedBlobShaderInfo infoOutlinePruned = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p6res0011223344",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                UseRepackedUv = true,
+                RepackedUvOnUv0 = true,
+                OutlineUsesMain = false,
+                FastForwardAdd = true,
+                StripUnusedVariants = true,
+                StripLowPriorityAddVariants = true,
+                MainYCoCgResidual = res,
+                BumpMapBc5 = bc5,
+                RimColorTex = rimBc1,
+                BacklightColorTex = blBc1
+            });
+
+            Assert.True(infoOutlinePruned.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_MAIN_MODE_YCOCG_RESIDUAL", infoOutlinePruned.ShaderSource);
+            Assert.Contains("#define TZ_HAS_SEC_BUMPMAP_BC5", infoOutlinePruned.ShaderSource);
+            Assert.Contains("#define TZ_HAS_SEC_RIM_COLOR_BC1", infoOutlinePruned.ShaderSource);
+            Assert.Contains("#define TZ_HAS_SEC_BACKLIGHT_COLOR_BC1", infoOutlinePruned.ShaderSource);
+            Assert.Contains("#define TZ_REPACKED_ON_UV0", infoOutlinePruned.ShaderSource);
+            Assert.Contains("#define TZ_OUTLINE_USES_MAIN 0", infoOutlinePruned.ShaderSource);
+            Assert.Contains("#define TZ_FAST_FORWARD_ADD 1", infoOutlinePruned.ShaderSource);
+            Assert.DoesNotContain("#pragma multi_compile_fragment POINT DIRECTIONAL SPOT POINT_COOKIE", infoOutlinePruned.ShaderSource);
+
+            // Verify FORWARD_OUTLINE pass does NOT include TexZeroBlockCommon.hlsl when OutlineUsesMain==false!
+            int olPassIdx = infoOutlinePruned.ShaderSource.IndexOf("Name \"FORWARD_OUTLINE\"", StringComparison.Ordinal);
+            int faPassIdx = infoOutlinePruned.ShaderSource.IndexOf("Name \"FORWARD_ADD\"", StringComparison.Ordinal);
+            Assert.True(olPassIdx > 0 && faPassIdx > olPassIdx);
+            string olPassBlock = infoOutlinePruned.ShaderSource.Substring(olPassIdx, faPassIdx - olPassIdx);
+            Assert.DoesNotContain("TZ_INCLUDE_BLOB", olPassBlock);
+            Assert.DoesNotContain("TexZeroBlockCommon.hlsl", olPassBlock);
+
+            // Verify hasOutline=false omits LIL_FEATURE_OUTLINE_RECEIVE_SHADOW!
+            GeneratedBlobShaderInfo infoNoOutline = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p6res0011223355",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = res
+            });
+            Assert.DoesNotContain("LIL_FEATURE_OUTLINE_RECEIVE_SHADOW", infoNoOutline.ShaderSource);
+        }
     }
 }

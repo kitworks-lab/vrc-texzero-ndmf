@@ -569,6 +569,7 @@ namespace KitWorks.TexZero.Tests
             var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
             opt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
             opt.QualityPreset = TexZeroQualityPreset.Balanced;
+            opt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AlwaysUseUv3;
             opt.PreBakeOutputFolder = TempAssetDir + "/Phase5Cache";
 
             opt.MaterialRules.Add(new TexZeroMaterialRule
@@ -671,6 +672,7 @@ namespace KitWorks.TexZero.Tests
             origSmr.sharedMaterial = matAvqEdgeRepack;
             var prevOpt = dummyOrigGo.AddComponent<TexZeroAvatarOptimizer>();
             prevOpt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
+            prevOpt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AlwaysUseUv3;
             prevOpt.BakedShaderCache = opt.BakedShaderCache;
             prevOpt.MaterialRules.Add(new TexZeroMaterialRule
             {
@@ -839,6 +841,230 @@ namespace KitWorks.TexZero.Tests
                 }
                 if (Directory.Exists(outDir)) { try { Directory.Delete(outDir, true); } catch { } }
             }
+        }
+
+        [Test]
+        public void Phase6_YCoCgResidual1024_Bc5Normal_RimBc1_Uv0DirectOverwrite_CollisionFallback_AndPreview()
+        {
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Shader lilTransOutline = Shader.Find("Hidden/lilToonTransparentOutline");
+            Assert.IsNotNull(lilOutline);
+            Assert.IsNotNull(lilTransOutline);
+
+            Texture2D texAnime = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(512), "TexP6Anime");
+            Texture2D texGrad = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(512), "TexP6Grad");
+            Texture2D texBump = CreateNormalTexture(128, "TexP6Normal128");
+            Texture2D texRimColor = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(64), "TexP6RimColor");
+            Texture2D texBacklight = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(64), "TexP6Backlight");
+
+            // 1. Clean disjoint multi-island SkinnedMeshRenderer -> MUST overwrite UV0 directly (mesh.uv4 EMPTY, BlendShape 100% kept!)
+            Mesh uv0EligibleMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P6Uv0Mesh");
+            Vector2[] origUv0 = (Vector2[])uv0EligibleMesh.uv.Clone();
+
+            // 2. Two-submesh mesh with a SHARED vertex across submeshes -> MUST safely fall back to UV3 (mesh.uv4 populated, UV0 untouched!)
+            Mesh collidingMesh = CreateSharedVertexTwoSubmeshMesh("P6CollidingMesh");
+            Vector2[] origCollidingUv0 = (Vector2[])collidingMesh.uv.Clone();
+
+            Material matResidual = CreateLilMaterial(lilOutline, "MatP6Residual", texAnime);
+            matResidual.SetFloat("_UseBumpMap", 1f);
+            matResidual.SetTexture("_BumpMap", texBump);
+            matResidual.SetFloat("_UseRim", 1f);
+            matResidual.SetTexture("_RimColorTex", texRimColor);
+            matResidual.SetFloat("_UseBacklight", 1f);
+            matResidual.SetTexture("_BacklightColorTex", texBacklight);
+
+            Material matAvqColliding = CreateLilMaterial(lilTransOutline, "MatP6AvqCollide", texGrad);
+            Material matOtherKeep = CreateLilMaterial(lilOutline, "MatP6OtherKeep", texGrad);
+
+            var avatar = new GameObject("Phase6Avatar");
+            _createdObjects.Add(avatar);
+
+            var smrGo1 = new GameObject("PartResidualUv0");
+            smrGo1.transform.SetParent(avatar.transform, false);
+            var smr1 = smrGo1.AddComponent<SkinnedMeshRenderer>();
+            smr1.sharedMesh = uv0EligibleMesh;
+            smr1.sharedMaterial = matResidual;
+
+            var smrGo2 = new GameObject("PartCollideUv3");
+            smrGo2.transform.SetParent(avatar.transform, false);
+            var smr2 = smrGo2.AddComponent<SkinnedMeshRenderer>();
+            smr2.sharedMesh = collidingMesh;
+            smr2.sharedMaterials = new[] { matAvqColliding, matOtherKeep };
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
+            opt.QualityPreset = TexZeroQualityPreset.Balanced;
+            opt.EnableImportanceUvRepack = true;
+            opt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+            opt.StripUnusedShaderVariantsOnBuild = true;
+            opt.StripLowPriorityAddVariants = true;
+            opt.PreBakeOutputFolder = TempAssetDir + "/Phase6Cache";
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matResidual, MainTexMode = TexZeroMode.YCoCgResidual1024, OverrideBlockFilter = true, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matAvqColliding, MainTexMode = TexZeroMode.AdaptiveVqBc1_1024, OverrideBlockFilter = true, BlockFilter = TexZeroBlockFilter.Rgss4x });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matOtherKeep, MainTexMode = TexZeroMode.KeepTexture });
+
+            int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(2, baked, "Expected both YCoCgResidual1024 and AdaptiveVqBc1_1024 shaders to pre-bake.");
+            foreach (TexZeroBakedShaderEntry e in opt.BakedShaderCache.Entries)
+            {
+                Assert.IsNotNull(e.BakedShader);
+                AssertZeroShaderErrorsAndWarnings(e.BakedShader);
+                Assert.LessOrEqual(e.TotalConstantBytes, 61440);
+            }
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            // Verify Material 1 (YCoCgResidual1024 + BC5 normal + RGB BC1 Rim/Backlight + UV0 Direct Overwrite)
+            Assert.IsNull(smr1.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(smr1.sharedMaterial.GetTexture("_BumpMap"));
+            Assert.IsNull(smr1.sharedMaterial.GetTexture("_RimColorTex"));
+            Assert.IsNull(smr1.sharedMaterial.GetTexture("_BacklightColorTex"));
+
+            Mesh outUv0Mesh = smr1.sharedMesh;
+            Assert.AreNotSame(uv0EligibleMesh, outUv0Mesh);
+            Assert.AreEqual(uv0EligibleMesh.vertexCount, outUv0Mesh.vertexCount);
+            Assert.AreEqual(1, outUv0Mesh.blendShapeCount, "UV0 direct overwrite MUST preserve 100% of BlendShapes!");
+            Assert.AreEqual(0, outUv0Mesh.uv4.Length, "UV0 direct overwrite MUST keep mesh.uv4 EMPTY (+0 bytes mesh overhead)!");
+            bool uv0ActuallyChanged = false;
+            for (int i = 0; i < origUv0.Length; i++)
+                if (Vector2.Distance(origUv0[i], outUv0Mesh.uv[i]) > 1e-3f) { uv0ActuallyChanged = true; break; }
+            Assert.IsTrue(uv0ActuallyChanged, "Expected UV0 coordinates on cloned mesh to be updated by direct UV0 overwrite.");
+            // Source asset untouched!
+            for (int i = 0; i < origUv0.Length; i++)
+                Assert.Less(Vector2.Distance(origUv0[i], uv0EligibleMesh.uv[i]), 1e-6f);
+
+            // Verify Material 2 (shared-vertex collision -> safe automatic fallback to UV3!)
+            Mesh outCollideMesh = smr2.sharedMesh;
+            Assert.AreNotSame(collidingMesh, outCollideMesh);
+            Assert.AreEqual(collidingMesh.vertexCount, outCollideMesh.uv4.Length, "Shared-vertex collision MUST fall back to UV3 (mesh.uv4)!");
+            for (int i = 0; i < origCollidingUv0.Length; i++)
+                Assert.Less(Vector2.Distance(origCollidingUv0[i], outCollideMesh.uv[i]), 1e-6f, "UV0 must remain untouched when shared-vertex collision falls back to UV3!");
+
+            // Verify StripLowPriorityAddVariants rule
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "POINT_COOKIE" }, UnityEngine.Rendering.PassType.ForwardAdd, stripLowPriorityAdd: true));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "DIRECTIONAL_COOKIE" }, UnityEngine.Rendering.PassType.ForwardAdd, stripLowPriorityAdd: true));
+            Assert.IsFalse(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "POINT", "SPOT", "DIRECTIONAL" }, UnityEngine.Rendering.PassType.ForwardAdd, stripLowPriorityAdd: true));
+            Assert.IsFalse(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "SHADOWS_DEPTH", "SHADOWS_CUBE" }, UnityEngine.Rendering.PassType.ShadowCaster, stripLowPriorityAdd: true));
+
+            // Verify NDMF Live Preview works with YCoCgResidual1024 + UV0 overwrite and disposes cleanly
+            var previewProxyGo = new GameObject("P6PreviewProxy");
+            _createdObjects.Add(previewProxyGo);
+            var proxySmr = previewProxyGo.AddComponent<SkinnedMeshRenderer>();
+            proxySmr.sharedMesh = uv0EligibleMesh;
+            proxySmr.sharedMaterial = matResidual;
+
+            var origPrevAvatar = new GameObject("P6PreviewOrig");
+            _createdObjects.Add(origPrevAvatar);
+            var origPrevSmrGo = new GameObject("P6PreviewOrigSmr");
+            origPrevSmrGo.transform.SetParent(origPrevAvatar.transform, false);
+            var origPrevSmr = origPrevSmrGo.AddComponent<SkinnedMeshRenderer>();
+            origPrevSmr.sharedMesh = uv0EligibleMesh;
+            origPrevSmr.sharedMaterial = matResidual;
+            var prevOpt = origPrevAvatar.AddComponent<TexZeroAvatarOptimizer>();
+            prevOpt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
+            prevOpt.EnableImportanceUvRepack = true;
+            prevOpt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+            prevOpt.BakedShaderCache = opt.BakedShaderCache;
+            prevOpt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matResidual, MainTexMode = TexZeroMode.YCoCgResidual1024, OverrideBlockFilter = true, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA });
+
+            var filter = new TexZeroPreviewFilter();
+            var ctx = new ComputeContext("Phase6PreviewTest");
+            ImmutableList<RenderGroup> groups = filter.GetTargetGroups(ctx);
+            RenderGroup found = null;
+            foreach (RenderGroup g in groups) if (g.Renderers.Contains(origPrevSmr)) { found = g; break; }
+            Assert.IsNotNull(found);
+            Task<IRenderFilterNode> task = filter.Instantiate(found, new[] { ((Renderer)origPrevSmr, (Renderer)proxySmr) }, ctx);
+            Assert.IsTrue(task.IsCompletedSuccessfully);
+            Mesh pMesh = proxySmr.sharedMesh;
+            Material pMat = proxySmr.sharedMaterial;
+            Assert.AreNotSame(uv0EligibleMesh, pMesh);
+            Assert.AreEqual(0, pMesh.uv4.Length);
+            task.Result.Dispose();
+            Assert.IsTrue(pMesh == null && pMat == null);
+        }
+
+        [Test]
+        public void Phase6_BlockSharedFetch_MatchesUnsharedFetch_ZeroDbPsnrDifferenceOnGpu()
+        {
+            RgbaImage img = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(img, maxDictSize: 256, useD4Symmetry: true);
+
+            GeneratedBlobShaderInfo sharedInfo = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p6blkshare_on_v2",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                BlockFilter = TexZeroBlockFilter.Bilinear4Sample,
+                DisableBlockShare = false,
+                MainAdaptiveVqBc1 = avq
+            });
+            GeneratedBlobShaderInfo unsharedInfo = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p6blkshare_off_v2",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                BlockFilter = TexZeroBlockFilter.Bilinear4Sample,
+                DisableBlockShare = true,
+                MainAdaptiveVqBc1 = avq
+            });
+
+            if (!AssetDatabase.IsValidFolder(TempAssetDir))
+                AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+            string pOn = TempAssetDir + "/P6BlockShareOn.shader";
+            string pOff = TempAssetDir + "/P6BlockShareOff.shader";
+            File.WriteAllText(pOn, sharedInfo.ShaderSource, new System.Text.UTF8Encoding(false));
+            File.WriteAllText(pOff, unsharedInfo.ShaderSource, new System.Text.UTF8Encoding(false));
+            AssetDatabase.ImportAsset(pOn, ImportAssetOptions.ForceUpdate);
+            AssetDatabase.ImportAsset(pOff, ImportAssetOptions.ForceUpdate);
+
+            Shader sOn = AssetDatabase.LoadAssetAtPath<Shader>(pOn);
+            Shader sOff = AssetDatabase.LoadAssetAtPath<Shader>(pOff);
+            Assert.IsNotNull(sOn);
+            Assert.IsNotNull(sOff);
+            AssertZeroShaderErrorsAndWarnings(sOn);
+            AssertZeroShaderErrorsAndWarnings(sOff);
+
+            var matOn = new Material(sOn) { name = "MatShareOn" };
+            matOn.SetFloat("_AsUnlit", 1f);
+            matOn.SetFloat("_TZ_PaletteFilter", 1f);
+            _createdObjects.Add(matOn);
+
+            var matOff = new Material(sOff) { name = "MatShareOff" };
+            matOff.SetFloat("_AsUnlit", 1f);
+            matOff.SetFloat("_TZ_PaletteFilter", 1f);
+            _createdObjects.Add(matOff);
+
+            Mesh quad = CreateUnityQuadMesh(4, "QuadParity");
+            RgbaImage imgOn = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, matOn, 512);
+            RgbaImage imgOff = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, matOff, 512);
+
+            QualityMetrics qm = ImageMetrics.Compute(imgOff, imgOn);
+            QualityMetrics qmOffVsSrc = ImageMetrics.Compute(img, imgOff);
+            QualityMetrics qmOnVsSrc = ImageMetrics.Compute(img, imgOn);
+            Debug.Log($"[Phase6 BlockShare GPU Parity] Shared vs Unshared PSNR={qm.PsnrRgbDb:F2} dB, SSIM={qm.Ssim:F6} (OnVsSrc={qmOnVsSrc.PsnrRgbDb:F2} dB, OffVsSrc={qmOffVsSrc.PsnrRgbDb:F2} dB)");
+            Assert.GreaterOrEqual(qm.PsnrRgbDb, 90.0, $"Block-shared GPU output must be bit-identical to unshared fetch! Got {qm.PsnrRgbDb:F2} dB");
+        }
+
+        private Mesh CreateSharedVertexTwoSubmeshMesh(string name)
+        {
+            var mesh = new Mesh { name = name };
+            mesh.vertices = new[]
+            {
+                new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.0f, -0.5f, 0f), new Vector3(0.0f, 0.5f, 0f), new Vector3(-0.5f, 0.5f, 0f),
+                new Vector3(0.5f, -0.5f, 0f), new Vector3(0.5f, 0.5f, 0f)
+            };
+            mesh.normals = new[] { Vector3.back, Vector3.back, Vector3.back, Vector3.back, Vector3.back, Vector3.back };
+            mesh.uv = new[]
+            {
+                new Vector2(0.05f, 0.05f), new Vector2(0.40f, 0.05f), new Vector2(0.40f, 0.40f), new Vector2(0.05f, 0.40f),
+                new Vector2(0.85f, 0.05f), new Vector2(0.85f, 0.40f)
+            };
+            mesh.subMeshCount = 2;
+            mesh.SetTriangles(new[] { 0, 1, 2, 0, 2, 3 }, 0);
+            mesh.SetTriangles(new[] { 1, 4, 5, 1, 5, 2 }, 1); // shares vertices 1 & 2 with submesh 0!
+            mesh.RecalculateBounds();
+            _createdObjects.Add(mesh);
+            return mesh;
         }
 
         private static Vector4[] SnapshotBank(Material m)

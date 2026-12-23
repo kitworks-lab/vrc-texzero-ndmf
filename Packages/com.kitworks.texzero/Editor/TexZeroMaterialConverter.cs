@@ -22,6 +22,7 @@ namespace KitWorks.TexZero.Editor
         public int ReducedOrStrippedSecondarySlots;
         public bool UsedActiveUvCrop;
         public bool UsedUvRepack;
+        public bool UsedUv0Overwrite;
         public float UvRepackAvgDensity = 1f;
         public float UvRepackMaxDensity = 1f;
         public string AdaptiveTileSummary;
@@ -79,6 +80,7 @@ namespace KitWorks.TexZero.Editor
         public bool OutlineSharesMain;
         public UvCropRect MainUvCrop;
         public bool UseRepackedUv;
+        public bool UseUv0Overwrite;
         public UvRepackLayout RepackLayout;
         public List<UvSubmeshInput> RepackSubmeshInputs;
         public List<Mesh> RepackSourceMeshes;
@@ -284,6 +286,7 @@ namespace KitWorks.TexZero.Editor
             else if (effectiveMain == TexZeroMode.BlockDctShader) plan.BakedMainKind = BakedMainEncodingKind.BlockDct;
             else if (effectiveMain == TexZeroMode.AdaptiveVqBc1_1024) plan.BakedMainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024;
             else if (effectiveMain == TexZeroMode.AdaptiveDct_1024) plan.BakedMainKind = BakedMainEncodingKind.AdaptiveDct_1024;
+            else if (effectiveMain == TexZeroMode.YCoCgResidual1024) plan.BakedMainKind = BakedMainEncodingKind.YCoCgResidual1024;
             else plan.BakedMainKind = BakedMainEncodingKind.KeepTexture;
 
             if (filterPref == TexZeroPaletteFilterMode.Auto)
@@ -293,7 +296,8 @@ namespace KitWorks.TexZero.Editor
                     plan.PaletteBilinear = plan.BlockFilter != TexZeroBlockFilter.Point1Sample;
                 else if (plan.BakedMainKind == BakedMainEncodingKind.BlockBC1 ||
                          plan.BakedMainKind == BakedMainEncodingKind.VqBc1 ||
-                         plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024)
+                         plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
+                         plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024)
                     plan.PaletteBilinear = plan.BlockFilter != TexZeroBlockFilter.Point1Sample;
             }
 
@@ -303,7 +307,8 @@ namespace KitWorks.TexZero.Editor
                 plan.BakedMainKind == BakedMainEncodingKind.VqBc1 ||
                 plan.BakedMainKind == BakedMainEncodingKind.BlockDct ||
                 plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
-                plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024;
+                plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024 ||
+                plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024;
 
             bool hasScrollRotate = srcMat.HasProperty("_MainTex_ScrollRotate") && srcMat.GetVector("_MainTex_ScrollRotate").sqrMagnitude > 1e-6f;
             Vector2 mainScale = srcMat.HasProperty("_MainTex") ? srcMat.GetTextureScale("_MainTex") : Vector2.one;
@@ -311,10 +316,11 @@ namespace KitWorks.TexZero.Editor
             bool identitySt = Mathf.Approximately(mainScale.x, 1f) && Mathf.Approximately(mainScale.y, 1f) &&
                               Mathf.Approximately(mainOff.x, 0f) && Mathf.Approximately(mainOff.y, 0f);
 
-            // 1. Importance-Based UV Repacking (writes to UV3 / TEXCOORD3 -> 0 GPU overhead, UV0 untouched!)
+            // 1. Importance-Based UV Repacking (writes to UV0 directly when safe -> +0 B mesh overhead, else UV3 fallback!)
             bool wantUvRepack = optimizer.ResolveUvRepack(rule);
+            bool allowUv3Fallback = !IsMaterialUsingUv3(srcMat);
             if (wantUvRepack && supportsUvOptimization && !disableUvCrop && hasMeshUsers &&
-                analysisImg != null && !hasScrollRotate && identitySt && !IsMaterialUsingUv3(srcMat))
+                analysisImg != null && !hasScrollRotate && identitySt)
             {
                 List<UvSubmeshInput> subInputs = TexZeroTextureReader.ExtractSubmeshUvInputs(users, out List<Mesh> uniqueMeshes);
                 if (subInputs.Count > 0)
@@ -340,7 +346,8 @@ namespace KitWorks.TexZero.Editor
             {
                 List<Float2> activeUvs = TexZeroTextureReader.ExtractActiveSubmeshUvs(users);
                 int targetRes = (plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
-                                 plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024)
+                                 plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024 ||
+                                 plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024)
                     ? 1024
                     : (plan.BakedMainKind == BakedMainEncodingKind.VqBc1
                         ? preset.VqBc1Resolution
@@ -375,8 +382,27 @@ namespace KitWorks.TexZero.Editor
                 CollectBakeableSecondarySlots(srcMat, plan, preset, thresholds.SolidMaxAbsError);
             }
 
+            // Phase 6: Decide whether UV Repack can directly overwrite UV0 (+0 bytes mesh overhead!) or must use UV3
+            if (plan.UseRepackedUv)
+            {
+                bool canOverwriteUv0 =
+                    optimizer.UvRepackChannelMode == TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures &&
+                    CanSafelyOverwriteUv0(srcMat, plan, thresholds.SolidMaxAbsError);
+                if (canOverwriteUv0)
+                {
+                    plan.UseUv0Overwrite = true;
+                }
+                else if (!allowUv3Fallback)
+                {
+                    // UV3 is already occupied by the material AND UV0 overwrite isn't safe -> disable UV repack safely
+                    plan.UseRepackedUv = false;
+                    plan.UseUv0Overwrite = false;
+                    plan.RepackLayout = null;
+                }
+            }
+
             plan.ActiveFeatures = ComputeMinimalLilFeatures(srcMat, plan);
-            plan.CompositeBakeHash = ComputeCompositeBakeHash(plan, optimizer.QualityPreset, optimizer.StripUnusedShaderVariantsOnBuild);
+            plan.CompositeBakeHash = ComputeCompositeBakeHash(plan, optimizer);
             return plan;
         }
 
@@ -558,14 +584,15 @@ namespace KitWorks.TexZero.Editor
                     if (detachMain)
                         PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
 
-                    // Non-destructively write repacked UV3 (mesh.uv4) onto cloned meshes (+0 triangles, 100% BlendShapes!)
+                    // Non-destructively write repacked UV0 (when safe, +0 B mesh overhead!) or UV3 onto cloned meshes (+0 tris, 100% BlendShapes!)
                     if (plan.UseRepackedUv && plan.RepackLayout != null && !plan.RepackLayout.WasSkipped && users != null)
                     {
-                        ApplyRepackedUv3ToMeshes(plan, users, meshReplacements, onAssetReplaced);
+                        ApplyRepackedUvToMeshes(plan, users, meshReplacements, onAssetReplaced);
                         entry.UsedUvRepack = true;
+                        entry.UsedUv0Overwrite = plan.UseUv0Overwrite;
                         entry.UvRepackAvgDensity = plan.RepackLayout.AverageDensityMultiplier;
                         entry.UvRepackMaxDensity = plan.RepackLayout.MaxImportantIslandDensityMultiplier;
-                        notes.Add($"UvRepack avg={plan.RepackLayout.AverageDensityMultiplier:F2}x max={plan.RepackLayout.MaxImportantIslandDensityMultiplier:F2}x");
+                        notes.Add($"UvRepack({(plan.UseUv0Overwrite ? "UV0" : "UV3")}) avg={plan.RepackLayout.AverageDensityMultiplier:F2}x max={plan.RepackLayout.MaxImportantIslandDensityMultiplier:F2}x");
                     }
 
                     // Pull tile summary from cache entry if present
@@ -609,7 +636,7 @@ namespace KitWorks.TexZero.Editor
                     if (fb == TexZeroMode.PackedPaletteShader || fb == TexZeroMode.BlockBC1Shader ||
                         fb == TexZeroMode.VqBc1Shader || fb == TexZeroMode.BlockDctShader ||
                         fb == TexZeroMode.AdaptiveVqBc1_1024 || fb == TexZeroMode.AdaptiveDct_1024 ||
-                        fb == TexZeroMode.Auto)
+                        fb == TexZeroMode.YCoCgResidual1024 || fb == TexZeroMode.Auto)
                     {
                         fb = TexZeroMode.Parametric2DGS;
                     }
@@ -894,7 +921,7 @@ namespace KitWorks.TexZero.Editor
             TexZeroPresetSettings preset,
             float constantTol)
         {
-            // 1. Normal map (_BumpMap)
+            // 1. Normal map (_BumpMap) -> Phase 6 4x4 BC5 / VQ-BC5 (128..192px in 4-8 KB!)
             if (plan.NormalPolicy == TexZeroNormalPolicy.BakeToPackedNormal &&
                 IsFeatureActive(mat, "_UseBumpMap") &&
                 mat.HasProperty("_BumpMap") &&
@@ -909,7 +936,7 @@ namespace KitWorks.TexZero.Editor
                         Texture = bumpTex,
                         ContentHash = nImg.ComputeContentHashHex(),
                         IsNormalMap = true,
-                        TargetResolution = preset.SecondaryNormalResolution
+                        TargetResolution = preset.SecondaryNormalBc5Resolution
                     });
                 }
             }
@@ -957,7 +984,8 @@ namespace KitWorks.TexZero.Editor
                     Texture2D tex = mat.GetTexture(spec.TexProp) as Texture2D;
                     if (tex == null) continue;
 
-                    RgbaImage img = spec.IsShadowColorTex
+                    // Phase 6 fix: ALL color secondary slots (_ShadowColorTex, _RimColorTex, _BacklightColorTex) must read RGB and bake as BC1!
+                    RgbaImage img = spec.IsColor
                         ? TexZeroTextureReader.ReadRgbaImage(tex, 128)
                         : TexZeroTextureReader.ReadLinearMaskImage(tex, 128);
                     if (img == null) continue;
@@ -971,8 +999,8 @@ namespace KitWorks.TexZero.Editor
                         PropertyName = spec.TexProp,
                         Texture = tex,
                         ContentHash = img.ComputeContentHashHex(),
-                        IsColorBc1 = spec.IsShadowColorTex,
-                        IsMask4Bit = !spec.IsShadowColorTex,
+                        IsColorBc1 = spec.IsColor,
+                        IsMask4Bit = !spec.IsColor,
                         TargetResolution = spec.IsAlphaMask
                             ? Math.Max(96, preset.SecondaryMaskResolution)
                             : preset.SecondaryMaskResolution
@@ -1242,17 +1270,161 @@ namespace KitWorks.TexZero.Editor
             return mat.GetFloat(toggleProp) > 0.5f;
         }
 
-        private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroQualityPreset quality, bool stripUnusedVariants)
+        private static bool CanSafelyOverwriteUv0(Material mat, TexZeroMaterialBakePlan plan, float constantTol)
+        {
+            if (mat == null || plan == null || !plan.UseRepackedUv || plan.RepackLayout == null || plan.RepackLayout.WasSkipped)
+                return false;
+            if (plan.BakedMainKind == BakedMainEncodingKind.KeepTexture)
+                return false;
+            if (plan.RepackSourceMeshes == null || plan.RepackSourceMeshes.Count == 0 || plan.RepackSubmeshInputs == null)
+                return false;
+
+            // 1. Verify every baked secondary slot has identity ST & UV0 so resampling into repacked UV0 space is 100% exact
+            var bakedSet = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
+            {
+                string prop = plan.BakedSecondarySlots[i].PropertyName;
+                bakedSet.Add(prop);
+                if (!HasIdentityTextureSt(mat, prop)) return false;
+                if (prop == "_EmissionMap" && mat.HasProperty("_EmissionMap_UVMode") && Mathf.RoundToInt(mat.GetFloat("_EmissionMap_UVMode")) != 0)
+                    return false;
+                if (plan.RespectGuard && plan.Guard != null && plan.Guard.IsUvAnimatedForSlot(prop))
+                    return false;
+            }
+
+            // 2. Verify NO remaining active UV0 texture slot will stay as KeepTexture on this material
+            string[] allTexProps = mat.GetTexturePropertyNames();
+            for (int i = 0; i < allTexProps.Length; i++)
+            {
+                string prop = allTexProps[i];
+                Texture2D tex = mat.GetTexture(prop) as Texture2D;
+                if (tex == null) continue;
+                if (prop == "_MainTex" || prop == "_BaseMap" || prop == "_BaseColorMap") continue;
+                if (prop == "_OutlineTex" && plan.OutlineSharesMain) continue;
+                // MatCap samples view-space normal UV, NOT UV0!
+                if (prop == "_MatCapTex" || prop == "_MatCap2ndTex") continue;
+                if (bakedSet.Contains(prop)) continue;
+
+                // If slot's parent feature is disabled and not animated, it does not sample UV0
+                string toggle = InferFeatureToggleForSlot(prop);
+                if (!string.IsNullOrEmpty(toggle) && !IsFeatureActive(mat, toggle))
+                {
+                    if (!plan.RespectGuard || plan.Guard == null || !plan.Guard.IsPropertyAnimated(toggle))
+                        continue;
+                }
+
+                // Check if this slot will definitely be removed by secondary policies (strip/reduce/fold-constant)
+                if (prop == "_BumpMap" || prop == "_Bump2ndMap")
+                {
+                    string useProp = prop == "_BumpMap" ? "_UseBumpMap" : "_UseBump2ndMap";
+                    string scaleProp = prop == "_BumpMap" ? "_BumpScale" : "_Bump2ndScale";
+                    if (plan.NormalPolicy == TexZeroNormalPolicy.StripToFlat &&
+                        TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, scaleProp))
+                        continue;
+                    return false;
+                }
+
+                if (prop == "_EmissionMap" || prop == "_Emission2ndMap")
+                {
+                    string useProp = prop == "_EmissionMap" ? "_UseEmission" : "_UseEmission2nd";
+                    string colProp = prop == "_EmissionMap" ? "_EmissionColor" : "_Emission2ndColor";
+                    if (plan.EmissionPolicy == TexZeroEmissionPolicy.Strip &&
+                        TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, colProp))
+                        continue;
+                    if (plan.EmissionPolicy == TexZeroEmissionPolicy.ReduceToScalar &&
+                        TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, colProp))
+                        continue;
+                    return false;
+                }
+
+                // Any other active UV0 texture slot (e.g. _Main2ndTex, kept _ShadowBorderMask, unshared _OutlineTex, etc.):
+                // Check if it is a handled SecondaryMaskSlot that will be reduced/folded cleanly
+                bool willBeRemoved = false;
+                for (int s = 0; s < SecondaryMaskSlots.Length; s++)
+                {
+                    SecondarySlotSpec spec = SecondaryMaskSlots[s];
+                    if (spec.TexProp != prop) continue;
+                    if (plan.MaskPolicy == TexZeroSecondaryMaskPolicy.ReduceToScalar ||
+                        plan.MaskPolicy == TexZeroSecondaryMaskPolicy.BakeToShader)
+                    {
+                        if (spec.IsShadowColorTex ||
+                            (spec.IsAlphaMask && TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, "_AlphaMaskMode", "_AlphaMaskValue")) ||
+                            (!spec.IsAlphaMask && TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp)))
+                        {
+                            willBeRemoved = true;
+                        }
+                    }
+                    else if (plan.MaskPolicy == TexZeroSecondaryMaskPolicy.FoldConstantOnly)
+                    {
+                        RgbaImage img = spec.IsColor ? TexZeroTextureReader.ReadRgbaImage(tex, 64) : TexZeroTextureReader.ReadLinearMaskImage(tex, 64);
+                        if (img != null && SecondarySlotEncoder.AnalyzeForReduction(img, constantTol).IsConstant &&
+                            TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp))
+                        {
+                            willBeRemoved = true;
+                        }
+                    }
+                    break;
+                }
+
+                if (!willBeRemoved)
+                    return false;
+            }
+
+            // 3. Check shared-vertex collision against other submeshes on every mesh
+            var targetSubsByMesh = new Dictionary<int, List<int>>();
+            for (int i = 0; i < plan.RepackSubmeshInputs.Count; i++)
+            {
+                UvSubmeshInput sm = plan.RepackSubmeshInputs[i];
+                if (!targetSubsByMesh.TryGetValue(sm.MeshIndex, out var list))
+                {
+                    list = new List<int>();
+                    targetSubsByMesh[sm.MeshIndex] = list;
+                }
+                if (!list.Contains(sm.SubmeshIndex)) list.Add(sm.SubmeshIndex);
+            }
+
+            for (int mIdx = 0; mIdx < plan.RepackSourceMeshes.Count; mIdx++)
+            {
+                Mesh mesh = plan.RepackSourceMeshes[mIdx];
+                if (mesh == null || mesh.subMeshCount <= 1) continue;
+                if (!targetSubsByMesh.TryGetValue(mIdx, out var targetSubs)) continue;
+
+                var allSubTris = new List<int[]>(mesh.subMeshCount);
+                for (int sm = 0; sm < mesh.subMeshCount; sm++)
+                    allSubTris.Add(mesh.GetTriangles(sm));
+
+                if (UvImportanceRepacker.HasSubmeshVertexCollision(allSubTris, targetSubs))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static bool HasIdentityTextureSt(Material mat, string texProp)
+        {
+            if (!mat.HasProperty(texProp)) return true;
+            Vector2 sc = mat.GetTextureScale(texProp);
+            Vector2 off = mat.GetTextureOffset(texProp);
+            return Mathf.Approximately(sc.x, 1f) && Mathf.Approximately(sc.y, 1f) &&
+                   Mathf.Approximately(off.x, 0f) && Mathf.Approximately(off.y, 0f);
+        }
+
+        private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroAvatarOptimizer optimizer)
         {
             var sb = new StringBuilder(256);
-            sb.Append("v5a|").Append((int)plan.BakedMainKind)
+            sb.Append("v6a|").Append((int)plan.BakedMainKind)
               .Append('|').Append(plan.MainTexHash ?? "none")
-              .Append('|').Append((int)quality)
+              .Append('|').Append((int)optimizer.QualityPreset)
               .Append('|').Append(plan.PaletteBilinear ? "B" : "N")
               .Append("|F").Append((int)plan.BlockFilter)
-              .Append('|').Append(stripUnusedVariants ? "S1" : "S0")
+              .Append('|').Append(optimizer.StripUnusedShaderVariantsOnBuild ? "S1" : "S0")
+              .Append('|').Append(optimizer.StripLowPriorityAddVariants ? "LA1" : "LA0")
+              .Append('|').Append(optimizer.FastForwardAdd ? "FFA1" : "FFA0")
+              .Append('|').Append(plan.OutlineSharesMain ? "OM1" : "OM0")
               .Append('|').Append((int)plan.DctPreset)
-              .Append('|').Append(plan.UseRepackedUv && plan.RepackLayout != null ? ("UVR:" + plan.RepackLayout.LayoutHash) : "UV0")
+              .Append('|').Append(plan.UseRepackedUv && plan.RepackLayout != null
+                  ? ((plan.UseUv0Overwrite ? "UVR0:" : "UVR3:") + plan.RepackLayout.LayoutHash)
+                  : "UV0")
               .Append('|').Append(((uint)plan.ActiveFeatures).ToString("X8"))
               .Append('|').Append(plan.MainUvCrop.ToHashTag());
             for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
@@ -1305,7 +1477,7 @@ namespace KitWorks.TexZero.Editor
             return sb.ToString();
         }
 
-        private static void ApplyRepackedUv3ToMeshes(
+        private static void ApplyRepackedUvToMeshes(
             TexZeroMaterialBakePlan plan,
             List<(Renderer renderer, int submeshIndex)> users,
             Dictionary<Mesh, Mesh> meshReplacements,
@@ -1314,7 +1486,7 @@ namespace KitWorks.TexZero.Editor
             if (plan.RepackLayout == null || plan.RepackSourceMeshes == null || plan.RepackSourceMeshes.Count == 0)
                 return;
 
-            // Build lookup from cloned meshes already produced in this build pass so multi-material meshes accumulate UV3 in-place
+            // Build lookup from cloned meshes already produced in this build pass so multi-material meshes accumulate UVs in-place
             var existingClones = new HashSet<Mesh>();
             foreach (var kv in meshReplacements)
                 if (kv.Value != null) existingClones.Add(kv.Value);
@@ -1340,30 +1512,46 @@ namespace KitWorks.TexZero.Editor
                 {
                     // UnityEngine.Object.Instantiate preserves 100% of vertices, triangles, normals, tangents, boneWeights, bindposes, and ALL BlendShapes!
                     targetMesh = UnityEngine.Object.Instantiate(srcMesh);
-                    targetMesh.name = srcMesh.name + "_TexZeroUV3";
+                    targetMesh.name = srcMesh.name + (plan.UseUv0Overwrite ? "_TexZeroUV0" : "_TexZeroUV3");
                     meshReplacements[srcMesh] = targetMesh;
                     existingClones.Add(targetMesh);
                     newlyCloned = true;
                 }
 
                 int vCount = targetMesh.vertexCount;
-                Vector2[] uv3 = targetMesh.uv4;
-                if (uv3 == null || uv3.Length != vCount)
+                if (plan.UseUv0Overwrite)
                 {
-                    uv3 = new Vector2[vCount];
+                    // Phase 6: Direct UV0 overwrite on NDMF-cloned mesh (+0 bytes mesh overhead, mesh.uv4 stays empty!)
                     Vector2[] uv0 = targetMesh.uv;
-                    if (uv0 != null && uv0.Length == vCount)
-                        Array.Copy(uv0, uv3, vCount);
+                    if (uv0 == null || uv0.Length != vCount) uv0 = new Vector2[vCount];
+                    for (int i = 0; i < remap.VertexIndices.Length; i++)
+                    {
+                        int vi = remap.VertexIndices[i];
+                        if (vi >= 0 && vi < vCount)
+                            uv0[vi] = new Vector2(remap.RepackedUv[i].X, remap.RepackedUv[i].Y);
+                    }
+                    targetMesh.uv = uv0;
                 }
-
-                for (int i = 0; i < remap.VertexIndices.Length; i++)
+                else
                 {
-                    int vi = remap.VertexIndices[i];
-                    if (vi >= 0 && vi < vCount)
-                        uv3[vi] = new Vector2(remap.RepackedUv[i].X, remap.RepackedUv[i].Y);
-                }
+                    Vector2[] uv3 = targetMesh.uv4;
+                    if (uv3 == null || uv3.Length != vCount)
+                    {
+                        uv3 = new Vector2[vCount];
+                        Vector2[] uv0 = targetMesh.uv;
+                        if (uv0 != null && uv0.Length == vCount)
+                            Array.Copy(uv0, uv3, vCount);
+                    }
 
-                targetMesh.uv4 = uv3;
+                    for (int i = 0; i < remap.VertexIndices.Length; i++)
+                    {
+                        int vi = remap.VertexIndices[i];
+                        if (vi >= 0 && vi < vCount)
+                            uv3[vi] = new Vector2(remap.RepackedUv[i].X, remap.RepackedUv[i].Y);
+                    }
+
+                    targetMesh.uv4 = uv3;
+                }
 
                 // Bind cloned mesh to every renderer currently referencing srcMesh
                 for (int u = 0; u < users.Count; u++)

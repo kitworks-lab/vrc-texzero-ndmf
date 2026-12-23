@@ -13,12 +13,13 @@ using Debug = UnityEngine.Debug;
 namespace KitWorks.TexZero.Tests
 {
     /// <summary>
-    /// Phase 5 Real Unity + lilToon + NDMF Procedural Benchmark (1024x1024 1:1 Native Basis).
+    /// Phase 6 Real Unity + lilToon + NDMF Procedural Benchmark (1024x1024 1:1 Native Basis).
     /// Compares:
-    ///   Original 1024px | Tex2D 512px (341 KB) | VQ-BC1 512 (1-smp / RGSS) |
-    ///   AdaptiveVqBc1_1024 (1-smp / Bilinear / RGSS / EdgeAA) | AdaptiveDct_1024 (RGSS)
-    /// Plus 4x real GPU zoom on 3. ANIME & 4. LOGO and an oblique 60-degree 3D aliasing test comparing all 4 filters!
-    /// Writes comparison_sheet_phase5_gpu.png + benchmark_phase5_report.md.
+    ///   Original 1024px | Tex2D 512px (341 KB) | VQ-BC1 512 (RGSS) |
+    ///   Phase 6 AdaptiveVqBc1_1024 (RGB888+D4+LBG+BlockShare: 1-smp / Bilinear / RGSS / EdgeAA) |
+    ///   Phase 6 YCoCgResidual1024 (2-Layer RGB888+D4 Shape-Gain: Bilinear / RGSS / EdgeAA) |
+    ///   AdaptiveDct_1024 (RGSS, RGB888 L0)
+    /// Writes comparison_sheet_phase6_gpu.png + benchmark_phase6_report.md.
     /// </summary>
     public static class TexZeroBenchmarkRunner
     {
@@ -62,21 +63,22 @@ namespace KitWorks.TexZero.Tests
             var specs = new[]
             {
                 new BenchModeSpec { ColLabel = "TEX2D 512", TableName = "Tex2D 512px (341 KB)", IsTex2DBaseline = true, BaselineTexRes = 512 },
-                new BenchModeSpec { ColLabel = "VQ512 1SMP", TableName = "VQ-BC1 512px (Point 1-smp)", Mode = TexZeroMode.VqBc1Shader, BlockFilter = TexZeroBlockFilter.Point1Sample },
                 new BenchModeSpec { ColLabel = "VQ512 RGSS", TableName = "VQ-BC1 512px (4x RGSS)", Mode = TexZeroMode.VqBc1Shader, BlockFilter = TexZeroBlockFilter.Rgss4x },
-                new BenchModeSpec { ColLabel = "AVQ1K 1SMP", TableName = "AdaptiveVqBc1_1024 (Point 1-smp)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.Point1Sample },
-                new BenchModeSpec { ColLabel = "AVQ1K BILIN", TableName = "AdaptiveVqBc1_1024 (Bilinear 4-smp)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.Bilinear4Sample },
-                new BenchModeSpec { ColLabel = "AVQ1K RGSS", TableName = "AdaptiveVqBc1_1024 (4x RGSS)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.Rgss4x },
-                new BenchModeSpec { ColLabel = "AVQ1K EDGE", TableName = "AdaptiveVqBc1_1024 (EdgeAdaptiveAA)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA },
-                new BenchModeSpec { ColLabel = "ADCT1K RGSS", TableName = "AdaptiveDct_1024 (4x RGSS)", Mode = TexZeroMode.AdaptiveDct_1024, BlockFilter = TexZeroBlockFilter.Rgss4x }
+                new BenchModeSpec { ColLabel = "AVQ6 1SMP", TableName = "Phase6 AdaptiveVqBc1_1024 (Point 1-smp)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.Point1Sample },
+                new BenchModeSpec { ColLabel = "AVQ6 BILIN", TableName = "Phase6 AdaptiveVqBc1_1024 (Bilinear 4-smp)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.Bilinear4Sample },
+                new BenchModeSpec { ColLabel = "AVQ6 RGSS", TableName = "Phase6 AdaptiveVqBc1_1024 (4x RGSS)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.Rgss4x },
+                new BenchModeSpec { ColLabel = "AVQ6 EDGE", TableName = "Phase6 AdaptiveVqBc1_1024 (EdgeAdaptiveAA)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA },
+                new BenchModeSpec { ColLabel = "RES1K BILIN", TableName = "Phase6 YCoCgResidual1024 (Bilinear 4-smp)", Mode = TexZeroMode.YCoCgResidual1024, BlockFilter = TexZeroBlockFilter.Bilinear4Sample },
+                new BenchModeSpec { ColLabel = "RES1K EDGE", TableName = "Phase6 YCoCgResidual1024 (EdgeAdaptiveAA)", Mode = TexZeroMode.YCoCgResidual1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA },
+                new BenchModeSpec { ColLabel = "ADCT6 RGSS", TableName = "Phase6 AdaptiveDct_1024 (4x RGSS)", Mode = TexZeroMode.AdaptiveDct_1024, BlockFilter = TexZeroBlockFilter.Rgss4x }
             };
 
             var sb = new StringBuilder();
-            sb.AppendLine("# TexZero NDMF Phase 5 Procedural Benchmark Report (1024x1024 1:1 Native Basis — Adaptive 1024px & 4x RGSS / EdgeAdaptiveAA)");
+            sb.AppendLine("# TexZero NDMF Phase 6 Procedural Benchmark Report (1024x1024 1:1 Native Basis — YCoCgResidual1024, D4+RGB888+LBG AdaptiveVqBc1 & Block-Shared GPU Fetch)");
             sb.AppendLine();
             sb.AppendLine($"- Unity Version: `{Application.unityVersion}` | Color Space: `{QualitySettings.activeColorSpace}` | GPU: `{SystemInfo.graphicsDeviceName}`");
             sb.AppendLine($"- Native Evaluation Basis: **`{nativeRes}x{nativeRes}` (1:1 GPU Render & 1:1 PSNR/SSIM)** | Reference VRAM: **`{VramEstimator.BytesToKilobytes(origVramBytes):F0} KB` ({VramEstimator.BytesToMegabytes(origVramBytes):F2} MB, BC7 w/ MipMaps)**");
-            sb.AppendLine("- Comparison Sheet (4 Patterns + Real 4x GPU Zoom on `3. ANIME` & `4. LOGO`): `docs/benchmarks/comparison_sheet_phase5_gpu.png`");
+            sb.AppendLine("- Comparison Sheet (4 Patterns + Real 4x GPU Zoom on `3. ANIME` & `4. LOGO`): `docs/benchmarks/comparison_sheet_phase6_gpu.png`");
             sb.AppendLine();
 
             sb.AppendLine("## 1. Fixed lilCustomShader Compilation Status");
@@ -110,8 +112,8 @@ namespace KitWorks.TexZero.Tests
             for (int c = 0; c < specs.Length; c++) colLabels[c + 1] = specs[c].ColLabel;
 
             Shader lilOpaque = Shader.Find("lilToon");
-            const string benchCacheDir = "Assets/TexZeroPhase5BenchCache";
-            var tempRoot = new GameObject("TexZeroPhase5BenchTemp");
+            const string benchCacheDir = "Assets/TexZeroPhase6BenchCache";
+            var tempRoot = new GameObject("TexZeroPhase6BenchTemp");
             var tempOpt = tempRoot.AddComponent<TexZeroAvatarOptimizer>();
             tempOpt.QualityPreset = TexZeroQualityPreset.Balanced;
             tempOpt.PreBakeOutputFolder = benchCacheDir;
@@ -332,13 +334,13 @@ namespace KitWorks.TexZero.Tests
                 sb.AppendLine();
 
                 RgbaImage gpuSheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, gpuGrid, gpuSubs, cellSize: 196);
-                string gpuPngPath = Path.Combine(outputDir, "comparison_sheet_phase5_gpu.png");
+                string gpuPngPath = Path.Combine(outputDir, "comparison_sheet_phase6_gpu.png");
                 SimplePngWriter.SavePng(gpuPngPath, gpuSheet);
-                Debug.Log("[TexZero Phase 5 Benchmark] Saved GPU comparison sheet: " + gpuPngPath);
+                Debug.Log("[TexZero Phase 6 Benchmark] Saved GPU comparison sheet: " + gpuPngPath);
 
-                string reportPath = Path.Combine(outputDir, "benchmark_phase5_report.md");
+                string reportPath = Path.Combine(outputDir, "benchmark_phase6_report.md");
                 File.WriteAllText(reportPath, sb.ToString(), new UTF8Encoding(false));
-                Debug.Log("[TexZero Phase 5 Benchmark] Saved report: " + reportPath);
+                Debug.Log("[TexZero Phase 6 Benchmark] Saved report: " + reportPath);
             }
             finally
             {
@@ -476,16 +478,24 @@ namespace KitWorks.TexZero.Tests
                 var mr = objGo.AddComponent<MeshRenderer>();
                 mr.sharedMaterial = mat;
 
-                for (int i = 0; i < warmup; i++) cam.Render();
+                for (int i = 0; i < 30; i++) cam.Render();
                 RenderTexture.active = rt;
                 syncTex.ReadPixels(new Rect(0, 0, 1, 1), 0, 0, false);
 
-                var sw = Stopwatch.StartNew();
-                for (int i = 0; i < samples; i++) cam.Render();
-                RenderTexture.active = rt;
-                syncTex.ReadPixels(new Rect(0, 0, 1, 1), 0, 0, false);
-                sw.Stop();
-                return sw.Elapsed.TotalMilliseconds / samples;
+                // Stable median of 3 sets
+                var setMs = new double[3];
+                int setSamples = Math.Max(60, samples);
+                for (int s = 0; s < 3; s++)
+                {
+                    var sw = Stopwatch.StartNew();
+                    for (int i = 0; i < setSamples; i++) cam.Render();
+                    RenderTexture.active = rt;
+                    syncTex.ReadPixels(new Rect(0, 0, 1, 1), 0, 0, false);
+                    sw.Stop();
+                    setMs[s] = sw.Elapsed.TotalMilliseconds / setSamples;
+                }
+                Array.Sort(setMs);
+                return setMs[1];
             }
             finally
             {

@@ -259,9 +259,9 @@ namespace KitWorks.TexZero.Core
             float e0r = Clamp01(r[maxIdx]), e0g = Clamp01(g[maxIdx]), e0b = Clamp01(b[maxIdx]);
             float e1r = Clamp01(r[minIdx]), e1g = Clamp01(g[minIdx]), e1b = Clamp01(b[minIdx]);
 
-            // 2 iterations of alternating least-squares endpoint optimization
+            // 2 iterations of alternating least-squares endpoint optimization (stackalloc -> 0 heap alloc per block!)
             bool use3Color = hasTransparent;
-            var idxBuf = new int[16];
+            Span<int> idxBuf = stackalloc int[16];
             for (int refine = 0; refine < 2; refine++)
             {
                 AssignSelectors(r, g, b, a, allowPunchthroughAlpha, use3Color, e0r, e0g, e0b, e1r, e1g, e1b, idxBuf);
@@ -441,7 +441,7 @@ namespace KitWorks.TexZero.Core
             float[] r, float[] g, float[] b, float[] a,
             bool allowPunch, bool use3Color,
             float e0r, float e0g, float e0b, float e1r, float e1g, float e1b,
-            int[] idxBuf)
+            Span<int> idxBuf)
         {
             float p2r = use3Color ? 0.5f * (e0r + e1r) : (2f * e0r + e1r) / 3f;
             float p2g = use3Color ? 0.5f * (e0g + e1g) : (2f * e0g + e1g) / 3f;
@@ -471,7 +471,7 @@ namespace KitWorks.TexZero.Core
 
         private static void RefineEndpointsLeastSquares(
             float[] r, float[] g, float[] b, float[] a,
-            bool allowPunch, bool use3Color, int[] idxBuf,
+            bool allowPunch, bool use3Color, ReadOnlySpan<int> idxBuf,
             ref float e0r, ref float e0g, ref float e0b,
             ref float e1r, ref float e1g, ref float e1b)
         {

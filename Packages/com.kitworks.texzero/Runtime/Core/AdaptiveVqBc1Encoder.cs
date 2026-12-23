@@ -10,7 +10,9 @@ namespace KitWorks.TexZero.Core
         public int Height;
         public int TileGrid;
         public int DictSize;
+        public int DictIndexBits;
         public int BitsPerIndex;
+        public bool UseD4Symmetry;
         public bool HasPunchthroughAlpha;
         public bool HasSmoothAlpha;
         public int AlphaWidth;
@@ -20,7 +22,7 @@ namespace KitWorks.TexZero.Core
         /// <summary>
         /// 1024 uints (32x32 macro-tiles):
         ///   bits [31:30] = level (0=Solid/Unused, 1=512px 4x4 blocks, 2=1024px 8x8 blocks)
-        ///   if level==0: bits [15:0]=rgb565, bits [23:16]=alpha8
+        ///   if level==0: bits [7:0]=R8, [15:8]=G8, [23:16]=B8, [29:24]=A6 (24-bit RGB888, 0 extra bytes!)
         ///   if level>=1: bits [29:0]=baseBlockIndex into PackedIndexWords
         /// </summary>
         public uint[] TileHeaderWords;
@@ -72,6 +74,31 @@ namespace KitWorks.TexZero.Core
         public const int TilePixels = NativeResolution / TileGrid; // 32
         public const int HardMaxUint4s = BlockBC1Encoder.HardMaxUint4s;
         public const int HardMaxConstantBytes = HardMaxUint4s * 16;
+
+        // Perceptual RGB weights (Y-priority: G=2.0, R=1.2, B=0.8) for LBG clustering & global refinement
+        private const float WeightR = 1.2f;
+        private const float WeightG = 2.0f;
+        private const float WeightB = 0.8f;
+
+        /// <summary>Packs 24-bit RGB888 + 6-bit Alpha into the 30 payload bits of a Level 0 tile header (bits [31:30] == 00).</summary>
+        public static uint PackSolidRgb888A6(float r, float g, float b, float a)
+        {
+            uint r8 = (uint)ClampInt((int)Math.Round(Clamp01(r) * 255f), 0, 255);
+            uint g8 = (uint)ClampInt((int)Math.Round(Clamp01(g) * 255f), 0, 255);
+            uint b8 = (uint)ClampInt((int)Math.Round(Clamp01(b) * 255f), 0, 255);
+            uint a6 = (uint)ClampInt((int)Math.Round(Clamp01(a) * 63f), 0, 63);
+            return r8 | (g8 << 8) | (b8 << 16) | (a6 << 24);
+        }
+
+        /// <summary>Unpacks 24-bit RGB888 + 6-bit Alpha from a Level 0 tile header.</summary>
+        public static Float4 UnpackSolidRgb888A6(uint hdr)
+        {
+            return new Float4(
+                (hdr & 0xFFu) * (1f / 255f),
+                ((hdr >> 8) & 0xFFu) * (1f / 255f),
+                ((hdr >> 16) & 0xFFu) * (1f / 255f),
+                ((hdr >> 24) & 0x3Fu) * (1f / 63f));
+        }
 
         private sealed class Cluster
         {
@@ -133,10 +160,11 @@ namespace KitWorks.TexZero.Core
 
         public static AdaptiveVqBc1Result Encode(
             RgbaImage image,
-            int maxDictSize = 1024,
+            int maxDictSize = 512,
             int maxConstantBytes = HardMaxConstantBytes,
             UvCropRect? uvCrop = null,
-            bool[] activeTileMask = null)
+            bool[] activeTileMask = null,
+            bool useD4Symmetry = true)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
@@ -234,7 +262,7 @@ namespace KitWorks.TexZero.Core
                     tileSolidSse[tIdx] = solidSse;
                     tileDetailLoss512[tIdx] = loss512;
 
-                    if (maxDev <= 0.004f)
+                    if (maxDev <= 0.0025f)
                     {
                         isSolidTile[tIdx] = true;
                     }
@@ -258,19 +286,22 @@ namespace KitWorks.TexZero.Core
             }
 
             int dictCap = ClampInt(maxDictSize, 128, 1024);
+            // When D4 8-symmetry is active, D=512 gives 4,096 virtual blocks with 4 KB smaller dict & 12-bit index (vs 13-bit at D=1024).
+            if (useD4Symmetry && dictCap > 512) dictCap = 512;
             // Normalize dictCap to power of two (128, 256, 512, 1024) for optimal bit packing
             if (dictCap > 512) dictCap = 1024;
             else if (dictCap > 256) dictCap = 512;
             else if (dictCap > 128) dictCap = 256;
             else dictCap = 128;
 
+            int symBits = useD4Symmetry ? 3 : 0;
             int maxBlocks = 0;
             bool budgetConstrained = false;
 
             while (true)
             {
                 int dictU4 = (dictCap * 2 + 3) / 4;
-                int bpi = BitsNeeded(dictCap);
+                int bpi = BitsNeeded(dictCap) + symBits;
                 int availIdxU4 = budgetUint4s - headerU4 - dictU4 - alphaU4 - 1; // -1 uint4 alignment safety
                 if (availIdxU4 >= 32)
                 {
@@ -278,9 +309,16 @@ namespace KitWorks.TexZero.Core
                     int availIdxWords = availIdxU4 * 4 - 1;
                     maxBlocks = (int)(((long)availIdxWords * 32L) / bpi);
 
-                    // Prefer stepping D=1024 -> D=512 if D=1024 leaves too few Level 2 tiles on dense textures
-                    int minDesiredBlocks = nonSolidActiveCount * 16 + Math.Min(nonSolidActiveCount, 320) * 48;
-                    if (dictCap == 1024 && maxBlocks < minDesiredBlocks && budgetUint4s < 3200)
+                    // Prefer stepping D=1024 -> D=512 (no-D4) or D=512 -> D=256 (with D4: 11b/blk, 2 KB dict, 2048 virtual blocks!)
+                    // whenever keeping the larger dict starves Level 2 (1024px) tiles on dense avatar textures!
+                    int minDesiredBlocks = nonSolidActiveCount * 16 + Math.Min(nonSolidActiveCount, 480) * 48;
+                    if (useD4Symmetry && dictCap == 512 && maxBlocks < minDesiredBlocks)
+                    {
+                        dictCap = 256;
+                        budgetConstrained = true;
+                        continue;
+                    }
+                    if (!useD4Symmetry && dictCap == 1024 && maxBlocks < minDesiredBlocks && budgetUint4s < 3200)
                     {
                         dictCap = 512;
                         budgetConstrained = true;
@@ -297,7 +335,7 @@ namespace KitWorks.TexZero.Core
                 else
                 {
                     int dictU4Min = (dictCap * 2 + 3) / 4;
-                    int bpiMin = BitsNeeded(dictCap);
+                    int bpiMin = BitsNeeded(dictCap) + symBits;
                     int availIdxU4Min = Math.Max(4, budgetUint4s - headerU4 - dictU4Min - alphaU4 - 1);
                     maxBlocks = Math.Max(0, (int)(((long)(availIdxU4Min * 4 - 1) * 32L) / bpiMin));
                     budgetConstrained = true;
@@ -366,9 +404,7 @@ namespace KitWorks.TexZero.Core
                 {
                     l0Count++;
                     Float4 m = tileMean[t];
-                    uint rgb565 = BlockBC1Encoder.PackRgb565(m.X, m.Y, m.Z);
-                    uint a8 = (uint)ClampInt((int)Math.Round(Clamp01(m.W) * 255f), 0, 255);
-                    tileHeaders[t] = (a8 << 16) | rgb565;
+                    tileHeaders[t] = PackSolidRgb888A6(m.X, m.Y, m.Z, m.W);
                 }
                 else
                 {
@@ -381,7 +417,8 @@ namespace KitWorks.TexZero.Core
 
             // Handle degenerate all-solid image cleanly
             int actualDictSize = 1;
-            int bitsPerIndex = 1;
+            int dictIndexBits = 1;
+            int bitsPerIndex = 1 + symBits;
             uint[] dictWords;
             uint[] packedIndexWords;
 
@@ -394,7 +431,12 @@ namespace KitWorks.TexZero.Core
             {
                 var blockRgb = new float[totalBlocks * 48];
                 float[] blockAlpha = hasPunchthrough ? new float[totalBlocks * 16] : null;
+                byte[] blockSym = useD4Symmetry ? new byte[totalBlocks] : null;
                 int writeBlk = 0;
+
+                Span<float> rawRgb = stackalloc float[48];
+                Span<float> rawAlpha = stackalloc float[16];
+                Span<float> rawLuma = stackalloc float[16];
 
                 for (int ty = 0; ty < TileGrid; ty++)
                 {
@@ -414,8 +456,6 @@ namespace KitWorks.TexZero.Core
                         {
                             for (int bx = 0; bx < blocksPerSide; bx++)
                             {
-                                int dst = writeBlk * 48;
-                                int aDst = writeBlk * 16;
                                 int k = 0;
                                 for (int ly = 0; ly < 4; ly++)
                                 {
@@ -424,12 +464,38 @@ namespace KitWorks.TexZero.Core
                                     for (int lx = 0; lx < 4; lx++)
                                     {
                                         int o = rowOff + lx * 4;
-                                        blockRgb[dst + k * 3] = src.Pixels[o];
-                                        blockRgb[dst + k * 3 + 1] = src.Pixels[o + 1];
-                                        blockRgb[dst + k * 3 + 2] = src.Pixels[o + 2];
-                                        if (hasPunchthrough) blockAlpha[aDst + k] = src.Pixels[o + 3];
+                                        float r = src.Pixels[o];
+                                        float g = src.Pixels[o + 1];
+                                        float b = src.Pixels[o + 2];
+                                        rawRgb[k * 3] = r;
+                                        rawRgb[k * 3 + 1] = g;
+                                        rawRgb[k * 3 + 2] = b;
+                                        rawLuma[k] = 0.299f * r + 0.587f * g + 0.114f * b;
+                                        if (hasPunchthrough) rawAlpha[k] = src.Pixels[o + 3];
                                         k++;
                                     }
+                                }
+
+                                int dst = writeBlk * 48;
+                                int aDst = writeBlk * 16;
+                                if (useD4Symmetry)
+                                {
+                                    byte sym = ChooseCanonicalD4Symmetry(rawLuma);
+                                    blockSym[writeBlk] = sym;
+                                    for (int pk = 0; pk < 16; pk++)
+                                    {
+                                        int ck = YCoCgResidualEncoder.D4ForwardMap[sym, pk];
+                                        blockRgb[dst + ck * 3] = rawRgb[pk * 3];
+                                        blockRgb[dst + ck * 3 + 1] = rawRgb[pk * 3 + 1];
+                                        blockRgb[dst + ck * 3 + 2] = rawRgb[pk * 3 + 2];
+                                        if (hasPunchthrough) blockAlpha[aDst + ck] = rawAlpha[pk];
+                                    }
+                                }
+                                else
+                                {
+                                    for (int d = 0; d < 48; d++) blockRgb[dst + d] = rawRgb[d];
+                                    if (hasPunchthrough)
+                                        for (int pk = 0; pk < 16; pk++) blockAlpha[aDst + pk] = rawAlpha[pk];
                                 }
                                 writeBlk++;
                             }
@@ -437,7 +503,7 @@ namespace KitWorks.TexZero.Core
                     }
                 }
 
-                // LBG-TSVQ clustering into <= dictCap BC1 blocks
+                // Perceptually-weighted LBG-TSVQ clustering into <= dictCap BC1 blocks
                 int targetDict = Math.Min(dictCap, totalBlocks);
                 var allMembers = new List<int>(totalBlocks);
                 for (int i = 0; i < totalBlocks; i++) allMembers.Add(i);
@@ -470,37 +536,53 @@ namespace KitWorks.TexZero.Core
                 }
 
                 actualDictSize = clusters.Count;
-                bitsPerIndex = Math.Max(1, BitsNeeded(actualDictSize));
+                dictIndexBits = Math.Max(1, BitsNeeded(actualDictSize));
+                bitsPerIndex = dictIndexBits + symBits;
+
+                var centroids = new float[actualDictSize][];
+                var blockToDict = new int[totalBlocks];
+                for (int c = 0; c < actualDictSize; c++)
+                {
+                    centroids[c] = clusters[c].Centroid;
+                    List<int> mem = clusters[c].Members;
+                    for (int m = 0; m < mem.Count; m++)
+                        blockToDict[mem[m]] = c;
+                }
+
+                // Phase 6: Global Perceptual LBG Refinement (single-threaded, deterministic, exact Jensen mean-color pruning + time guard)
+                RefineGlobalLbg(blockRgb, totalBlocks, centroids, blockToDict, maxIters: 4, maxTimeMs: 450.0);
 
                 dictWords = new uint[actualDictSize * 2];
-                var blockToDict = new int[totalBlocks];
                 var tmpR = new float[16];
                 var tmpG = new float[16];
                 var tmpB = new float[16];
                 var tmpA = new float[16];
+                double[] alphaSums = hasPunchthrough ? new double[actualDictSize * 16] : null;
+                int[] alphaCounts = hasPunchthrough ? new int[actualDictSize] : null;
+                if (hasPunchthrough)
+                {
+                    for (int b = 0; b < totalBlocks; b++)
+                    {
+                        int c = blockToDict[b];
+                        alphaCounts[c]++;
+                        int aSrc = b * 16;
+                        int aDst = c * 16;
+                        for (int k = 0; k < 16; k++) alphaSums[aDst + k] += blockAlpha[aSrc + k];
+                    }
+                }
 
                 for (int c = 0; c < actualDictSize; c++)
                 {
-                    Cluster cl = clusters[c];
-                    for (int m = 0; m < cl.Members.Count; m++)
-                        blockToDict[cl.Members[m]] = c;
-
+                    float[] cen = centroids[c];
                     for (int k = 0; k < 16; k++)
                     {
-                        tmpR[k] = cl.Centroid[k * 3];
-                        tmpG[k] = cl.Centroid[k * 3 + 1];
-                        tmpB[k] = cl.Centroid[k * 3 + 2];
-                        if (hasPunchthrough)
-                        {
-                            double aSum = 0.0;
-                            for (int m = 0; m < cl.Members.Count; m++)
-                                aSum += blockAlpha[cl.Members[m] * 16 + k];
-                            tmpA[k] = (float)(aSum / cl.Members.Count);
-                        }
+                        tmpR[k] = cen[k * 3];
+                        tmpG[k] = cen[k * 3 + 1];
+                        tmpB[k] = cen[k * 3 + 2];
+                        if (hasPunchthrough && alphaCounts[c] > 0)
+                            tmpA[k] = (float)(alphaSums[c * 16 + k] / alphaCounts[c]);
                         else
-                        {
                             tmpA[k] = 1f;
-                        }
                     }
 
                     BlockBC1Encoder.EncodeBlock(tmpR, tmpG, tmpB, tmpA, hasPunchthrough, out uint w0, out uint w1);
@@ -512,13 +594,15 @@ namespace KitWorks.TexZero.Core
                 packedIndexWords = new uint[(totalBits + 31) / 32 + 1];
                 for (int b = 0; b < totalBlocks; b++)
                 {
-                    uint idxVal = (uint)blockToDict[b];
+                    uint code = (uint)blockToDict[b];
+                    if (useD4Symmetry)
+                        code |= ((uint)blockSym[b] << dictIndexBits);
                     int bitPos = b * bitsPerIndex;
                     int wIdx = bitPos >> 5;
                     int bOff = bitPos & 31;
-                    packedIndexWords[wIdx] |= (idxVal << bOff);
+                    packedIndexWords[wIdx] |= (code << bOff);
                     if (bOff + bitsPerIndex > 32)
-                        packedIndexWords[wIdx + 1] |= (idxVal >> (32 - bOff));
+                        packedIndexWords[wIdx + 1] |= (code >> (32 - bOff));
                 }
             }
 
@@ -550,7 +634,9 @@ namespace KitWorks.TexZero.Core
                 Height = NativeResolution,
                 TileGrid = TileGrid,
                 DictSize = actualDictSize,
+                DictIndexBits = dictIndexBits,
                 BitsPerIndex = bitsPerIndex,
+                UseD4Symmetry = useD4Symmetry,
                 HasPunchthroughAlpha = hasPunchthrough,
                 HasSmoothAlpha = hasSmoothAlpha,
                 AlphaWidth = alphaW,
@@ -586,9 +672,7 @@ namespace KitWorks.TexZero.Core
             Float4 col;
             if (lvl == 0)
             {
-                BlockBC1Encoder.UnpackRgb565(hdr & 0xFFFFu, out float r, out float g, out float b);
-                float a = ((hdr >> 16) & 0xFFu) * (1f / 255f);
-                col = new Float4(r, g, b, a);
+                col = UnpackSolidRgb888A6(hdr);
             }
             else
             {
@@ -605,16 +689,35 @@ namespace KitWorks.TexZero.Core
                 int wIdx = bitPos >> 5;
                 int bOff = bitPos & 31;
                 uint mask = (1u << data.BitsPerIndex) - 1u;
-                uint dictIdx = data.PackedIndexWords[wIdx] >> bOff;
+                uint code = data.PackedIndexWords[wIdx] >> bOff;
                 if (bOff + data.BitsPerIndex > 32 && wIdx + 1 < data.PackedIndexWords.Length)
-                    dictIdx |= data.PackedIndexWords[wIdx + 1] << (32 - bOff);
-                dictIdx &= mask;
+                    code |= data.PackedIndexWords[wIdx + 1] << (32 - bOff);
+                code &= mask;
+
+                int lx = px & 3;
+                int ly = py & 3;
+                uint dictIdx;
+                if (data.UseD4Symmetry)
+                {
+                    int dBits = data.DictIndexBits > 0 ? data.DictIndexBits : (data.BitsPerIndex - 3);
+                    dictIdx = code & ((1u << dBits) - 1u);
+                    uint sym = (code >> dBits) & 7u;
+                    int sx = ((sym & 1u) != 0u) ? (3 - lx) : lx;
+                    int sy = ((sym & 2u) != 0u) ? (3 - ly) : ly;
+                    if ((sym & 4u) != 0u) { int t = sx; sx = sy; sy = t; }
+                    lx = sx;
+                    ly = sy;
+                }
+                else
+                {
+                    dictIdx = code;
+                }
                 if (dictIdx >= (uint)data.DictSize) dictIdx = 0u;
 
                 col = BlockBC1Encoder.DecodeBlockTexel(
                     data.DictBlockWords[dictIdx * 2],
                     data.DictBlockWords[dictIdx * 2 + 1],
-                    px & 3, py & 3);
+                    lx, ly);
             }
 
             if (data.HasSmoothAlpha && data.AlphaWords != null)
@@ -758,14 +861,127 @@ namespace KitWorks.TexZero.Core
             double sse = 0.0;
             for (int m = 0; m < count; m++)
             {
-                int off = members[m] * 48;
-                for (int d = 0; d < 48; d++)
-                {
-                    float diff = blockRgb[off + d] - centroid[d];
-                    sse += diff * diff;
-                }
+                sse += Dist48(blockRgb, members[m] * 48, centroid);
             }
             return new Cluster { Members = members, Centroid = centroid, TotalSse = sse };
+        }
+
+        private static byte ChooseCanonicalD4Symmetry(ReadOnlySpan<float> luma16)
+        {
+            byte bestSym = 0;
+            float bestScore = float.NegativeInfinity;
+            Span<float> trial = stackalloc float[16];
+            for (int sym = 0; sym < 8; sym++)
+            {
+                for (int k = 0; k < 16; k++)
+                    trial[YCoCgResidualEncoder.D4ForwardMap[sym, k]] = luma16[k];
+                float q00 = trial[0] + trial[1] + trial[4] + trial[5];
+                float q10 = trial[2] + trial[3] + trial[6] + trial[7];
+                float q01 = trial[8] + trial[9] + trial[12] + trial[13];
+                float score = q00 * 100f + q10 * 10f + q01 + (trial[0] * 0.1f + trial[1] * 0.03f - trial[15] * 0.01f);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestSym = (byte)sym;
+                }
+            }
+            return bestSym;
+        }
+
+        private static void RefineGlobalLbg(
+            float[] blockRgb,
+            int totalBlocks,
+            float[][] centroids,
+            int[] blockToDict,
+            int maxIters,
+            double maxTimeMs)
+        {
+            int kCount = centroids.Length;
+            if (kCount <= 1 || totalBlocks <= kCount) return;
+
+            var sw = Stopwatch.StartNew();
+            var meanB = new float[totalBlocks * 3];
+            for (int b = 0; b < totalBlocks; b++)
+            {
+                int off = b * 48;
+                float sr = 0f, sg = 0f, sb = 0f;
+                for (int k = 0; k < 16; k++)
+                {
+                    sr += blockRgb[off + k * 3];
+                    sg += blockRgb[off + k * 3 + 1];
+                    sb += blockRgb[off + k * 3 + 2];
+                }
+                meanB[b * 3] = sr * (1f / 16f);
+                meanB[b * 3 + 1] = sg * (1f / 16f);
+                meanB[b * 3 + 2] = sb * (1f / 16f);
+            }
+
+            var meanC = new float[kCount * 3];
+            var accum = new double[kCount * 48];
+            var counts = new int[kCount];
+
+            for (int it = 0; it < maxIters; it++)
+            {
+                if (sw.Elapsed.TotalMilliseconds > maxTimeMs) break;
+
+                for (int c = 0; c < kCount; c++)
+                {
+                    float[] cen = centroids[c];
+                    float sr = 0f, sg = 0f, sb = 0f;
+                    for (int k = 0; k < 16; k++)
+                    {
+                        sr += cen[k * 3];
+                        sg += cen[k * 3 + 1];
+                        sb += cen[k * 3 + 2];
+                    }
+                    meanC[c * 3] = sr * (1f / 16f);
+                    meanC[c * 3 + 1] = sg * (1f / 16f);
+                    meanC[c * 3 + 2] = sb * (1f / 16f);
+                }
+
+                Array.Clear(accum, 0, accum.Length);
+                Array.Clear(counts, 0, counts.Length);
+                int changed = 0;
+
+                for (int b = 0; b < totalBlocks; b++)
+                {
+                    int off = b * 48;
+                    float mbr = meanB[b * 3], mbg = meanB[b * 3 + 1], mbb = meanB[b * 3 + 2];
+                    int bestC = blockToDict[b];
+                    float bestD = Dist48(blockRgb, off, centroids[bestC]);
+
+                    for (int c = 0; c < kCount; c++)
+                    {
+                        float dmr = mbr - meanC[c * 3];
+                        float dmg = mbg - meanC[c * 3 + 1];
+                        float dmb = mbb - meanC[c * 3 + 2];
+                        // Exact weighted Jensen lower bound: 16 * sum(w_ch * (meanB - meanC)^2) <= Dist48(B, C)
+                        float lb = 16f * (WeightR * dmr * dmr + WeightG * dmg * dmg + WeightB * dmb * dmb);
+                        if (lb >= bestD) continue;
+
+                        float d = Dist48(blockRgb, off, centroids[c]);
+                        if (d < bestD) { bestD = d; bestC = c; }
+                    }
+
+                    if (bestC != blockToDict[b]) { blockToDict[b] = bestC; changed++; }
+                    counts[bestC]++;
+                    int cOff = bestC * 48;
+                    for (int d = 0; d < 48; d++) accum[cOff + d] += blockRgb[off + d];
+                }
+
+                for (int c = 0; c < kCount; c++)
+                {
+                    if (counts[c] > 0)
+                    {
+                        float inv = 1f / counts[c];
+                        int cOff = c * 48;
+                        float[] cen = centroids[c];
+                        for (int d = 0; d < 48; d++) cen[d] = (float)(accum[cOff + d] * inv);
+                    }
+                }
+
+                if (changed == 0) break;
+            }
         }
 
         private static bool SplitCluster(Cluster target, float[] blockRgb, out Cluster left, out Cluster right)
@@ -841,14 +1057,26 @@ namespace KitWorks.TexZero.Core
         private static float Dist48(float[] a, int offA, float[] b)
         {
             float sum = 0f;
-            for (int d = 0; d < 48; d++) { float diff = a[offA + d] - b[d]; sum += diff * diff; }
+            for (int k = 0; k < 48; k += 3)
+            {
+                float dr = a[offA + k] - b[k];
+                float dg = a[offA + k + 1] - b[k + 1];
+                float db = a[offA + k + 2] - b[k + 2];
+                sum += WeightR * dr * dr + WeightG * dg * dg + WeightB * db * db;
+            }
             return sum;
         }
 
         private static float Dist48(float[] a, int offA, float[] b, int offB)
         {
             float sum = 0f;
-            for (int d = 0; d < 48; d++) { float diff = a[offA + d] - b[offB + d]; sum += diff * diff; }
+            for (int k = 0; k < 48; k += 3)
+            {
+                float dr = a[offA + k] - b[offB + k];
+                float dg = a[offA + k + 1] - b[offB + k + 1];
+                float db = a[offA + k + 2] - b[offB + k + 2];
+                sum += WeightR * dr * dr + WeightG * dg * dg + WeightB * db * db;
+            }
             return sum;
         }
 

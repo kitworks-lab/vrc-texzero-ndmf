@@ -18,6 +18,7 @@ namespace KitWorks.TexZero.Editor
     public sealed class TexZeroShaderVariantStripper : IPreprocessShaders
     {
         public const string EditorPrefKey = "KitWorks.TexZero.StripUnusedShaderVariants";
+        public const string LowPriorityAddPrefKey = "KitWorks.TexZero.StripLowPriorityAddVariants";
 
         private static readonly HashSet<string> StripKeywordSet = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -34,6 +35,13 @@ namespace KitWorks.TexZero.Editor
             "EDITOR_VISUALIZATION"
         };
 
+        // Low-priority ForwardAdd cookie variants (optional strip, default ON in Phase 6)
+        private static readonly HashSet<string> LowPriorityAddKeywordSet = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "POINT_COOKIE",
+            "DIRECTIONAL_COOKIE"
+        };
+
         // Strictly preserved VRChat world lighting & shadow keywords (never stripped)
         private static readonly HashSet<string> ProtectedKeywordSet = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -43,8 +51,6 @@ namespace KitWorks.TexZero.Editor
             "POINT",
             "SPOT",
             "LIGHTPROBE_SH",
-            "POINT_COOKIE",
-            "DIRECTIONAL_COOKIE",
             "SHADOWS_DEPTH",
             "SHADOWS_CUBE",
             "UNITY_HDR_ON"
@@ -55,6 +61,13 @@ namespace KitWorks.TexZero.Editor
         {
             get => EditorPrefs.GetBool(EditorPrefKey, true);
             set => EditorPrefs.SetBool(EditorPrefKey, value);
+        }
+
+        /// <summary>Phase 6: Also strip low-priority ForwardAdd cookie variants (POINT_COOKIE, DIRECTIONAL_COOKIE) while keeping all core VRChat lights/shadows.</summary>
+        public static bool StripLowPriorityAddVariants
+        {
+            get => EditorPrefs.GetBool(LowPriorityAddPrefKey, true);
+            set => EditorPrefs.SetBool(LowPriorityAddPrefKey, value);
         }
 
         // Empirical build statistics for reporting & tests
@@ -90,6 +103,7 @@ namespace KitWorks.TexZero.Editor
             if (passType == PassType.Meta)
                 return true;
 
+            bool stripLowAdd = StripLowPriorityAddVariants && passType == PassType.ForwardAdd;
             ShaderKeyword[] active = keywordSet.GetShaderKeywords();
             for (int i = 0; i < active.Length; i++)
             {
@@ -99,23 +113,24 @@ namespace KitWorks.TexZero.Editor
                 if (!string.IsNullOrEmpty(kwName))
                 {
                     LastSeenKeywords.Add(kwName);
-                    if (!ProtectedKeywordSet.Contains(kwName) && StripKeywordSet.Contains(kwName))
-                        return true;
+                    if (ProtectedKeywordSet.Contains(kwName)) continue;
+                    if (StripKeywordSet.Contains(kwName)) return true;
+                    if (stripLowAdd && LowPriorityAddKeywordSet.Contains(kwName)) return true;
                 }
             }
             return false;
         }
 
-        public static bool ShouldStripKeywordNames(IEnumerable<string> activeKeywords, PassType passType)
+        public static bool ShouldStripKeywordNames(IEnumerable<string> activeKeywords, PassType passType, bool stripLowPriorityAdd = false)
         {
             if (passType == PassType.Meta) return true;
             if (activeKeywords == null) return false;
+            bool checkLowAdd = stripLowPriorityAdd && passType == PassType.ForwardAdd;
             foreach (string kw in activeKeywords)
             {
-                if (!string.IsNullOrEmpty(kw) &&
-                    !ProtectedKeywordSet.Contains(kw) &&
-                    StripKeywordSet.Contains(kw))
-                    return true;
+                if (string.IsNullOrEmpty(kw) || ProtectedKeywordSet.Contains(kw)) continue;
+                if (StripKeywordSet.Contains(kw)) return true;
+                if (checkLowAdd && LowPriorityAddKeywordSet.Contains(kw)) return true;
             }
             return false;
         }
