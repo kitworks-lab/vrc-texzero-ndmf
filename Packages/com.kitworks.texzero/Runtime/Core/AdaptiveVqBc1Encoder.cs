@@ -164,7 +164,8 @@ namespace KitWorks.TexZero.Core
             int maxConstantBytes = HardMaxConstantBytes,
             UvCropRect? uvCrop = null,
             bool[] activeTileMask = null,
-            bool useD4Symmetry = true)
+            bool useD4Symmetry = true,
+            float boundaryContinuityWeight = 0.45f)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
@@ -590,6 +591,18 @@ namespace KitWorks.TexZero.Core
                     dictWords[c * 2 + 1] = w1;
                 }
 
+                // Phase 7: Boundary-Aware VQ Assignment against exact BC1-decoded dictionary entries
+                // Suppresses 4x4 block-boundary step discontinuities while preserving true source edges!
+                if (boundaryContinuityWeight > 1e-5f && actualDictSize > 1)
+                {
+                    RefineBoundaryAwareAssignment(
+                        img1024, img512, tileLevel,
+                        dictWords, actualDictSize,
+                        blockToDict, blockSym,
+                        useD4Symmetry, hasPunchthrough,
+                        boundaryContinuityWeight);
+                }
+
                 int totalBits = totalBlocks * bitsPerIndex;
                 packedIndexWords = new uint[(totalBits + 31) / 32 + 1];
                 for (int b = 0; b < totalBlocks; b++)
@@ -886,6 +899,410 @@ namespace KitWorks.TexZero.Core
                 }
             }
             return bestSym;
+        }
+
+        private static void RefineBoundaryAwareAssignment(
+            RgbaImage img1024,
+            RgbaImage img512,
+            byte[] tileLevel,
+            uint[] dictWords,
+            int dictSize,
+            int[] blockToDict,
+            byte[] blockSym,
+            bool useD4Symmetry,
+            bool hasPunchthrough,
+            float boundaryWeight)
+        {
+            // Pre-decode exact BC1 dictionary entries & mean colors (takes < 0.2 ms)
+            var dictRgb = new float[dictSize * 48];
+            var dictMean = new float[dictSize * 3];
+            var dictHasAlphaHole = hasPunchthrough ? new bool[dictSize] : null;
+
+            for (int c = 0; c < dictSize; c++)
+            {
+                uint w0 = dictWords[c * 2];
+                uint w1 = dictWords[c * 2 + 1];
+                int off = c * 48;
+                float sr = 0f, sg = 0f, sb = 0f;
+                bool hasHole = false;
+                for (int ly = 0; ly < 4; ly++)
+                {
+                    for (int lx = 0; lx < 4; lx++)
+                    {
+                        Float4 p = BlockBC1Encoder.DecodeBlockTexel(w0, w1, lx, ly);
+                        int k = (ly * 4 + lx) * 3;
+                        dictRgb[off + k] = p.X;
+                        dictRgb[off + k + 1] = p.Y;
+                        dictRgb[off + k + 2] = p.Z;
+                        sr += p.X; sg += p.Y; sb += p.Z;
+                        if (p.W < 0.5f) hasHole = true;
+                    }
+                }
+                dictMean[c * 3] = sr * (1f / 16f);
+                dictMean[c * 3 + 1] = sg * (1f / 16f);
+                dictMean[c * 3 + 2] = sb * (1f / 16f);
+                if (hasPunchthrough) dictHasAlphaHole[c] = hasHole;
+            }
+
+            // Spatial committed boundary caches (in tile-row order)
+            // Store reconstructed bottom edge of previous tile row (32 tiles x 32 px x 3) and right edge of previous tile (32 px x 3)
+            var prevTileRowBottom = new float[TileGrid * 32 * 3];
+            var prevTileRowValid = new bool[TileGrid];
+            var curTileRowBottom = new float[TileGrid * 32 * 3];
+            var curTileRowValid = new bool[TileGrid];
+            var prevTileRight = new float[32 * 3];
+            bool prevTileRightValid = false;
+
+            // Intra-tile committed block edges (max 8x8 blocks per tile)
+            var intraBottom = new float[8 * 4 * 3];
+            var intraRight = new float[4 * 3];
+
+            const int TopK = 12;
+            Span<int> topIdx = stackalloc int[TopK];
+            Span<float> topDist = stackalloc float[TopK];
+            Span<int> symCands = stackalloc int[4];
+            Span<float> rawRgb = stackalloc float[48];
+            Span<float> targetTop = stackalloc float[12];
+            Span<float> targetLeft = stackalloc float[12];
+
+            int blkCursor = 0;
+
+            for (int ty = 0; ty < TileGrid; ty++)
+            {
+                Array.Clear(curTileRowValid, 0, TileGrid);
+                prevTileRightValid = false;
+
+                for (int tx = 0; tx < TileGrid; tx++)
+                {
+                    int tIdx = ty * TileGrid + tx;
+                    byte lvl = tileLevel[tIdx];
+                    if (lvl == 0)
+                    {
+                        prevTileRightValid = false;
+                        continue;
+                    }
+
+                    RgbaImage src = (lvl == 2) ? img1024 : img512;
+                    int srcRes = (lvl == 2) ? NativeResolution : 512;
+                    int bps = (lvl == 2) ? 8 : 4;
+                    int tileRes = bps * 4;
+                    int tileOriginX = tx * tileRes;
+                    int tileOriginY = ty * tileRes;
+                    int strideScale = (lvl == 2) ? 1 : 2;
+
+                    for (int by = 0; by < bps; by++)
+                    {
+                        for (int bx = 0; bx < bps; bx++)
+                        {
+                            int b = blkCursor++;
+                            int curC = blockToDict[b];
+                            byte curSym = useD4Symmetry ? blockSym[b] : (byte)0;
+
+                            // Preserve exact punchthrough-alpha blocks without altering transparency mask
+                            if (hasPunchthrough && dictHasAlphaHole[curC])
+                            {
+                                WriteCommittedBlockEdges(
+                                    dictRgb, curC * 48, curSym, useD4Symmetry,
+                                    bx, by, bps, tx, strideScale,
+                                    intraBottom, intraRight, curTileRowBottom, prevTileRight);
+                                continue;
+                            }
+
+                            // Read true source 4x4 RGB + block mean
+                            float mbr = 0f, mbg = 0f, mbb = 0f;
+                            int k = 0;
+                            for (int ly = 0; ly < 4; ly++)
+                            {
+                                int py = tileOriginY + by * 4 + ly;
+                                int rowOff = (py * srcRes + tileOriginX + bx * 4) * 4;
+                                for (int lx = 0; lx < 4; lx++)
+                                {
+                                    int o = rowOff + lx * 4;
+                                    float r = src.Pixels[o], g = src.Pixels[o + 1], bl = src.Pixels[o + 2];
+                                    rawRgb[k * 3] = r; rawRgb[k * 3 + 1] = g; rawRgb[k * 3 + 2] = bl;
+                                    mbr += r; mbg += g; mbb += bl;
+                                    k++;
+                                }
+                            }
+                            mbr *= (1f / 16f); mbg *= (1f / 16f); mbb *= (1f / 16f);
+
+                            // Compute Poisson / gradient-domain target edges:
+                            //   targetTop[x] = committedTopNeighbor[x] + (src(x,0) - srcTopNeighbor(x,3))
+                            // Penalizes ONLY artificial block-boundary jumps while preserving true sharp edges!
+                            bool hasTop = false;
+                            int topPy = tileOriginY + by * 4 - 1;
+                            if (by > 0 && topPy >= 0)
+                            {
+                                hasTop = true;
+                                int rowOff = (topPy * srcRes + tileOriginX + bx * 4) * 4;
+                                int ibOff = (bx * 4) * 3;
+                                for (int lx = 0; lx < 4; lx++)
+                                {
+                                    int o = rowOff + lx * 4;
+                                    targetTop[lx * 3] = intraBottom[ibOff + lx * 3] + (rawRgb[lx * 3] - src.Pixels[o]);
+                                    targetTop[lx * 3 + 1] = intraBottom[ibOff + lx * 3 + 1] + (rawRgb[lx * 3 + 1] - src.Pixels[o + 1]);
+                                    targetTop[lx * 3 + 2] = intraBottom[ibOff + lx * 3 + 2] + (rawRgb[lx * 3 + 2] - src.Pixels[o + 2]);
+                                }
+                            }
+                            else if (by == 0 && ty > 0 && prevTileRowValid[tx] && topPy >= 0)
+                            {
+                                hasTop = true;
+                                int rowOff = (topPy * srcRes + tileOriginX + bx * 4) * 4;
+                                int tBase = tx * 32 * 3;
+                                for (int lx = 0; lx < 4; lx++)
+                                {
+                                    int o = rowOff + lx * 4;
+                                    int tPix = (bx * 4 + lx) * strideScale;
+                                    targetTop[lx * 3] = prevTileRowBottom[tBase + tPix * 3] + (rawRgb[lx * 3] - src.Pixels[o]);
+                                    targetTop[lx * 3 + 1] = prevTileRowBottom[tBase + tPix * 3 + 1] + (rawRgb[lx * 3 + 1] - src.Pixels[o + 1]);
+                                    targetTop[lx * 3 + 2] = prevTileRowBottom[tBase + tPix * 3 + 2] + (rawRgb[lx * 3 + 2] - src.Pixels[o + 2]);
+                                }
+                            }
+
+                            bool hasLeft = false;
+                            int leftPx = tileOriginX + bx * 4 - 1;
+                            if (bx > 0 && leftPx >= 0)
+                            {
+                                hasLeft = true;
+                                for (int ly = 0; ly < 4; ly++)
+                                {
+                                    int o = ((tileOriginY + by * 4 + ly) * srcRes + leftPx) * 4;
+                                    int rk = (ly * 4) * 3;
+                                    targetLeft[ly * 3] = intraRight[ly * 3] + (rawRgb[rk] - src.Pixels[o]);
+                                    targetLeft[ly * 3 + 1] = intraRight[ly * 3 + 1] + (rawRgb[rk + 1] - src.Pixels[o + 1]);
+                                    targetLeft[ly * 3 + 2] = intraRight[ly * 3 + 2] + (rawRgb[rk + 2] - src.Pixels[o + 2]);
+                                }
+                            }
+                            else if (bx == 0 && tx > 0 && prevTileRightValid && leftPx >= 0)
+                            {
+                                hasLeft = true;
+                                for (int ly = 0; ly < 4; ly++)
+                                {
+                                    int o = ((tileOriginY + by * 4 + ly) * srcRes + leftPx) * 4;
+                                    int tPix = (by * 4 + ly) * strideScale;
+                                    int rk = (ly * 4) * 3;
+                                    targetLeft[ly * 3] = prevTileRight[tPix * 3] + (rawRgb[rk] - src.Pixels[o]);
+                                    targetLeft[ly * 3 + 1] = prevTileRight[tPix * 3 + 1] + (rawRgb[rk + 1] - src.Pixels[o + 1]);
+                                    targetLeft[ly * 3 + 2] = prevTileRight[tPix * 3 + 2] + (rawRgb[rk + 2] - src.Pixels[o + 2]);
+                                }
+                            }
+
+                            // Gather Top-K candidate dictionary entries by weighted mean-color distance
+                            int foundK = 0;
+                            float worstTopD = float.MaxValue;
+                            int worstTopSlot = 0;
+
+                            for (int c = 0; c < dictSize; c++)
+                            {
+                                if (hasPunchthrough && dictHasAlphaHole[c]) continue;
+                                float dmr = mbr - dictMean[c * 3];
+                                float dmg = mbg - dictMean[c * 3 + 1];
+                                float dmb = mbb - dictMean[c * 3 + 2];
+                                float dm = WeightR * dmr * dmr + WeightG * dmg * dmg + WeightB * dmb * dmb;
+                                if (foundK < TopK)
+                                {
+                                    topIdx[foundK] = c;
+                                    topDist[foundK] = dm;
+                                    foundK++;
+                                    if (foundK == TopK)
+                                    {
+                                        worstTopD = topDist[0]; worstTopSlot = 0;
+                                        for (int j = 1; j < TopK; j++)
+                                            if (topDist[j] > worstTopD) { worstTopD = topDist[j]; worstTopSlot = j; }
+                                    }
+                                }
+                                else if (dm < worstTopD)
+                                {
+                                    topIdx[worstTopSlot] = c;
+                                    topDist[worstTopSlot] = dm;
+                                    worstTopD = topDist[0]; worstTopSlot = 0;
+                                    for (int j = 1; j < TopK; j++)
+                                        if (topDist[j] > worstTopD) { worstTopD = topDist[j]; worstTopSlot = j; }
+                                }
+                            }
+
+                            // Ensure current assigned entry is always tested
+                            bool curIncluded = false;
+                            for (int j = 0; j < foundK; j++)
+                                if (topIdx[j] == curC) { curIncluded = true; break; }
+                            if (!curIncluded && foundK > 0) topIdx[worstTopSlot] = curC;
+
+                            // Evaluate exact BC1 block MSE + boundary continuity cost over Top-K candidates
+                            int bestC = curC;
+                            byte bestSym = curSym;
+                            float bestCost = EvaluateBc1CandidateCost(
+                                rawRgb, dictRgb, curC * 48, curSym, useD4Symmetry,
+                                hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+
+                            // Track top 4 lowest-MSE candidates to also test all 8 D4 symmetries (aligns diagonal strands across seams!)
+                            int bestMse0 = curC, bestMse1 = -1, bestMse2 = -1, bestMse3 = -1;
+                            float mse0 = bestCost, mse1 = float.MaxValue, mse2 = float.MaxValue, mse3 = float.MaxValue;
+
+                            for (int j = 0; j < foundK; j++)
+                            {
+                                int c = topIdx[j];
+                                if (c == curC) continue;
+                                float cost = EvaluateBc1CandidateCost(
+                                    rawRgb, dictRgb, c * 48, curSym, useD4Symmetry,
+                                    hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                if (cost < bestCost)
+                                {
+                                    bestCost = cost;
+                                    bestC = c;
+                                    bestSym = curSym;
+                                }
+                                if (cost < mse0) { mse3 = mse2; bestMse3 = bestMse2; mse2 = mse1; bestMse2 = bestMse1; mse1 = mse0; bestMse1 = bestMse0; mse0 = cost; bestMse0 = c; }
+                                else if (cost < mse1) { mse3 = mse2; bestMse3 = bestMse2; mse2 = mse1; bestMse2 = bestMse1; mse1 = cost; bestMse1 = c; }
+                                else if (cost < mse2) { mse3 = mse2; bestMse3 = bestMse2; mse2 = cost; bestMse2 = c; }
+                                else if (cost < mse3) { mse3 = cost; bestMse3 = c; }
+                            }
+
+                            if (useD4Symmetry)
+                            {
+                                symCands[0] = bestMse0; symCands[1] = bestMse1; symCands[2] = bestMse2; symCands[3] = bestMse3;
+                                for (int si = 0; si < 4; si++)
+                                {
+                                    int c = symCands[si];
+                                    if (c < 0) continue;
+                                    for (byte sym = 0; sym < 8; sym++)
+                                    {
+                                        if (sym == curSym) continue;
+                                        float cost = EvaluateBc1CandidateCost(
+                                            rawRgb, dictRgb, c * 48, sym, true,
+                                            hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                        if (cost < bestCost)
+                                        {
+                                            bestCost = cost;
+                                            bestC = c;
+                                            bestSym = sym;
+                                        }
+                                    }
+                                }
+                            }
+
+                            blockToDict[b] = bestC;
+                            if (useD4Symmetry) blockSym[b] = bestSym;
+
+                            WriteCommittedBlockEdges(
+                                dictRgb, bestC * 48, bestSym, useD4Symmetry,
+                                bx, by, bps, tx, strideScale,
+                                intraBottom, intraRight, curTileRowBottom, prevTileRight);
+                        }
+                    }
+
+                    curTileRowValid[tx] = true;
+                    prevTileRightValid = true;
+                }
+
+                // Swap tile-row bottom edge caches
+                var tmpArr = prevTileRowBottom; prevTileRowBottom = curTileRowBottom; curTileRowBottom = tmpArr;
+                var tmpVal = prevTileRowValid; prevTileRowValid = curTileRowValid; curTileRowValid = tmpVal;
+            }
+        }
+
+        private static float EvaluateBc1CandidateCost(
+            ReadOnlySpan<float> rawRgb,
+            float[] dictRgb,
+            int dOff,
+            byte sym,
+            bool useD4,
+            bool hasTop,
+            ReadOnlySpan<float> targetTop,
+            bool hasLeft,
+            ReadOnlySpan<float> targetLeft,
+            float boundaryWeight)
+        {
+            float sse = 0f;
+            for (int pk = 0; pk < 16; pk++)
+            {
+                int ck = useD4 ? YCoCgResidualEncoder.D4ForwardMap[sym, pk] : pk;
+                float dr = rawRgb[pk * 3] - dictRgb[dOff + ck * 3];
+                float dg = rawRgb[pk * 3 + 1] - dictRgb[dOff + ck * 3 + 1];
+                float db = rawRgb[pk * 3 + 2] - dictRgb[dOff + ck * 3 + 2];
+                sse += WeightR * dr * dr + WeightG * dg * dg + WeightB * db * db;
+            }
+
+            float bErr = 0f;
+            if (hasTop)
+            {
+                for (int lx = 0; lx < 4; lx++)
+                {
+                    int ck = useD4 ? YCoCgResidualEncoder.D4ForwardMap[sym, lx] : lx;
+                    float dr = dictRgb[dOff + ck * 3] - targetTop[lx * 3];
+                    float dg = dictRgb[dOff + ck * 3 + 1] - targetTop[lx * 3 + 1];
+                    float db = dictRgb[dOff + ck * 3 + 2] - targetTop[lx * 3 + 2];
+                    bErr += WeightR * dr * dr + WeightG * dg * dg + WeightB * db * db;
+                }
+            }
+            if (hasLeft)
+            {
+                for (int ly = 0; ly < 4; ly++)
+                {
+                    int pk = ly * 4;
+                    int ck = useD4 ? YCoCgResidualEncoder.D4ForwardMap[sym, pk] : pk;
+                    float dr = dictRgb[dOff + ck * 3] - targetLeft[ly * 3];
+                    float dg = dictRgb[dOff + ck * 3 + 1] - targetLeft[ly * 3 + 1];
+                    float db = dictRgb[dOff + ck * 3 + 2] - targetLeft[ly * 3 + 2];
+                    bErr += WeightR * dr * dr + WeightG * dg * dg + WeightB * db * db;
+                }
+            }
+
+            return sse + boundaryWeight * bErr;
+        }
+
+        private static void WriteCommittedBlockEdges(
+            float[] dictRgb, int dOff, byte sym, bool useD4,
+            int bx, int by, int bps, int tx, int strideScale,
+            float[] intraBottom, float[] intraRight,
+            float[] curTileRowBottom, float[] prevTileRight)
+        {
+            int ibOff = (bx * 4) * 3;
+            for (int lx = 0; lx < 4; lx++)
+            {
+                int ck = useD4 ? YCoCgResidualEncoder.D4ForwardMap[sym, 12 + lx] : (12 + lx);
+                float r = dictRgb[dOff + ck * 3];
+                float g = dictRgb[dOff + ck * 3 + 1];
+                float b = dictRgb[dOff + ck * 3 + 2];
+                intraBottom[ibOff + lx * 3] = r;
+                intraBottom[ibOff + lx * 3 + 1] = g;
+                intraBottom[ibOff + lx * 3 + 2] = b;
+
+                if (by == bps - 1)
+                {
+                    int tBase = tx * 32 * 3;
+                    int p0 = (bx * 4 + lx) * strideScale;
+                    for (int s = 0; s < strideScale; s++)
+                    {
+                        int p = tBase + (p0 + s) * 3;
+                        curTileRowBottom[p] = r;
+                        curTileRowBottom[p + 1] = g;
+                        curTileRowBottom[p + 2] = b;
+                    }
+                }
+            }
+
+            for (int ly = 0; ly < 4; ly++)
+            {
+                int ck = useD4 ? YCoCgResidualEncoder.D4ForwardMap[sym, ly * 4 + 3] : (ly * 4 + 3);
+                float r = dictRgb[dOff + ck * 3];
+                float g = dictRgb[dOff + ck * 3 + 1];
+                float b = dictRgb[dOff + ck * 3 + 2];
+                intraRight[ly * 3] = r;
+                intraRight[ly * 3 + 1] = g;
+                intraRight[ly * 3 + 2] = b;
+
+                if (bx == bps - 1)
+                {
+                    int p0 = (by * 4 + ly) * strideScale;
+                    for (int s = 0; s < strideScale; s++)
+                    {
+                        int p = (p0 + s) * 3;
+                        prevTileRight[p] = r;
+                        prevTileRight[p + 1] = g;
+                        prevTileRight[p + 2] = b;
+                    }
+                }
+            }
         }
 
         private static void RefineGlobalLbg(

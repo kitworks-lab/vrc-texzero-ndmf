@@ -79,7 +79,7 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 6 — 2階層輝度残差 / D4対称VQ / BC5法線 / UV0上書き高速化", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 7 — Anti-Mosaic デブロッキング / 境界連続VQ / 滑らか残差 / UV0上書き", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
             EditorGUILayout.Space(4);
@@ -95,6 +95,11 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.QualityPreset)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultMainTexMode)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultBlockFilter)), new GUIContent("Default Block AA Filter"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableAntiMosaic)), new GUIContent("Anti-Mosaic Deblocking (ON Recommended)"));
+            if (optimizer.EnableAntiMosaic)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AntiMosaicStrength)), new GUIContent("  Anti-Mosaic Strength (0.0 - 1.0)"));
+            }
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableImportanceUvRepack)), new GUIContent("Importance UV Repack (0 GPU Cost)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.UvRepackChannelMode)), new GUIContent("UV Repack Channel (Auto UV0 / UV3)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.FastForwardAdd)), new GUIContent("Fast ForwardAdd Filter (Lightweight Point Lights)"));
@@ -239,6 +244,14 @@ namespace KitWorks.TexZero.Editor
                 ApplyBulkFilter(optimizer, TexZeroBlockFilter.EdgeAdaptiveAA);
             if (DrawPresetButton(optimizer.EnableImportanceUvRepack ? "UV Repack: ON" : "UV Repack: OFF", optimizer.EnableImportanceUvRepack))
                 ApplyBulkUvRepack(optimizer, !optimizer.EnableImportanceUvRepack);
+            if (DrawPresetButton(optimizer.EnableAntiMosaic ? "Anti-Mosaic: ON" : "Anti-Mosaic: OFF", optimizer.EnableAntiMosaic))
+            {
+                Undo.RecordObject(optimizer, "Toggle Anti-Mosaic");
+                optimizer.EnableAntiMosaic = !optimizer.EnableAntiMosaic;
+                EditorUtility.SetDirty(optimizer);
+                ScanAvatar(optimizer);
+                SceneView.RepaintAll();
+            }
             EditorGUILayout.EndHorizontal();
             EditorGUILayout.EndVertical();
         }

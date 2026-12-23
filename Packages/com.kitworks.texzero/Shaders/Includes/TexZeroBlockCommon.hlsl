@@ -21,19 +21,30 @@
     #define TZ_OUTLINE_USES_MAIN 0
 #endif
 
-// Phase 6 Pass-Aware Effective Filter:
-// - SHADOW_CASTER always forces 1-sample (TZ_SHADOW_1SAMPLE)
-// - FORWARD_ADD downgrades expensive AA (RGSS/EdgeAA) to fast Bilinear when TZ_FAST_FORWARD_ADD is enabled
+#ifndef TZ_ANTI_MOSAIC
+    #define TZ_ANTI_MOSAIC 0
+#endif
+
+// Phase 6/7 Pass-Aware Effective Filter & Anti-Mosaic:
+// - SHADOW_CASTER always forces 1-sample (TZ_SHADOW_1SAMPLE) and disables Anti-Mosaic
+// - FORWARD_ADD downgrades expensive AA (RGSS/EdgeAA) to fast Bilinear and disables Anti-Mosaic when TZ_FAST_FORWARD_ADD is enabled
 #if defined(LIL_PASS_SHADOWCASTER)
     #define TZ_EFFECTIVE_FILTER 0
+    #define TZ_EFFECTIVE_ANTI_MOSAIC 0
 #elif defined(LIL_PASS_FORWARDADD) && defined(TZ_FAST_FORWARD_ADD)
     #if TZ_BLOCK_FILTER >= 1
         #define TZ_EFFECTIVE_FILTER 1
     #else
         #define TZ_EFFECTIVE_FILTER 0
     #endif
+    #define TZ_EFFECTIVE_ANTI_MOSAIC 0
 #else
     #define TZ_EFFECTIVE_FILTER TZ_BLOCK_FILTER
+    #if TZ_BLOCK_FILTER >= 1
+        #define TZ_EFFECTIVE_ANTI_MOSAIC TZ_ANTI_MOSAIC
+    #else
+        #define TZ_EFFECTIVE_ANTI_MOSAIC 0
+    #endif
 #endif
 
 uint TexZeroBlobReadUint(uint wordIdx)
@@ -205,60 +216,50 @@ float4 TexZeroFetchBc1GridTexel(uint baseUint4Offset, uint width, uint height, u
     return TexZeroDecodeBc1Texel(blk, wx & 3u, wy & 3u);
 }
 
-// Phase 6: 4x4 Block-Shared Bilinear 2x2 Fetch for Direct BC1 Grids (1 block 56.25%, 2 blocks 37.5%, 4 blocks 6.25%)
+// Phase 7 Zero-Explosion 4x4 Block-Shared Bilinear 2x2 Fetch (1 single [loop] callsite for fast FXC compile!)
 void TexZeroFetchBc1GridQuad(
     uint baseUint4Offset, uint width, uint height, uint blocksX,
     int x0, int y0,
     out float4 c00, out float4 c10, out float4 c01, out float4 c11)
 {
-    #if defined(TZ_DISABLE_BLOCK_SHARE)
-        c00 = TexZeroFetchBc1GridTexel(baseUint4Offset, width, height, blocksX, x0, y0);
-        c10 = TexZeroFetchBc1GridTexel(baseUint4Offset, width, height, blocksX, x0 + 1, y0);
-        c01 = TexZeroFetchBc1GridTexel(baseUint4Offset, width, height, blocksX, x0, y0 + 1);
-        c11 = TexZeroFetchBc1GridTexel(baseUint4Offset, width, height, blocksX, x0 + 1, y0 + 1);
-    #else
-        uint wx0 = (uint)clamp(x0, 0, (int)width - 1);
-        uint wx1 = (uint)clamp(x0 + 1, 0, (int)width - 1);
-        uint wy0 = (uint)clamp(y0, 0, (int)height - 1);
-        uint wy1 = (uint)clamp(y0 + 1, 0, (int)height - 1);
-        uint bx0 = wx0 >> 2u, bx1 = wx1 >> 2u;
-        uint by0 = wy0 >> 2u, by1 = wy1 >> 2u;
-        uint lx0 = wx0 & 3u, lx1 = wx1 & 3u;
-        uint ly0 = wy0 & 3u, ly1 = wy1 & 3u;
+    uint wx0 = (uint)clamp(x0, 0, (int)width - 1);
+    uint wx1 = (uint)clamp(x0 + 1, 0, (int)width - 1);
+    uint wy0 = (uint)clamp(y0, 0, (int)height - 1);
+    uint wy1 = (uint)clamp(y0 + 1, 0, (int)height - 1);
+    bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
 
-        TexZeroBc1Palette p00 = TexZeroUnpackBc1Palette(TexZeroBlobReadBc1Block(baseUint4Offset, by0 * blocksX + bx0));
-        c00 = TexZeroPickBc1Palette(p00, lx0, ly0);
+    float4 s0 = float4(0.0, 0.0, 0.0, 1.0);
+    float4 s1 = float4(0.0, 0.0, 0.0, 1.0);
+    float4 s2 = float4(0.0, 0.0, 0.0, 1.0);
+    float4 s3 = float4(0.0, 0.0, 0.0, 1.0);
+    uint cKey = 0xFFFFFFFFu;
+    TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
 
-        [branch] if (bx0 == bx1 && by0 == by1)
-        {
-            c10 = TexZeroPickBc1Palette(p00, lx1, ly0);
-            c01 = TexZeroPickBc1Palette(p00, lx0, ly1);
-            c11 = TexZeroPickBc1Palette(p00, lx1, ly1);
-        }
-        else [branch] if (by0 == by1)
-        {
-            c01 = TexZeroPickBc1Palette(p00, lx0, ly1);
-            TexZeroBc1Palette p10 = TexZeroUnpackBc1Palette(TexZeroBlobReadBc1Block(baseUint4Offset, by0 * blocksX + bx1));
-            c10 = TexZeroPickBc1Palette(p10, lx1, ly0);
-            c11 = TexZeroPickBc1Palette(p10, lx1, ly1);
-        }
-        else [branch] if (bx0 == bx1)
-        {
-            c10 = TexZeroPickBc1Palette(p00, lx1, ly0);
-            TexZeroBc1Palette p01 = TexZeroUnpackBc1Palette(TexZeroBlobReadBc1Block(baseUint4Offset, by1 * blocksX + bx0));
-            c01 = TexZeroPickBc1Palette(p01, lx0, ly1);
-            c11 = TexZeroPickBc1Palette(p01, lx1, ly1);
-        }
-        else
-        {
-            TexZeroBc1Palette p10 = TexZeroUnpackBc1Palette(TexZeroBlobReadBc1Block(baseUint4Offset, by0 * blocksX + bx1));
-            TexZeroBc1Palette p01 = TexZeroUnpackBc1Palette(TexZeroBlobReadBc1Block(baseUint4Offset, by1 * blocksX + bx0));
-            TexZeroBc1Palette p11 = TexZeroUnpackBc1Palette(TexZeroBlobReadBc1Block(baseUint4Offset, by1 * blocksX + bx1));
-            c10 = TexZeroPickBc1Palette(p10, lx1, ly0);
-            c01 = TexZeroPickBc1Palette(p01, lx0, ly1);
-            c11 = TexZeroPickBc1Palette(p11, lx1, ly1);
-        }
-    #endif
+    [loop] for (uint i = 0u; i < 4u; i++)
+    {
+        uint wx = (i == 0u) ? wx0 : ((i == 1u) ? (colFirst ? wx0 : wx1) : ((i == 2u) ? wx1 : (colFirst ? wx1 : wx0)));
+        uint wy = (i == 0u) ? wy0 : ((i == 1u) ? (colFirst ? wy1 : wy0) : ((i == 2u) ? wy1 : (colFirst ? wy0 : wy1)));
+        uint bIdx = (wy >> 2u) * blocksX + (wx >> 2u);
+        #if !defined(TZ_DISABLE_BLOCK_SHARE)
+            if (bIdx != cKey)
+            {
+                cKey = bIdx;
+                cPal = TexZeroUnpackBc1Palette(TexZeroBlobReadBc1Block(baseUint4Offset, bIdx));
+            }
+            float4 c = TexZeroPickBc1Palette(cPal, wx & 3u, wy & 3u);
+        #else
+            float4 c = TexZeroDecodeBc1Texel(TexZeroBlobReadBc1Block(baseUint4Offset, bIdx), wx & 3u, wy & 3u);
+        #endif
+        if (i == 0u) s0 = c;
+        else if (i == 1u) s1 = c;
+        else if (i == 2u) s2 = c;
+        else s3 = c;
+    }
+
+    c00 = s0;
+    c10 = colFirst ? s3 : s1;
+    c01 = colFirst ? s1 : s3;
+    c11 = s2;
 }
 
 float4 TexZeroSampleBc1Grid(uint baseUint4Offset, uint width, uint height, uint blocksX, float2 uv, bool bilinear)
@@ -332,6 +333,76 @@ void TexZeroComputeRgssOffsets(
 float TexZeroLuma(float3 rgb)
 {
     return dot(rgb, float3(0.299, 0.587, 0.114));
+}
+
+//--------------------------------------------------------------------------------------------------
+// Phase 7 Round 2: Zero-Snap C2 Cross-Cubic B-Spline + Anisotropic Edge-Tangent Anti-Mosaic Helpers
+// Uses integer-aligned outer cross texels (zero nearest-neighbor snapping!) so:
+//   - Flat/smooth areas & 4x4/8x8 block seams get 100% C2 Cubic B-Spline (completely melts mosaic!)
+//   - Diagonal hair strands get smooth continuous C2 curves (zero sawtooth staircases!)
+//   - Crisp high-contrast lines (eyelashes/plaid) get anisotropic tangent-only B-Spline (stay sharp!)
+//--------------------------------------------------------------------------------------------------
+float TexZeroBlockEdgeProximity(float texCoord)
+{
+    float phase = frac(texCoord * 0.25);
+    float dist = min(phase, 1.0 - phase) * 4.0;
+    float p = saturate(1.0 - dist * (1.0 / 1.65));
+    return p * p * (3.0 - 2.0 * p);
+}
+
+float3 TexZeroEvalCubicBSpline1D(float3 p0, float3 p1, float3 p2, float3 p3, float t)
+{
+    float ot = 1.0 - t;
+    float t2 = t * t;
+    float t3 = t2 * t;
+    float w0 = (ot * ot * ot) * (1.0 / 6.0);
+    float w1 = (3.0 * t3 - 6.0 * t2 + 4.0) * (1.0 / 6.0);
+    float w2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * (1.0 / 6.0);
+    float w3 = t3 * (1.0 / 6.0);
+    return w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3;
+}
+
+float3 TexZeroApplyCrossCubicAntiMosaic(
+    float3 cBilin,
+    float3 c00, float3 c10, float3 c01, float3 c11,
+    float3 pL0, float3 pL1, float3 pR0, float3 pR1,
+    float3 pD0, float3 pD1, float3 pU0, float3 pU1,
+    float tx, float ty, float proxX, float proxY, float effStrength)
+{
+    float3 cL = lerp(pL0, pL1, ty);
+    float3 cR = lerp(pR0, pR1, ty);
+    float3 cD = lerp(pD0, pD1, tx);
+    float3 cU = lerp(pU0, pU1, tx);
+
+    float3 cX0 = lerp(c00, c01, ty);
+    float3 cX1 = lerp(c10, c11, ty);
+    float3 cY0 = lerp(c00, c10, tx);
+    float3 cY1 = lerp(c01, c11, tx);
+
+    float3 cBSx = TexZeroEvalCubicBSpline1D(cL, cX0, cX1, cR, tx);
+    float3 cBSy = TexZeroEvalCubicBSpline1D(cD, cY0, cY1, cU, ty);
+
+    // Smooth macro gradient (spans 3 texels -> immune to 1-texel BC1 staircase notches!)
+    float gx = TexZeroLuma(cR) - TexZeroLuma(cL);
+    float gy = TexZeroLuma(cU) - TexZeroLuma(cD);
+    float ax = abs(gx);
+    float ay = abs(gy);
+
+    // Isotropic 2D C2 B-Spline melts 4x4/8x8 block seams & diagonal staircases cleanly;
+    // Anisotropic tangent B-Spline preserves razor-sharp horizontal/vertical edges (eyelashes/plaid)!
+    float3 cIso = 0.5 * (cBSx + cBSy);
+    float3 cAniso = (ay * cBSx + ax * cBSy) / (ax + ay + 1e-4);
+
+    float spanX = length(cR - cL);
+    float spanY = length(cU - cD);
+    float edgeContrast = spanX + spanY;
+    float anisoMix = smoothstep(0.22, 0.62, edgeContrast);
+    float3 cTarget = lerp(cIso, cAniso, anisoMix);
+
+    // Full C2 smoothing on block seams & gradients; slightly lighter blend only on tiny micro-highlights
+    float maxProx = max(proxX, proxY);
+    float blendW = saturate(effStrength * (0.82 + 0.18 * maxProx));
+    return lerp(cBilin, cTarget, blendW);
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -459,102 +530,157 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
     TexZeroRemapDerivatives(duvdx, duvdy);
     float2 texRes = float2((float)TZ_MAIN_WIDTH, (float)TZ_MAIN_HEIGHT);
     float2 invTex = 1.0 / texRes;
-    float4 col;
+    float4 col = float4(0.0, 0.0, 0.0, 1.0);
 
     #if TZ_EFFECTIVE_FILTER == 0
         col = TexZeroFetchMainPointUv(ruv);
-    #elif TZ_EFFECTIVE_FILTER == 1
+    #else
+        float fp = 0.0;
+        float2 o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+        bool isRgss = false;
+        #if TZ_EFFECTIVE_FILTER == 2
+            TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
+            isRgss = (fp > 0.90);
+        #elif TZ_EFFECTIVE_FILTER == 3
+            TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
+            isRgss = (fp > 1.25);
+        #endif
+
         float fx = ruv.x * texRes.x - 0.5;
         float fy = ruv.y * texRes.y - 0.5;
         int x0 = (int)floor(fx);
         int y0 = (int)floor(fy);
         float tx = fx - (float)x0;
         float ty = fy - (float)y0;
-        float4 c00, c10, c01, c11;
-        TexZeroFetchBc1GridQuad(TZ_MAIN_BC1_U4_OFF, TZ_MAIN_WIDTH, TZ_MAIN_HEIGHT, TZ_MAIN_BLOCKS_X, x0, y0, c00, c10, c01, c11);
-        col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
-    #elif TZ_EFFECTIVE_FILTER == 2
-        float fp; float2 o0, o1, o2, o3;
-        TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
-        if (fp > 0.90)
+        uint wx0 = (uint)clamp(x0, 0, TZ_MAIN_WIDTH - 1);
+        uint wx1 = (uint)clamp(x0 + 1, 0, TZ_MAIN_WIDTH - 1);
+        uint wy0 = (uint)clamp(y0, 0, TZ_MAIN_HEIGHT - 1);
+        uint wy1 = (uint)clamp(y0 + 1, 0, TZ_MAIN_HEIGHT - 1);
+        bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+
+        float2 u00 = float2(((float)wx0 + 0.5) * invTex.x, ((float)wy0 + 0.5) * invTex.y);
+        float2 u10 = float2(((float)wx1 + 0.5) * invTex.x, ((float)wy0 + 0.5) * invTex.y);
+        float2 u01 = float2(((float)wx0 + 0.5) * invTex.x, ((float)wy1 + 0.5) * invTex.y);
+        float2 u11 = float2(((float)wx1 + 0.5) * invTex.x, ((float)wy1 + 0.5) * invTex.y);
+
+        float2 q0 = isRgss ? saturate(ruv + o0) : u00;
+        float2 q1 = isRgss ? saturate(ruv + o1) : (colFirst ? u01 : u10);
+        float2 q2 = isRgss ? saturate(ruv + o2) : u11;
+        float2 q3 = isRgss ? saturate(ruv + o3) : (colFirst ? u10 : u01);
+
+        float4 s0 = float4(0.0, 0.0, 0.0, 1.0);
+        float4 s1 = float4(0.0, 0.0, 0.0, 1.0);
+        float4 s2 = float4(0.0, 0.0, 0.0, 1.0);
+        float4 s3 = float4(0.0, 0.0, 0.0, 1.0);
+        uint cKey = 0xFFFFFFFFu;
+        TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
+
+        [loop] for (uint i = 0u; i < 4u; i++)
         {
-            uint cKey = 0xFFFFFFFFu;
-            TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
-            col = 0.25 * (
-                TexZeroFetchMainPointCached(saturate(ruv + o0), cKey, cPal) +
-                TexZeroFetchMainPointCached(saturate(ruv + o1), cKey, cPal) +
-                TexZeroFetchMainPointCached(saturate(ruv + o2), cKey, cPal) +
-                TexZeroFetchMainPointCached(saturate(ruv + o3), cKey, cPal));
+            float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
+            float4 sc = TexZeroFetchMainPointCached(sUv, cKey, cPal);
+            if (i == 0u) s0 = sc;
+            else if (i == 1u) s1 = sc;
+            else if (i == 2u) s2 = sc;
+            else s3 = sc;
+        }
+
+        if (isRgss)
+        {
+            col = 0.25 * (s0 + s1 + s2 + s3);
         }
         else
         {
-            float fx = ruv.x * texRes.x - 0.5;
-            float fy = ruv.y * texRes.y - 0.5;
-            int x0 = (int)floor(fx);
-            int y0 = (int)floor(fy);
-            float tx = fx - (float)x0;
-            float ty = fy - (float)y0;
-            float4 c00, c10, c01, c11;
-            TexZeroFetchBc1GridQuad(TZ_MAIN_BC1_U4_OFF, TZ_MAIN_WIDTH, TZ_MAIN_HEIGHT, TZ_MAIN_BLOCKS_X, x0, y0, c00, c10, c01, c11);
-            col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
-        }
-    #else // TZ_EFFECTIVE_FILTER == 3 (EdgeAdaptiveAA + distant Rgss4x)
-        float fp; float2 o0, o1, o2, o3;
-        TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
-        if (fp > 1.05)
-        {
-            uint cKey = 0xFFFFFFFFu;
-            TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
-            col = 0.25 * (
-                TexZeroFetchMainPointCached(saturate(ruv + o0), cKey, cPal) +
-                TexZeroFetchMainPointCached(saturate(ruv + o1), cKey, cPal) +
-                TexZeroFetchMainPointCached(saturate(ruv + o2), cKey, cPal) +
-                TexZeroFetchMainPointCached(saturate(ruv + o3), cKey, cPal));
-        }
-        else
-        {
-            float fx = ruv.x * texRes.x - 0.5;
-            float fy = ruv.y * texRes.y - 0.5;
-            int x0 = (int)floor(fx);
-            int y0 = (int)floor(fy);
-            float tx = fx - (float)x0;
-            float ty = fy - (float)y0;
-            float4 c00, c10, c01, c11;
-            TexZeroFetchBc1GridQuad(TZ_MAIN_BC1_U4_OFF, TZ_MAIN_WIDTH, TZ_MAIN_HEIGHT, TZ_MAIN_BLOCKS_X, x0, y0, c00, c10, c01, c11);
+            float4 c00 = s0;
+            float4 c10 = colFirst ? s3 : s1;
+            float4 c01 = colFirst ? s1 : s3;
+            float4 c11 = s2;
             col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
 
-            float l00 = TexZeroLuma(c00.rgb), l10 = TexZeroLuma(c10.rgb), l01 = TexZeroLuma(c01.rgb), l11 = TexZeroLuma(c11.rgb);
-            float contrast = max(max(l00, l10), max(l01, l11)) - min(min(l00, l10), min(l01, l11));
-            if (contrast > 0.06)
+            #if TZ_EFFECTIVE_ANTI_MOSAIC
             {
-                float gx = (l10 + l11) - (l00 + l01);
-                float gy = (l01 + l11) - (l00 + l10);
-                float gLenSq = gx * gx + gy * gy;
-                if (gLenSq > 1e-5)
+                float fpFade = saturate((1.30 - fp) * 3.5);
+                float effAm = saturate(_TZ_AntiMosaicStrength) * fpFade;
+                if (effAm > 0.02)
                 {
-                    float2 nDir = float2(gx, gy) * rsqrt(gLenSq);
-                    float2 tDir = float2(-nDir.y, nDir.x);
-                    float2 p = float2(tx - 0.5, ty - 0.5);
-                    float pn = dot(p, nDir);
-                    float pt = dot(p, tDir);
-                    float aaHalf = clamp(fp * 0.65, 0.22, 0.48);
-                    float uNorm = saturate(pn / (2.0 * aaHalf) + 0.5);
-                    float pnSharp = (uNorm * uNorm * (3.0 - 2.0 * uNorm)) - 0.5;
-                    float2 uvW = saturate(nDir * pnSharp + tDir * pt + 0.5);
-                    float4 cSharp = lerp(lerp(c00, c10, uvW.x), lerp(c01, c11, uvW.x), uvW.y);
+                    float uM1 = ((float)clamp(x0 - 1, 0, TZ_MAIN_WIDTH - 1) + 0.5) * invTex.x;
+                    float uP2 = ((float)clamp(x0 + 2, 0, TZ_MAIN_WIDTH - 1) + 0.5) * invTex.x;
+                    float vM1 = ((float)clamp(y0 - 1, 0, TZ_MAIN_HEIGHT - 1) + 0.5) * invTex.y;
+                    float vP2 = ((float)clamp(y0 + 2, 0, TZ_MAIN_HEIGHT - 1) + 0.5) * invTex.y;
 
-                    float diagStrength = 1.0 - abs(abs(nDir.x) - abs(nDir.y));
-                    uint cKey = 0xFFFFFFFFu;
-                    TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
-                    float4 cT0 = TexZeroFetchMainPointCached(saturate(ruv - tDir * (invTex * 0.55)), cKey, cPal);
-                    float4 cT1 = TexZeroFetchMainPointCached(saturate(ruv + tDir * (invTex * 0.55)), cKey, cPal);
-                    float4 cMin = min(min(c00, c10), min(c01, c11));
-                    float4 cMax = max(max(c00, c10), max(c01, c11));
-                    float4 cTan = clamp(0.5 * (cT0 + cT1), cMin, cMax);
-                    float4 cDirected = lerp(cSharp, 0.55 * cSharp + 0.45 * cTan, diagStrength * 0.75);
-                    col = lerp(col, cDirected, saturate((contrast - 0.06) * 4.5));
+                    float3 pL0 = c00.rgb, pL1 = c01.rgb, pR0 = c10.rgb, pR1 = c11.rgb;
+                    float3 pD0 = c00.rgb, pD1 = c10.rgb, pU0 = c01.rgb, pU1 = c11.rgb;
+                    [loop] for (uint k = 0u; k < 8u; k++)
+                    {
+                        float2 qUv;
+                        if (k == 0u) qUv = float2(uM1, u00.y);
+                        else if (k == 1u) qUv = float2(uM1, u11.y);
+                        else if (k == 2u) qUv = float2(uP2, u00.y);
+                        else if (k == 3u) qUv = float2(uP2, u11.y);
+                        else if (k == 4u) qUv = float2(u00.x, vM1);
+                        else if (k == 5u) qUv = float2(u11.x, vM1);
+                        else if (k == 6u) qUv = float2(u00.x, vP2);
+                        else qUv = float2(u11.x, vP2);
+
+                        float3 qc = TexZeroFetchMainPointCached(qUv, cKey, cPal).rgb;
+                        if (k == 0u) pL0 = qc;
+                        else if (k == 1u) pL1 = qc;
+                        else if (k == 2u) pR0 = qc;
+                        else if (k == 3u) pR1 = qc;
+                        else if (k == 4u) pD0 = qc;
+                        else if (k == 5u) pD1 = qc;
+                        else if (k == 6u) pU0 = qc;
+                        else pU1 = qc;
+                    }
+
+                    float proxX = TexZeroBlockEdgeProximity(ruv.x * texRes.x);
+                    float proxY = TexZeroBlockEdgeProximity(ruv.y * texRes.y);
+                    col.rgb = TexZeroApplyCrossCubicAntiMosaic(
+                        col.rgb, c00.rgb, c10.rgb, c01.rgb, c11.rgb,
+                        pL0, pL1, pR0, pR1, pD0, pD1, pU0, pU1,
+                        tx, ty, proxX, proxY, effAm);
                 }
             }
+            #elif TZ_EFFECTIVE_FILTER == 3
+            {
+                float l00 = TexZeroLuma(c00.rgb), l10 = TexZeroLuma(c10.rgb), l01 = TexZeroLuma(c01.rgb), l11 = TexZeroLuma(c11.rgb);
+                float contrast = max(max(l00, l10), max(l01, l11)) - min(min(l00, l10), min(l01, l11));
+                if (contrast > 0.06)
+                {
+                    float gx = (l10 + l11) - (l00 + l01);
+                    float gy = (l01 + l11) - (l00 + l10);
+                    float gLenSq = gx * gx + gy * gy;
+                    if (gLenSq > 1e-5)
+                    {
+                        float2 nDir = float2(gx, gy) * rsqrt(gLenSq);
+                        float2 tDir = float2(-nDir.y, nDir.x);
+                        float2 p = float2(tx - 0.5, ty - 0.5);
+                        float pn = dot(p, nDir);
+                        float pt = dot(p, tDir);
+                        float aaHalf = clamp(fp * 0.65, 0.22, 0.48);
+                        float uNorm = saturate(pn / (2.0 * aaHalf) + 0.5);
+                        float pnSharp = (uNorm * uNorm * (3.0 - 2.0 * uNorm)) - 0.5;
+                        float2 uvW = saturate(nDir * pnSharp + tDir * pt + 0.5);
+                        float4 cSharp = lerp(lerp(c00, c10, uvW.x), lerp(c01, c11, uvW.x), uvW.y);
+
+                        float diagStrength = 1.0 - abs(abs(nDir.x) - abs(nDir.y));
+                        float4 cT0 = col, cT1 = col;
+                        [loop] for (uint k = 0u; k < 2u; k++)
+                        {
+                            float2 tUv = (k == 0u) ? saturate(ruv - tDir * (invTex * 0.55)) : saturate(ruv + tDir * (invTex * 0.55));
+                            float4 tc = TexZeroFetchMainPointCached(tUv, cKey, cPal);
+                            if (k == 0u) cT0 = tc;
+                            else cT1 = tc;
+                        }
+                        float4 cMin = min(min(c00, c10), min(c01, c11));
+                        float4 cMax = max(max(c00, c10), max(c01, c11));
+                        float4 cTan = clamp(0.5 * (cT0 + cT1), cMin, cMax);
+                        float4 cDirected = lerp(cSharp, 0.55 * cSharp + 0.45 * cTan, diagStrength * 0.75);
+                        col = lerp(col, cDirected, saturate((contrast - 0.06) * 4.5));
+                    }
+                }
+            }
+            #endif
         }
     #endif
 
@@ -584,58 +710,6 @@ float4 TexZeroFetchVqBc1Texel(int x, int y)
     dictIdx = min(dictIdx, (uint)(TZ_MAIN_DICT_SIZE - 1));
     uint2 blk = TexZeroBlobReadBc1Block(TZ_MAIN_DICT_U4_OFF, dictIdx);
     return TexZeroDecodeBc1Texel(blk, wx & 3u, wy & 3u);
-}
-
-void TexZeroFetchVqBc1Quad(int x0, int y0, out float4 c00, out float4 c10, out float4 c01, out float4 c11)
-{
-    #if defined(TZ_DISABLE_BLOCK_SHARE)
-        c00 = TexZeroFetchVqBc1Texel(x0, y0);
-        c10 = TexZeroFetchVqBc1Texel(x0 + 1, y0);
-        c01 = TexZeroFetchVqBc1Texel(x0, y0 + 1);
-        c11 = TexZeroFetchVqBc1Texel(x0 + 1, y0 + 1);
-    #else
-        uint wx0 = (uint)clamp(x0, 0, TZ_MAIN_WIDTH - 1);
-        uint wx1 = (uint)clamp(x0 + 1, 0, TZ_MAIN_WIDTH - 1);
-        uint wy0 = (uint)clamp(y0, 0, TZ_MAIN_HEIGHT - 1);
-        uint wy1 = (uint)clamp(y0 + 1, 0, TZ_MAIN_HEIGHT - 1);
-        uint bx0 = wx0 >> 2u, bx1 = wx1 >> 2u;
-        uint by0 = wy0 >> 2u, by1 = wy1 >> 2u;
-        uint lx0 = wx0 & 3u, lx1 = wx1 & 3u;
-        uint ly0 = wy0 & 3u, ly1 = wy1 & 3u;
-
-        TexZeroBc1Palette p00 = TexZeroLoadVqBc1BlockPalette(by0 * (uint)TZ_MAIN_BLOCKS_X + bx0);
-        c00 = TexZeroPickBc1Palette(p00, lx0, ly0);
-
-        [branch] if (bx0 == bx1 && by0 == by1)
-        {
-            c10 = TexZeroPickBc1Palette(p00, lx1, ly0);
-            c01 = TexZeroPickBc1Palette(p00, lx0, ly1);
-            c11 = TexZeroPickBc1Palette(p00, lx1, ly1);
-        }
-        else [branch] if (by0 == by1)
-        {
-            c01 = TexZeroPickBc1Palette(p00, lx0, ly1);
-            TexZeroBc1Palette p10 = TexZeroLoadVqBc1BlockPalette(by0 * (uint)TZ_MAIN_BLOCKS_X + bx1);
-            c10 = TexZeroPickBc1Palette(p10, lx1, ly0);
-            c11 = TexZeroPickBc1Palette(p10, lx1, ly1);
-        }
-        else [branch] if (bx0 == bx1)
-        {
-            c10 = TexZeroPickBc1Palette(p00, lx1, ly0);
-            TexZeroBc1Palette p01 = TexZeroLoadVqBc1BlockPalette(by1 * (uint)TZ_MAIN_BLOCKS_X + bx0);
-            c01 = TexZeroPickBc1Palette(p01, lx0, ly1);
-            c11 = TexZeroPickBc1Palette(p01, lx1, ly1);
-        }
-        else
-        {
-            TexZeroBc1Palette p10 = TexZeroLoadVqBc1BlockPalette(by0 * (uint)TZ_MAIN_BLOCKS_X + bx1);
-            TexZeroBc1Palette p01 = TexZeroLoadVqBc1BlockPalette(by1 * (uint)TZ_MAIN_BLOCKS_X + bx0);
-            TexZeroBc1Palette p11 = TexZeroLoadVqBc1BlockPalette(by1 * (uint)TZ_MAIN_BLOCKS_X + bx1);
-            c10 = TexZeroPickBc1Palette(p10, lx1, ly0);
-            c01 = TexZeroPickBc1Palette(p01, lx0, ly1);
-            c11 = TexZeroPickBc1Palette(p11, lx1, ly1);
-        }
-    #endif
 }
 
 float4 TexZeroFetchVqBc1UvCached(float2 ruv, inout uint cacheKey, inout TexZeroBc1Palette cachePal)
@@ -668,102 +742,157 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
     TexZeroRemapDerivatives(duvdx, duvdy);
     float2 texRes = float2((float)TZ_MAIN_WIDTH, (float)TZ_MAIN_HEIGHT);
     float2 invTex = 1.0 / texRes;
-    float4 col;
+    float4 col = float4(0.0, 0.0, 0.0, 1.0);
 
     #if TZ_EFFECTIVE_FILTER == 0
         col = TexZeroFetchVqBc1Uv(ruv);
-    #elif TZ_EFFECTIVE_FILTER == 1
+    #else
+        float fp = 0.0;
+        float2 o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+        bool isRgss = false;
+        #if TZ_EFFECTIVE_FILTER == 2
+            TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
+            isRgss = (fp > 0.90);
+        #elif TZ_EFFECTIVE_FILTER == 3
+            TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
+            isRgss = (fp > 1.25);
+        #endif
+
         float fx = ruv.x * texRes.x - 0.5;
         float fy = ruv.y * texRes.y - 0.5;
         int x0 = (int)floor(fx);
         int y0 = (int)floor(fy);
         float tx = fx - (float)x0;
         float ty = fy - (float)y0;
-        float4 c00, c10, c01, c11;
-        TexZeroFetchVqBc1Quad(x0, y0, c00, c10, c01, c11);
-        col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
-    #elif TZ_EFFECTIVE_FILTER == 2
-        float fp; float2 o0, o1, o2, o3;
-        TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
-        if (fp > 0.90)
+        uint wx0 = (uint)clamp(x0, 0, TZ_MAIN_WIDTH - 1);
+        uint wx1 = (uint)clamp(x0 + 1, 0, TZ_MAIN_WIDTH - 1);
+        uint wy0 = (uint)clamp(y0, 0, TZ_MAIN_HEIGHT - 1);
+        uint wy1 = (uint)clamp(y0 + 1, 0, TZ_MAIN_HEIGHT - 1);
+        bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+
+        float2 u00 = float2(((float)wx0 + 0.5) * invTex.x, ((float)wy0 + 0.5) * invTex.y);
+        float2 u10 = float2(((float)wx1 + 0.5) * invTex.x, ((float)wy0 + 0.5) * invTex.y);
+        float2 u01 = float2(((float)wx0 + 0.5) * invTex.x, ((float)wy1 + 0.5) * invTex.y);
+        float2 u11 = float2(((float)wx1 + 0.5) * invTex.x, ((float)wy1 + 0.5) * invTex.y);
+
+        float2 q0 = isRgss ? saturate(ruv + o0) : u00;
+        float2 q1 = isRgss ? saturate(ruv + o1) : (colFirst ? u01 : u10);
+        float2 q2 = isRgss ? saturate(ruv + o2) : u11;
+        float2 q3 = isRgss ? saturate(ruv + o3) : (colFirst ? u10 : u01);
+
+        float4 s0 = float4(0.0, 0.0, 0.0, 1.0);
+        float4 s1 = float4(0.0, 0.0, 0.0, 1.0);
+        float4 s2 = float4(0.0, 0.0, 0.0, 1.0);
+        float4 s3 = float4(0.0, 0.0, 0.0, 1.0);
+        uint cKey = 0xFFFFFFFFu;
+        TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
+
+        [loop] for (uint i = 0u; i < 4u; i++)
         {
-            uint cKey = 0xFFFFFFFFu;
-            TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
-            col = 0.25 * (
-                TexZeroFetchVqBc1UvCached(saturate(ruv + o0), cKey, cPal) +
-                TexZeroFetchVqBc1UvCached(saturate(ruv + o1), cKey, cPal) +
-                TexZeroFetchVqBc1UvCached(saturate(ruv + o2), cKey, cPal) +
-                TexZeroFetchVqBc1UvCached(saturate(ruv + o3), cKey, cPal));
+            float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
+            float4 sc = TexZeroFetchVqBc1UvCached(sUv, cKey, cPal);
+            if (i == 0u) s0 = sc;
+            else if (i == 1u) s1 = sc;
+            else if (i == 2u) s2 = sc;
+            else s3 = sc;
+        }
+
+        if (isRgss)
+        {
+            col = 0.25 * (s0 + s1 + s2 + s3);
         }
         else
         {
-            float fx = ruv.x * texRes.x - 0.5;
-            float fy = ruv.y * texRes.y - 0.5;
-            int x0 = (int)floor(fx);
-            int y0 = (int)floor(fy);
-            float tx = fx - (float)x0;
-            float ty = fy - (float)y0;
-            float4 c00, c10, c01, c11;
-            TexZeroFetchVqBc1Quad(x0, y0, c00, c10, c01, c11);
-            col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
-        }
-    #else // TZ_EFFECTIVE_FILTER == 3 (EdgeAdaptiveAA + distant Rgss4x)
-        float fp; float2 o0, o1, o2, o3;
-        TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
-        if (fp > 1.05)
-        {
-            uint cKey = 0xFFFFFFFFu;
-            TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
-            col = 0.25 * (
-                TexZeroFetchVqBc1UvCached(saturate(ruv + o0), cKey, cPal) +
-                TexZeroFetchVqBc1UvCached(saturate(ruv + o1), cKey, cPal) +
-                TexZeroFetchVqBc1UvCached(saturate(ruv + o2), cKey, cPal) +
-                TexZeroFetchVqBc1UvCached(saturate(ruv + o3), cKey, cPal));
-        }
-        else
-        {
-            float fx = ruv.x * texRes.x - 0.5;
-            float fy = ruv.y * texRes.y - 0.5;
-            int x0 = (int)floor(fx);
-            int y0 = (int)floor(fy);
-            float tx = fx - (float)x0;
-            float ty = fy - (float)y0;
-            float4 c00, c10, c01, c11;
-            TexZeroFetchVqBc1Quad(x0, y0, c00, c10, c01, c11);
+            float4 c00 = s0;
+            float4 c10 = colFirst ? s3 : s1;
+            float4 c01 = colFirst ? s1 : s3;
+            float4 c11 = s2;
             col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
 
-            float l00 = TexZeroLuma(c00.rgb), l10 = TexZeroLuma(c10.rgb), l01 = TexZeroLuma(c01.rgb), l11 = TexZeroLuma(c11.rgb);
-            float contrast = max(max(l00, l10), max(l01, l11)) - min(min(l00, l10), min(l01, l11));
-            if (contrast > 0.06)
+            #if TZ_EFFECTIVE_ANTI_MOSAIC
             {
-                float gx = (l10 + l11) - (l00 + l01);
-                float gy = (l01 + l11) - (l00 + l10);
-                float gLenSq = gx * gx + gy * gy;
-                if (gLenSq > 1e-5)
+                float fpFade = saturate((1.30 - fp) * 3.5);
+                float effAm = saturate(_TZ_AntiMosaicStrength) * fpFade;
+                if (effAm > 0.02)
                 {
-                    float2 nDir = float2(gx, gy) * rsqrt(gLenSq);
-                    float2 tDir = float2(-nDir.y, nDir.x);
-                    float2 p = float2(tx - 0.5, ty - 0.5);
-                    float pn = dot(p, nDir);
-                    float pt = dot(p, tDir);
-                    float aaHalf = clamp(fp * 0.65, 0.22, 0.48);
-                    float uNorm = saturate(pn / (2.0 * aaHalf) + 0.5);
-                    float pnSharp = (uNorm * uNorm * (3.0 - 2.0 * uNorm)) - 0.5;
-                    float2 uvW = saturate(nDir * pnSharp + tDir * pt + 0.5);
-                    float4 cSharp = lerp(lerp(c00, c10, uvW.x), lerp(c01, c11, uvW.x), uvW.y);
+                    float uM1 = ((float)clamp(x0 - 1, 0, TZ_MAIN_WIDTH - 1) + 0.5) * invTex.x;
+                    float uP2 = ((float)clamp(x0 + 2, 0, TZ_MAIN_WIDTH - 1) + 0.5) * invTex.x;
+                    float vM1 = ((float)clamp(y0 - 1, 0, TZ_MAIN_HEIGHT - 1) + 0.5) * invTex.y;
+                    float vP2 = ((float)clamp(y0 + 2, 0, TZ_MAIN_HEIGHT - 1) + 0.5) * invTex.y;
 
-                    float diagStrength = 1.0 - abs(abs(nDir.x) - abs(nDir.y));
-                    uint cKey = 0xFFFFFFFFu;
-                    TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
-                    float4 cT0 = TexZeroFetchVqBc1UvCached(saturate(ruv - tDir * (invTex * 0.55)), cKey, cPal);
-                    float4 cT1 = TexZeroFetchVqBc1UvCached(saturate(ruv + tDir * (invTex * 0.55)), cKey, cPal);
-                    float4 cMin = min(min(c00, c10), min(c01, c11));
-                    float4 cMax = max(max(c00, c10), max(c01, c11));
-                    float4 cTan = clamp(0.5 * (cT0 + cT1), cMin, cMax);
-                    float4 cDirected = lerp(cSharp, 0.55 * cSharp + 0.45 * cTan, diagStrength * 0.75);
-                    col = lerp(col, cDirected, saturate((contrast - 0.06) * 4.5));
+                    float3 pL0 = c00.rgb, pL1 = c01.rgb, pR0 = c10.rgb, pR1 = c11.rgb;
+                    float3 pD0 = c00.rgb, pD1 = c10.rgb, pU0 = c01.rgb, pU1 = c11.rgb;
+                    [loop] for (uint k = 0u; k < 8u; k++)
+                    {
+                        float2 qUv;
+                        if (k == 0u) qUv = float2(uM1, u00.y);
+                        else if (k == 1u) qUv = float2(uM1, u11.y);
+                        else if (k == 2u) qUv = float2(uP2, u00.y);
+                        else if (k == 3u) qUv = float2(uP2, u11.y);
+                        else if (k == 4u) qUv = float2(u00.x, vM1);
+                        else if (k == 5u) qUv = float2(u11.x, vM1);
+                        else if (k == 6u) qUv = float2(u00.x, vP2);
+                        else qUv = float2(u11.x, vP2);
+
+                        float3 qc = TexZeroFetchVqBc1UvCached(qUv, cKey, cPal).rgb;
+                        if (k == 0u) pL0 = qc;
+                        else if (k == 1u) pL1 = qc;
+                        else if (k == 2u) pR0 = qc;
+                        else if (k == 3u) pR1 = qc;
+                        else if (k == 4u) pD0 = qc;
+                        else if (k == 5u) pD1 = qc;
+                        else if (k == 6u) pU0 = qc;
+                        else pU1 = qc;
+                    }
+
+                    float proxX = TexZeroBlockEdgeProximity(ruv.x * texRes.x);
+                    float proxY = TexZeroBlockEdgeProximity(ruv.y * texRes.y);
+                    col.rgb = TexZeroApplyCrossCubicAntiMosaic(
+                        col.rgb, c00.rgb, c10.rgb, c01.rgb, c11.rgb,
+                        pL0, pL1, pR0, pR1, pD0, pD1, pU0, pU1,
+                        tx, ty, proxX, proxY, effAm);
                 }
             }
+            #elif TZ_EFFECTIVE_FILTER == 3
+            {
+                float l00 = TexZeroLuma(c00.rgb), l10 = TexZeroLuma(c10.rgb), l01 = TexZeroLuma(c01.rgb), l11 = TexZeroLuma(c11.rgb);
+                float contrast = max(max(l00, l10), max(l01, l11)) - min(min(l00, l10), min(l01, l11));
+                if (contrast > 0.06)
+                {
+                    float gx = (l10 + l11) - (l00 + l01);
+                    float gy = (l01 + l11) - (l00 + l10);
+                    float gLenSq = gx * gx + gy * gy;
+                    if (gLenSq > 1e-5)
+                    {
+                        float2 nDir = float2(gx, gy) * rsqrt(gLenSq);
+                        float2 tDir = float2(-nDir.y, nDir.x);
+                        float2 p = float2(tx - 0.5, ty - 0.5);
+                        float pn = dot(p, nDir);
+                        float pt = dot(p, tDir);
+                        float aaHalf = clamp(fp * 0.65, 0.22, 0.48);
+                        float uNorm = saturate(pn / (2.0 * aaHalf) + 0.5);
+                        float pnSharp = (uNorm * uNorm * (3.0 - 2.0 * uNorm)) - 0.5;
+                        float2 uvW = saturate(nDir * pnSharp + tDir * pt + 0.5);
+                        float4 cSharp = lerp(lerp(c00, c10, uvW.x), lerp(c01, c11, uvW.x), uvW.y);
+
+                        float diagStrength = 1.0 - abs(abs(nDir.x) - abs(nDir.y));
+                        float4 cT0 = col, cT1 = col;
+                        [loop] for (uint k = 0u; k < 2u; k++)
+                        {
+                            float2 tUv = (k == 0u) ? saturate(ruv - tDir * (invTex * 0.55)) : saturate(ruv + tDir * (invTex * 0.55));
+                            float4 tc = TexZeroFetchVqBc1UvCached(tUv, cKey, cPal);
+                            if (k == 0u) cT0 = tc;
+                            else cT1 = tc;
+                        }
+                        float4 cMin = min(min(c00, c10), min(c01, c11));
+                        float4 cMax = max(max(c00, c10), max(c01, c11));
+                        float4 cTan = clamp(0.5 * (cT0 + cT1), cMin, cMax);
+                        float4 cDirected = lerp(cSharp, 0.55 * cSharp + 0.45 * cTan, diagStrength * 0.75);
+                        col = lerp(col, cDirected, saturate((contrast - 0.06) * 4.5));
+                    }
+                }
+            }
+            #endif
         }
     #endif
 
@@ -861,111 +990,12 @@ float4 TexZeroFetchAdaptiveVqUvCached(float2 ruv, inout uint cacheKey, inout Tex
     #endif
 }
 
-// Phase 6: Intra-tile 4x4 Block-Shared Bilinear 2x2 Fetch for AdaptiveVqBc1_1024 (0.00 dB exact parity, 0 FXC warnings!)
-void TexZeroFetchAdaptiveVqQuad(
-    int x0, int y0, uint hdrC, uint lvlC, uint txC, uint tyC, float effRes, float invRes,
-    out float4 c00, out float4 c10, out float4 c01, out float4 c11)
-{
-    c00 = float4(0.0, 0.0, 0.0, 1.0);
-    c10 = float4(0.0, 0.0, 0.0, 1.0);
-    c01 = float4(0.0, 0.0, 0.0, 1.0);
-    c11 = float4(0.0, 0.0, 0.0, 1.0);
-
-    #if !defined(TZ_DISABLE_BLOCK_SHARE)
-        int maxPix = (int)effRes - 1;
-        uint wx0 = (uint)clamp(x0, 0, maxPix);
-        uint wx1 = (uint)clamp(x0 + 1, 0, maxPix);
-        uint wy0 = (uint)clamp(y0, 0, maxPix);
-        uint wy1 = (uint)clamp(y0 + 1, 0, maxPix);
-        uint tileRes = (lvlC == 2u) ? 32u : 16u;
-        uint tileOriginX = txC * tileRes;
-        uint tileOriginY = tyC * tileRes;
-
-        // Fast path (~93.75% of pixels): all 4 bilinear taps reside in the same non-solid 32x32 macro-tile!
-        [branch] if (lvlC > 0u &&
-            wx0 >= tileOriginX && wx1 < tileOriginX + tileRes &&
-            wy0 >= tileOriginY && wy1 < tileOriginY + tileRes)
-        {
-            uint baseBlk = hdrC & 0x3FFFFFFFu;
-            uint blocksPerSide = (lvlC == 2u) ? 8u : 4u;
-            uint px0 = wx0 - tileOriginX;
-            uint px1 = wx1 - tileOriginX;
-            uint py0 = wy0 - tileOriginY;
-            uint py1 = wy1 - tileOriginY;
-            uint bx0 = px0 >> 2u, bx1 = px1 >> 2u;
-            uint by0 = py0 >> 2u, by1 = py1 >> 2u;
-            uint lx0 = px0 & 3u, lx1 = px1 & 3u;
-            uint ly0 = py0 & 3u, ly1 = py1 & 3u;
-
-            TexZeroBc1Palette p00; uint s00;
-            TexZeroLoadAdaptiveVqBlock(baseBlk + by0 * blocksPerSide + bx0, p00, s00);
-            c00 = TexZeroPickAdaptiveVqTexel(p00, s00, lx0, ly0);
-
-            [branch] if (bx0 == bx1 && by0 == by1)
-            {
-                c10 = TexZeroPickAdaptiveVqTexel(p00, s00, lx1, ly0);
-                c01 = TexZeroPickAdaptiveVqTexel(p00, s00, lx0, ly1);
-                c11 = TexZeroPickAdaptiveVqTexel(p00, s00, lx1, ly1);
-            }
-            else [branch] if (by0 == by1)
-            {
-                c01 = TexZeroPickAdaptiveVqTexel(p00, s00, lx0, ly1);
-                TexZeroBc1Palette p10; uint s10;
-                TexZeroLoadAdaptiveVqBlock(baseBlk + by0 * blocksPerSide + bx1, p10, s10);
-                c10 = TexZeroPickAdaptiveVqTexel(p10, s10, lx1, ly0);
-                c11 = TexZeroPickAdaptiveVqTexel(p10, s10, lx1, ly1);
-            }
-            else [branch] if (bx0 == bx1)
-            {
-                c10 = TexZeroPickAdaptiveVqTexel(p00, s00, lx1, ly0);
-                TexZeroBc1Palette p01; uint s01;
-                TexZeroLoadAdaptiveVqBlock(baseBlk + by1 * blocksPerSide + bx0, p01, s01);
-                c01 = TexZeroPickAdaptiveVqTexel(p01, s01, lx0, ly1);
-                c11 = TexZeroPickAdaptiveVqTexel(p01, s01, lx1, ly1);
-            }
-            else
-            {
-                TexZeroBc1Palette p10; uint s10;
-                TexZeroBc1Palette p01; uint s01;
-                TexZeroBc1Palette p11; uint s11;
-                TexZeroLoadAdaptiveVqBlock(baseBlk + by0 * blocksPerSide + bx1, p10, s10);
-                TexZeroLoadAdaptiveVqBlock(baseBlk + by1 * blocksPerSide + bx0, p01, s01);
-                TexZeroLoadAdaptiveVqBlock(baseBlk + by1 * blocksPerSide + bx1, p11, s11);
-                c10 = TexZeroPickAdaptiveVqTexel(p10, s10, lx1, ly0);
-                c01 = TexZeroPickAdaptiveVqTexel(p01, s01, lx0, ly1);
-                c11 = TexZeroPickAdaptiveVqTexel(p11, s11, lx1, ly1);
-            }
-        }
-        else
-        {
-            float u0 = ((float)x0 + 0.5) * invRes;
-            float v0 = ((float)y0 + 0.5) * invRes;
-            float u1 = u0 + invRes;
-            float v1 = v0 + invRes;
-            uint dl;
-            c00 = TexZeroFetchAdaptiveVqUv(float2(u0, v0), dl);
-            c10 = TexZeroFetchAdaptiveVqUv(float2(u1, v0), dl);
-            c01 = TexZeroFetchAdaptiveVqUv(float2(u0, v1), dl);
-            c11 = TexZeroFetchAdaptiveVqUv(float2(u1, v1), dl);
-        }
-    #else
-        float u0 = ((float)x0 + 0.5) * invRes;
-        float v0 = ((float)y0 + 0.5) * invRes;
-        float u1 = u0 + invRes;
-        float v1 = v0 + invRes;
-        uint dl;
-        c00 = TexZeroFetchAdaptiveVqUv(float2(u0, v0), dl);
-        c10 = TexZeroFetchAdaptiveVqUv(float2(u1, v0), dl);
-        c01 = TexZeroFetchAdaptiveVqUv(float2(u0, v1), dl);
-        c11 = TexZeroFetchAdaptiveVqUv(float2(u1, v1), dl);
-    #endif
-}
-
+// Phase 7 Zero-Explosion Single-Loop AdaptiveVqBc1_1024 Evaluator (max 2 [loop] callsites -> instant FXC compile!)
 float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
 {
     float2 ruv = TexZeroRemapMainUv(uv);
     TexZeroRemapDerivatives(duvdx, duvdy);
-    float4 col;
+    float4 col = float4(0.0, 0.0, 0.0, 1.0);
 
     #if TZ_EFFECTIVE_FILTER == 0
         uint dummyLvl;
@@ -979,7 +1009,11 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
         float localV = saturate(ruv.y * 32.0 - (float)tyC);
 
         // Ultra-fast early out inside solid/unused Level 0 tiles (exact 24-bit RGB888!)
+        #if TZ_EFFECTIVE_ANTI_MOSAIC
+        if (lvlC == 0u && localU > 0.08 && localU < 0.92 && localV > 0.08 && localV < 0.92)
+        #else
         if (lvlC == 0u && localU > 0.04 && localU < 0.96 && localV > 0.04 && localV < 0.96)
+        #endif
         {
             col = TexZeroUnpackSolidRgb888A6(hdrC);
         }
@@ -989,68 +1023,116 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
             float invRes = 1.0 / effRes;
             float2 texRes = float2(effRes, effRes);
 
-            #if TZ_EFFECTIVE_FILTER == 1
-                float fx = ruv.x * effRes - 0.5;
-                float fy = ruv.y * effRes - 0.5;
-                int x0 = (int)floor(fx);
-                int y0 = (int)floor(fy);
-                float tx = fx - (float)x0;
-                float ty = fy - (float)y0;
-                float4 c00, c10, c01, c11;
-                TexZeroFetchAdaptiveVqQuad(x0, y0, hdrC, lvlC, txC, tyC, effRes, invRes, c00, c10, c01, c11);
-                col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
-            #elif TZ_EFFECTIVE_FILTER == 2
-                float fp; float2 o0, o1, o2, o3;
+            float fp = 0.0;
+            float2 o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+            bool isRgss = false;
+            #if TZ_EFFECTIVE_FILTER == 2
                 TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
-                if (fp > 0.90)
-                {
-                    uint cKey = 0xFFFFFFFFu;
-                    TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
-                    uint cSym = 0u;
-                    col = 0.25 * (
-                        TexZeroFetchAdaptiveVqUvCached(ruv + o0, cKey, cPal, cSym) +
-                        TexZeroFetchAdaptiveVqUvCached(ruv + o1, cKey, cPal, cSym) +
-                        TexZeroFetchAdaptiveVqUvCached(ruv + o2, cKey, cPal, cSym) +
-                        TexZeroFetchAdaptiveVqUvCached(ruv + o3, cKey, cPal, cSym));
-                }
-                else
-                {
-                    float fx = ruv.x * effRes - 0.5;
-                    float fy = ruv.y * effRes - 0.5;
-                    int x0 = (int)floor(fx);
-                    int y0 = (int)floor(fy);
-                    float tx = fx - (float)x0;
-                    float ty = fy - (float)y0;
-                    float4 c00, c10, c01, c11;
-                    TexZeroFetchAdaptiveVqQuad(x0, y0, hdrC, lvlC, txC, tyC, effRes, invRes, c00, c10, c01, c11);
-                    col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
-                }
-            #else // TZ_EFFECTIVE_FILTER == 3 (EdgeAdaptiveAA + distant Rgss4x)
-                float fp; float2 o0, o1, o2, o3;
+                isRgss = (fp > 0.90);
+            #elif TZ_EFFECTIVE_FILTER == 3
                 TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
-                if (fp > 1.05)
-                {
-                    uint cKey = 0xFFFFFFFFu;
-                    TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
-                    uint cSym = 0u;
-                    col = 0.25 * (
-                        TexZeroFetchAdaptiveVqUvCached(ruv + o0, cKey, cPal, cSym) +
-                        TexZeroFetchAdaptiveVqUvCached(ruv + o1, cKey, cPal, cSym) +
-                        TexZeroFetchAdaptiveVqUvCached(ruv + o2, cKey, cPal, cSym) +
-                        TexZeroFetchAdaptiveVqUvCached(ruv + o3, cKey, cPal, cSym));
-                }
-                else
-                {
-                    float fx = ruv.x * effRes - 0.5;
-                    float fy = ruv.y * effRes - 0.5;
-                    int x0 = (int)floor(fx);
-                    int y0 = (int)floor(fy);
-                    float tx = fx - (float)x0;
-                    float ty = fy - (float)y0;
-                    float4 c00, c10, c01, c11;
-                    TexZeroFetchAdaptiveVqQuad(x0, y0, hdrC, lvlC, txC, tyC, effRes, invRes, c00, c10, c01, c11);
-                    col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
+                isRgss = (fp > 1.25);
+            #endif
 
+            float fx = ruv.x * effRes - 0.5;
+            float fy = ruv.y * effRes - 0.5;
+            int x0 = (int)floor(fx);
+            int y0 = (int)floor(fy);
+            float tx = fx - (float)x0;
+            float ty = fy - (float)y0;
+            int maxPix = (int)effRes - 1;
+            uint wx0 = (uint)clamp(x0, 0, maxPix);
+            uint wx1 = (uint)clamp(x0 + 1, 0, maxPix);
+            uint wy0 = (uint)clamp(y0, 0, maxPix);
+            uint wy1 = (uint)clamp(y0 + 1, 0, maxPix);
+            bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+
+            float2 u00 = float2(((float)wx0 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
+            float2 u10 = float2(((float)wx1 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
+            float2 u01 = float2(((float)wx0 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
+            float2 u11 = float2(((float)wx1 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
+
+            float2 q0 = isRgss ? (ruv + o0) : u00;
+            float2 q1 = isRgss ? (ruv + o1) : (colFirst ? u01 : u10);
+            float2 q2 = isRgss ? (ruv + o2) : u11;
+            float2 q3 = isRgss ? (ruv + o3) : (colFirst ? u10 : u01);
+
+            float4 s0 = float4(0.0, 0.0, 0.0, 1.0);
+            float4 s1 = float4(0.0, 0.0, 0.0, 1.0);
+            float4 s2 = float4(0.0, 0.0, 0.0, 1.0);
+            float4 s3 = float4(0.0, 0.0, 0.0, 1.0);
+            uint cKey = 0xFFFFFFFFu;
+            TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
+            uint cSym = 0u;
+
+            [loop] for (uint i = 0u; i < 4u; i++)
+            {
+                float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
+                float4 sc = TexZeroFetchAdaptiveVqUvCached(sUv, cKey, cPal, cSym);
+                if (i == 0u) s0 = sc;
+                else if (i == 1u) s1 = sc;
+                else if (i == 2u) s2 = sc;
+                else s3 = sc;
+            }
+
+            if (isRgss)
+            {
+                col = 0.25 * (s0 + s1 + s2 + s3);
+            }
+            else
+            {
+                float4 c00 = s0;
+                float4 c10 = colFirst ? s3 : s1;
+                float4 c01 = colFirst ? s1 : s3;
+                float4 c11 = s2;
+                col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
+
+                #if TZ_EFFECTIVE_ANTI_MOSAIC
+                {
+                    float fpFade = saturate((1.30 - fp) * 3.5);
+                    float effAm = saturate(_TZ_AntiMosaicStrength) * fpFade;
+                    if (effAm > 0.02)
+                    {
+                        float uM1 = ((float)clamp(x0 - 1, 0, maxPix) + 0.5) * invRes;
+                        float uP2 = ((float)clamp(x0 + 2, 0, maxPix) + 0.5) * invRes;
+                        float vM1 = ((float)clamp(y0 - 1, 0, maxPix) + 0.5) * invRes;
+                        float vP2 = ((float)clamp(y0 + 2, 0, maxPix) + 0.5) * invRes;
+
+                        float3 pL0 = c00.rgb, pL1 = c01.rgb, pR0 = c10.rgb, pR1 = c11.rgb;
+                        float3 pD0 = c00.rgb, pD1 = c10.rgb, pU0 = c01.rgb, pU1 = c11.rgb;
+                        [loop] for (uint k = 0u; k < 8u; k++)
+                        {
+                            float2 qUv;
+                            if (k == 0u) qUv = float2(uM1, u00.y);
+                            else if (k == 1u) qUv = float2(uM1, u11.y);
+                            else if (k == 2u) qUv = float2(uP2, u00.y);
+                            else if (k == 3u) qUv = float2(uP2, u11.y);
+                            else if (k == 4u) qUv = float2(u00.x, vM1);
+                            else if (k == 5u) qUv = float2(u11.x, vM1);
+                            else if (k == 6u) qUv = float2(u00.x, vP2);
+                            else qUv = float2(u11.x, vP2);
+
+                            float3 qc = TexZeroFetchAdaptiveVqUvCached(qUv, cKey, cPal, cSym).rgb;
+                            if (k == 0u) pL0 = qc;
+                            else if (k == 1u) pL1 = qc;
+                            else if (k == 2u) pR0 = qc;
+                            else if (k == 3u) pR1 = qc;
+                            else if (k == 4u) pD0 = qc;
+                            else if (k == 5u) pD1 = qc;
+                            else if (k == 6u) pU0 = qc;
+                            else pU1 = qc;
+                        }
+
+                        float proxX = TexZeroBlockEdgeProximity(ruv.x * effRes);
+                        float proxY = TexZeroBlockEdgeProximity(ruv.y * effRes);
+                        col.rgb = TexZeroApplyCrossCubicAntiMosaic(
+                            col.rgb, c00.rgb, c10.rgb, c01.rgb, c11.rgb,
+                            pL0, pL1, pR0, pR1, pD0, pD1, pU0, pU1,
+                            tx, ty, proxX, proxY, effAm);
+                    }
+                }
+                #elif TZ_EFFECTIVE_FILTER == 3
+                {
                     float l00 = TexZeroLuma(c00.rgb), l10 = TexZeroLuma(c10.rgb), l01 = TexZeroLuma(c01.rgb), l11 = TexZeroLuma(c11.rgb);
                     float contrast = max(max(l00, l10), max(l01, l11)) - min(min(l00, l10), min(l01, l11));
                     if (contrast > 0.06)
@@ -1072,11 +1154,14 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
                             float4 cSharp = lerp(lerp(c00, c10, uvW.x), lerp(c01, c11, uvW.x), uvW.y);
 
                             float diagStrength = 1.0 - abs(abs(nDir.x) - abs(nDir.y));
-                            uint cKey = 0xFFFFFFFFu;
-                            TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
-                            uint cSym = 0u;
-                            float4 cT0 = TexZeroFetchAdaptiveVqUvCached(ruv - tDir * (invRes * 0.55), cKey, cPal, cSym);
-                            float4 cT1 = TexZeroFetchAdaptiveVqUvCached(ruv + tDir * (invRes * 0.55), cKey, cPal, cSym);
+                            float4 cT0 = col, cT1 = col;
+                            [loop] for (uint k = 0u; k < 2u; k++)
+                            {
+                                float2 tUv = (k == 0u) ? (ruv - tDir * (invRes * 0.55)) : (ruv + tDir * (invRes * 0.55));
+                                float4 tc = TexZeroFetchAdaptiveVqUvCached(tUv, cKey, cPal, cSym);
+                                if (k == 0u) cT0 = tc;
+                                else cT1 = tc;
+                            }
                             float4 cMin = min(min(c00, c10), min(c01, c11));
                             float4 cMax = max(max(c00, c10), max(c01, c11));
                             float4 cTan = clamp(0.5 * (cT0 + cT1), cMin, cMax);
@@ -1085,7 +1170,8 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
                         }
                     }
                 }
-            #endif
+                #endif
+            }
         }
     #endif
 
@@ -1237,104 +1323,14 @@ float3 TexZeroFetchResidualUvCached(float2 ruv, inout uint cacheKey, inout TexZe
     #endif
 }
 
-void TexZeroFetchResidualQuad(
-    int x0, int y0, uint hdr16, uint lvlC, uint txC, uint tyC, float effRes, float invRes,
-    out float3 r00, out float3 r10, out float3 r01, out float3 r11)
-{
-    r00 = float3(0.0, 0.0, 0.0);
-    r10 = float3(0.0, 0.0, 0.0);
-    r01 = float3(0.0, 0.0, 0.0);
-    r11 = float3(0.0, 0.0, 0.0);
-
-    #if !defined(TZ_DISABLE_BLOCK_SHARE)
-        int maxPix = (int)effRes - 1;
-        uint wx0 = (uint)clamp(x0, 0, maxPix);
-        uint wx1 = (uint)clamp(x0 + 1, 0, maxPix);
-        uint wy0 = (uint)clamp(y0, 0, maxPix);
-        uint wy1 = (uint)clamp(y0 + 1, 0, maxPix);
-        uint tileRes = (lvlC == 2u) ? 32u : 16u;
-        uint tileOriginX = txC * tileRes;
-        uint tileOriginY = tyC * tileRes;
-
-        [branch] if (lvlC > 0u &&
-            wx0 >= tileOriginX && wx1 < tileOriginX + tileRes &&
-            wy0 >= tileOriginY && wy1 < tileOriginY + tileRes)
-        {
-            uint baseBlk = (hdr16 & 0x3FFFu) << 4u;
-            uint blocksPerSide = (lvlC == 2u) ? 8u : 4u;
-            uint px0 = wx0 - tileOriginX;
-            uint px1 = wx1 - tileOriginX;
-            uint py0 = wy0 - tileOriginY;
-            uint py1 = wy1 - tileOriginY;
-            uint bx0 = px0 >> 2u, bx1 = px1 >> 2u;
-            uint by0 = py0 >> 2u, by1 = py1 >> 2u;
-            uint lx0 = px0 & 3u, lx1 = px1 & 3u;
-            uint ly0 = py0 & 3u, ly1 = py1 & 3u;
-
-            TexZeroResBlock b00 = TexZeroLoadResBlock(baseBlk + by0 * blocksPerSide + bx0);
-            r00 = TexZeroPickResTexel(b00, lx0, ly0);
-            [branch] if (bx0 == bx1 && by0 == by1)
-            {
-                r10 = TexZeroPickResTexel(b00, lx1, ly0);
-                r01 = TexZeroPickResTexel(b00, lx0, ly1);
-                r11 = TexZeroPickResTexel(b00, lx1, ly1);
-            }
-            else [branch] if (by0 == by1)
-            {
-                r01 = TexZeroPickResTexel(b00, lx0, ly1);
-                TexZeroResBlock b10 = TexZeroLoadResBlock(baseBlk + by0 * blocksPerSide + bx1);
-                r10 = TexZeroPickResTexel(b10, lx1, ly0);
-                r11 = TexZeroPickResTexel(b10, lx1, ly1);
-            }
-            else [branch] if (bx0 == bx1)
-            {
-                r10 = TexZeroPickResTexel(b00, lx1, ly0);
-                TexZeroResBlock b01 = TexZeroLoadResBlock(baseBlk + by1 * blocksPerSide + bx0);
-                r01 = TexZeroPickResTexel(b01, lx0, ly1);
-                r11 = TexZeroPickResTexel(b01, lx1, ly1);
-            }
-            else
-            {
-                TexZeroResBlock b10 = TexZeroLoadResBlock(baseBlk + by0 * blocksPerSide + bx1);
-                TexZeroResBlock b01 = TexZeroLoadResBlock(baseBlk + by1 * blocksPerSide + bx0);
-                TexZeroResBlock b11 = TexZeroLoadResBlock(baseBlk + by1 * blocksPerSide + bx1);
-                r10 = TexZeroPickResTexel(b10, lx1, ly0);
-                r01 = TexZeroPickResTexel(b01, lx0, ly1);
-                r11 = TexZeroPickResTexel(b11, lx1, ly1);
-            }
-        }
-        else
-        {
-            float u0 = ((float)x0 + 0.5) * invRes;
-            float v0 = ((float)y0 + 0.5) * invRes;
-            float u1 = u0 + invRes;
-            float v1 = v0 + invRes;
-            uint dl;
-            r00 = TexZeroFetchResidualUv(float2(u0, v0), dl);
-            r10 = TexZeroFetchResidualUv(float2(u1, v0), dl);
-            r01 = TexZeroFetchResidualUv(float2(u0, v1), dl);
-            r11 = TexZeroFetchResidualUv(float2(u1, v1), dl);
-        }
-    #else
-        float u0 = ((float)x0 + 0.5) * invRes;
-        float v0 = ((float)y0 + 0.5) * invRes;
-        float u1 = u0 + invRes;
-        float v1 = v0 + invRes;
-        uint dl;
-        r00 = TexZeroFetchResidualUv(float2(u0, v0), dl);
-        r10 = TexZeroFetchResidualUv(float2(u1, v0), dl);
-        r01 = TexZeroFetchResidualUv(float2(u0, v1), dl);
-        r11 = TexZeroFetchResidualUv(float2(u1, v1), dl);
-    #endif
-}
-
+// Phase 7 Zero-Explosion Single-Loop YCoCgResidual1024 Evaluator (max 2 [loop] callsites -> instant FXC compile!)
 float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
 {
     float2 ruv = TexZeroRemapMainUv(uv);
     TexZeroRemapDerivatives(duvdx, duvdy);
 
     float3 baseRgb = TexZeroSampleBaseRgb888Bilinear(ruv);
-    float3 rgb;
+    float3 rgb = baseRgb;
 
     #if TZ_EFFECTIVE_FILTER == 0
         uint dl0;
@@ -1347,8 +1343,12 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
         float localU = saturate(ruv.x * 32.0 - (float)txC);
         float localV = saturate(ruv.y * 32.0 - (float)tyC);
 
-        // Smooth Base-only Level 0 tiles skip Layer 2 completely (zero extra ALU -> 45-55+ dB!)
+        // Smooth Base-only Level 0 tiles skip Layer 2 completely (zero extra ALU -> 45-55+ dB, 0% mosaic!)
+        #if TZ_EFFECTIVE_ANTI_MOSAIC
+        if (lvlC == 0u && localU > 0.08 && localU < 0.92 && localV > 0.08 && localV < 0.92)
+        #else
         if (lvlC == 0u && localU > 0.04 && localU < 0.96 && localV > 0.04 && localV < 0.96)
+        #endif
         {
             rgb = baseRgb;
         }
@@ -1358,72 +1358,112 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
             float invRes = 1.0 / effRes;
             float2 texRes = float2(effRes, effRes);
 
-            #if TZ_EFFECTIVE_FILTER == 1
-                float fx = ruv.x * effRes - 0.5;
-                float fy = ruv.y * effRes - 0.5;
-                int x0 = (int)floor(fx);
-                int y0 = (int)floor(fy);
-                float tx = fx - (float)x0;
-                float ty = fy - (float)y0;
-                float3 r00, r10, r01, r11;
-                TexZeroFetchResidualQuad(x0, y0, hdrC, lvlC, txC, tyC, effRes, invRes, r00, r10, r01, r11);
-                rgb = saturate(baseRgb + lerp(lerp(r00, r10, tx), lerp(r01, r11, tx), ty));
-            #elif TZ_EFFECTIVE_FILTER == 2
-                float fp; float2 o0, o1, o2, o3;
+            float fp = 0.0;
+            float2 o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+            bool isRgss = false;
+            #if TZ_EFFECTIVE_FILTER == 2
                 TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
-                if (fp > 0.90)
-                {
-                    uint cKey = 0xFFFFFFFFu;
-                    TexZeroResBlock cBlk = (TexZeroResBlock)0;
-                    float3 resAvg = 0.25 * (
-                        TexZeroFetchResidualUvCached(ruv + o0, cKey, cBlk) +
-                        TexZeroFetchResidualUvCached(ruv + o1, cKey, cBlk) +
-                        TexZeroFetchResidualUvCached(ruv + o2, cKey, cBlk) +
-                        TexZeroFetchResidualUvCached(ruv + o3, cKey, cBlk));
-                    rgb = saturate(baseRgb + resAvg);
-                }
-                else
-                {
-                    float fx = ruv.x * effRes - 0.5;
-                    float fy = ruv.y * effRes - 0.5;
-                    int x0 = (int)floor(fx);
-                    int y0 = (int)floor(fy);
-                    float tx = fx - (float)x0;
-                    float ty = fy - (float)y0;
-                    float3 r00, r10, r01, r11;
-                    TexZeroFetchResidualQuad(x0, y0, hdrC, lvlC, txC, tyC, effRes, invRes, r00, r10, r01, r11);
-                    rgb = saturate(baseRgb + lerp(lerp(r00, r10, tx), lerp(r01, r11, tx), ty));
-                }
-            #else // TZ_EFFECTIVE_FILTER == 3 (EdgeAdaptiveAA + distant Rgss4x)
-                float fp; float2 o0, o1, o2, o3;
+                isRgss = (fp > 0.90);
+            #elif TZ_EFFECTIVE_FILTER == 3
                 TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
-                if (fp > 1.05)
-                {
-                    uint cKey = 0xFFFFFFFFu;
-                    TexZeroResBlock cBlk = (TexZeroResBlock)0;
-                    float3 resAvg = 0.25 * (
-                        TexZeroFetchResidualUvCached(ruv + o0, cKey, cBlk) +
-                        TexZeroFetchResidualUvCached(ruv + o1, cKey, cBlk) +
-                        TexZeroFetchResidualUvCached(ruv + o2, cKey, cBlk) +
-                        TexZeroFetchResidualUvCached(ruv + o3, cKey, cBlk));
-                    rgb = saturate(baseRgb + resAvg);
-                }
-                else
-                {
-                    float fx = ruv.x * effRes - 0.5;
-                    float fy = ruv.y * effRes - 0.5;
-                    int x0 = (int)floor(fx);
-                    int y0 = (int)floor(fy);
-                    float tx = fx - (float)x0;
-                    float ty = fy - (float)y0;
-                    float3 r00, r10, r01, r11;
-                    TexZeroFetchResidualQuad(x0, y0, hdrC, lvlC, txC, tyC, effRes, invRes, r00, r10, r01, r11);
-                    float3 c00 = saturate(baseRgb + r00);
-                    float3 c10 = saturate(baseRgb + r10);
-                    float3 c01 = saturate(baseRgb + r01);
-                    float3 c11 = saturate(baseRgb + r11);
-                    rgb = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
+                isRgss = (fp > 1.25);
+            #endif
 
+            float fx = ruv.x * effRes - 0.5;
+            float fy = ruv.y * effRes - 0.5;
+            int x0 = (int)floor(fx);
+            int y0 = (int)floor(fy);
+            float tx = fx - (float)x0;
+            float ty = fy - (float)y0;
+            int maxPix = (int)effRes - 1;
+            uint wx0 = (uint)clamp(x0, 0, maxPix);
+            uint wx1 = (uint)clamp(x0 + 1, 0, maxPix);
+            uint wy0 = (uint)clamp(y0, 0, maxPix);
+            uint wy1 = (uint)clamp(y0 + 1, 0, maxPix);
+            bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+
+            float2 u00 = float2(((float)wx0 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
+            float2 u10 = float2(((float)wx1 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
+            float2 u01 = float2(((float)wx0 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
+            float2 u11 = float2(((float)wx1 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
+
+            float2 q0 = isRgss ? (ruv + o0) : u00;
+            float2 q1 = isRgss ? (ruv + o1) : (colFirst ? u01 : u10);
+            float2 q2 = isRgss ? (ruv + o2) : u11;
+            float2 q3 = isRgss ? (ruv + o3) : (colFirst ? u10 : u01);
+
+            float3 s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            uint cKey = 0xFFFFFFFFu;
+            TexZeroResBlock cBlk = (TexZeroResBlock)0;
+
+            [loop] for (uint i = 0u; i < 4u; i++)
+            {
+                float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
+                float3 sr = TexZeroFetchResidualUvCached(sUv, cKey, cBlk);
+                if (i == 0u) s0 = sr;
+                else if (i == 1u) s1 = sr;
+                else if (i == 2u) s2 = sr;
+                else s3 = sr;
+            }
+
+            if (isRgss)
+            {
+                rgb = saturate(baseRgb + 0.25 * (s0 + s1 + s2 + s3));
+            }
+            else
+            {
+                float3 c00 = saturate(baseRgb + s0);
+                float3 c10 = saturate(baseRgb + (colFirst ? s3 : s1));
+                float3 c01 = saturate(baseRgb + (colFirst ? s1 : s3));
+                float3 c11 = saturate(baseRgb + s2);
+                rgb = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
+
+                #if TZ_EFFECTIVE_ANTI_MOSAIC
+                {
+                    float fpFade = saturate((1.30 - fp) * 3.5);
+                    float effAm = saturate(_TZ_AntiMosaicStrength) * fpFade;
+                    if (effAm > 0.02)
+                    {
+                        float uM1 = ((float)clamp(x0 - 1, 0, maxPix) + 0.5) * invRes;
+                        float uP2 = ((float)clamp(x0 + 2, 0, maxPix) + 0.5) * invRes;
+                        float vM1 = ((float)clamp(y0 - 1, 0, maxPix) + 0.5) * invRes;
+                        float vP2 = ((float)clamp(y0 + 2, 0, maxPix) + 0.5) * invRes;
+
+                        float3 pL0 = c00, pL1 = c01, pR0 = c10, pR1 = c11;
+                        float3 pD0 = c00, pD1 = c10, pU0 = c01, pU1 = c11;
+                        [loop] for (uint k = 0u; k < 8u; k++)
+                        {
+                            float2 qUv;
+                            if (k == 0u) qUv = float2(uM1, u00.y);
+                            else if (k == 1u) qUv = float2(uM1, u11.y);
+                            else if (k == 2u) qUv = float2(uP2, u00.y);
+                            else if (k == 3u) qUv = float2(uP2, u11.y);
+                            else if (k == 4u) qUv = float2(u00.x, vM1);
+                            else if (k == 5u) qUv = float2(u11.x, vM1);
+                            else if (k == 6u) qUv = float2(u00.x, vP2);
+                            else qUv = float2(u11.x, vP2);
+
+                            float3 qc = saturate(baseRgb + TexZeroFetchResidualUvCached(qUv, cKey, cBlk));
+                            if (k == 0u) pL0 = qc;
+                            else if (k == 1u) pL1 = qc;
+                            else if (k == 2u) pR0 = qc;
+                            else if (k == 3u) pR1 = qc;
+                            else if (k == 4u) pD0 = qc;
+                            else if (k == 5u) pD1 = qc;
+                            else if (k == 6u) pU0 = qc;
+                            else pU1 = qc;
+                        }
+
+                        float proxX = TexZeroBlockEdgeProximity(ruv.x * effRes);
+                        float proxY = TexZeroBlockEdgeProximity(ruv.y * effRes);
+                        rgb = TexZeroApplyCrossCubicAntiMosaic(
+                            rgb, c00, c10, c01, c11,
+                            pL0, pL1, pR0, pR1, pD0, pD1, pU0, pU1,
+                            tx, ty, proxX, proxY, effAm);
+                    }
+                }
+                #elif TZ_EFFECTIVE_FILTER == 3
+                {
                     float l00 = TexZeroLuma(c00), l10 = TexZeroLuma(c10), l01 = TexZeroLuma(c01), l11 = TexZeroLuma(c11);
                     float contrast = max(max(l00, l10), max(l01, l11)) - min(min(l00, l10), min(l01, l11));
                     if (contrast > 0.06)
@@ -1445,10 +1485,14 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
                             float3 cSharp = lerp(lerp(c00, c10, uvW.x), lerp(c01, c11, uvW.x), uvW.y);
 
                             float diagStrength = 1.0 - abs(abs(nDir.x) - abs(nDir.y));
-                            uint cKey = 0xFFFFFFFFu;
-                            TexZeroResBlock cBlk = (TexZeroResBlock)0;
-                            float3 cT0 = saturate(baseRgb + TexZeroFetchResidualUvCached(ruv - tDir * (invRes * 0.55), cKey, cBlk));
-                            float3 cT1 = saturate(baseRgb + TexZeroFetchResidualUvCached(ruv + tDir * (invRes * 0.55), cKey, cBlk));
+                            float3 cT0 = rgb, cT1 = rgb;
+                            [loop] for (uint k = 0u; k < 2u; k++)
+                            {
+                                float2 tUv = (k == 0u) ? (ruv - tDir * (invRes * 0.55)) : (ruv + tDir * (invRes * 0.55));
+                                float3 tc = saturate(baseRgb + TexZeroFetchResidualUvCached(tUv, cKey, cBlk));
+                                if (k == 0u) cT0 = tc;
+                                else cT1 = tc;
+                            }
                             float3 cMin = min(min(c00, c10), min(c01, c11));
                             float3 cMax = max(max(c00, c10), max(c01, c11));
                             float3 cTan = clamp(0.5 * (cT0 + cT1), cMin, cMax);
@@ -1457,7 +1501,8 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
                         }
                     }
                 }
-            #endif
+                #endif
+            }
         }
     #endif
 
@@ -1811,45 +1856,33 @@ float3 TexZeroSampleBakedNormalBc5(float2 uv, float bumpScale)
     uint wx1 = (uint)clamp(x0 + 1, 0, TZ_SEC_BUMP_W - 1);
     uint wy0 = (uint)clamp(y0, 0, TZ_SEC_BUMP_H - 1);
     uint wy1 = (uint)clamp(y0 + 1, 0, TZ_SEC_BUMP_H - 1);
-    uint bx0 = wx0 >> 2u, bx1 = wx1 >> 2u;
-    uint by0 = wy0 >> 2u, by1 = wy1 >> 2u;
-    uint lx0 = wx0 & 3u, lx1 = wx1 & 3u;
-    uint ly0 = wy0 & 3u, ly1 = wy1 & 3u;
+    bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
 
-    TexZeroBc5Block b00 = TexZeroLoadBc5NormalBlock(by0 * (uint)TZ_SEC_BUMP_BX + bx0);
-    float2 n00 = TexZeroPickBc5Normal(b00, lx0, ly0);
-    float2 n10, n01, n11;
+    float2 s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    uint cKey = 0xFFFFFFFFu;
+    TexZeroBc5Block cBlk = (TexZeroBc5Block)0;
 
-    [branch] if (bx0 == bx1 && by0 == by1)
+    [loop] for (uint i = 0u; i < 4u; i++)
     {
-        n10 = TexZeroPickBc5Normal(b00, lx1, ly0);
-        n01 = TexZeroPickBc5Normal(b00, lx0, ly1);
-        n11 = TexZeroPickBc5Normal(b00, lx1, ly1);
-    }
-    else [branch] if (by0 == by1)
-    {
-        n01 = TexZeroPickBc5Normal(b00, lx0, ly1);
-        TexZeroBc5Block b10 = TexZeroLoadBc5NormalBlock(by0 * (uint)TZ_SEC_BUMP_BX + bx1);
-        n10 = TexZeroPickBc5Normal(b10, lx1, ly0);
-        n11 = TexZeroPickBc5Normal(b10, lx1, ly1);
-    }
-    else [branch] if (bx0 == bx1)
-    {
-        n10 = TexZeroPickBc5Normal(b00, lx1, ly0);
-        TexZeroBc5Block b01 = TexZeroLoadBc5NormalBlock(by1 * (uint)TZ_SEC_BUMP_BX + bx0);
-        n01 = TexZeroPickBc5Normal(b01, lx0, ly1);
-        n11 = TexZeroPickBc5Normal(b01, lx1, ly1);
-    }
-    else
-    {
-        TexZeroBc5Block b10 = TexZeroLoadBc5NormalBlock(by0 * (uint)TZ_SEC_BUMP_BX + bx1);
-        TexZeroBc5Block b01 = TexZeroLoadBc5NormalBlock(by1 * (uint)TZ_SEC_BUMP_BX + bx0);
-        TexZeroBc5Block b11 = TexZeroLoadBc5NormalBlock(by1 * (uint)TZ_SEC_BUMP_BX + bx1);
-        n10 = TexZeroPickBc5Normal(b10, lx1, ly0);
-        n01 = TexZeroPickBc5Normal(b01, lx0, ly1);
-        n11 = TexZeroPickBc5Normal(b11, lx1, ly1);
+        uint wx = (i == 0u) ? wx0 : ((i == 1u) ? (colFirst ? wx0 : wx1) : ((i == 2u) ? wx1 : (colFirst ? wx1 : wx0)));
+        uint wy = (i == 0u) ? wy0 : ((i == 1u) ? (colFirst ? wy1 : wy0) : ((i == 2u) ? wy1 : (colFirst ? wy0 : wy1)));
+        uint bIdx = (wy >> 2u) * (uint)TZ_SEC_BUMP_BX + (wx >> 2u);
+        if (bIdx != cKey)
+        {
+            cKey = bIdx;
+            cBlk = TexZeroLoadBc5NormalBlock(bIdx);
+        }
+        float2 n = TexZeroPickBc5Normal(cBlk, wx & 3u, wy & 3u);
+        if (i == 0u) s0 = n;
+        else if (i == 1u) s1 = n;
+        else if (i == 2u) s2 = n;
+        else s3 = n;
     }
 
+    float2 n00 = s0;
+    float2 n10 = colFirst ? s3 : s1;
+    float2 n01 = colFirst ? s1 : s3;
+    float2 n11 = s2;
     float2 xy = lerp(lerp(n00, n10, tx), lerp(n01, n11, tx), ty) * bumpScale;
     float nz = sqrt(saturate(1.0 - dot(xy, xy)));
     return normalize(float3(xy, max(nz, 0.001)));

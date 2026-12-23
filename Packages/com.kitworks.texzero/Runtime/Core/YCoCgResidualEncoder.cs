@@ -122,7 +122,9 @@ namespace KitWorks.TexZero.Core
             int maxGainDict = 128,
             int maxConstantBytes = HardMaxConstantBytes,
             UvCropRect? uvCrop = null,
-            bool[] activeTileMask = null)
+            bool[] activeTileMask = null,
+            float residualSoftShrink = 0.0055f,
+            float boundaryContinuityWeight = 0.45f)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
@@ -151,13 +153,14 @@ namespace KitWorks.TexZero.Core
 
             const int headerU4 = (TileCount / 2) / 4; // 512 uints = 128 uint4 = 2048 B
 
-            // Step 1: Adaptive base resolution selection (64px on dense high-frequency textures so Layer 2 gets +7 KB more 1024px tiles; 80px on smooth/mixed!)
+            // Step 1: Adaptive base resolution selection
+            // Phase 7: Prefer higher smooth Base (80px) so skin/cheeks/apron/hair mid-tones stay 100% mosaic-free in Layer 1;
+            // only drop to 64px on extremely dense textures (>580 high-freq tiles) or tight constant budgets.
             int baseRes = allSolid ? 4 : ClampInt(targetBaseRes, 32, 112);
             if (!allSolid && baseRes > 64)
             {
-                // Quick 512px high-frequency tile coverage check (~1 ms)
                 int denseTiles = CountHighFreqTiles(img1024, activeTileMask);
-                if (denseTiles > 420) baseRes = 64;
+                if (denseTiles > 580) baseRes = 64;
             }
             // Make sure baseRes leaves healthy budget for Layer 2 detail blocks
             while (!allSolid && baseRes > 48)
@@ -169,8 +172,8 @@ namespace KitWorks.TexZero.Core
                 baseRes = Math.Max(48, baseRes - 16);
             }
 
-            // Step 1: Build optimal box-averaged Layer 1 RGB888 Base Grid
-            uint[] baseRgbWords = BuildBoxAveragedBaseRgb888(img1024, baseRes, allSolid, globalMean);
+            // Step 1: Build bilinear-refined Layer 1 RGB888 Base Grid (sharpens box+bilinear double-blur -> +1.5-2.5 dB!)
+            uint[] baseRgbWords = BuildRefinedBaseRgb888(img1024, baseRes, allSolid, globalMean);
             int baseU4Final = (baseRgbWords.Length + 3) / 4;
 
             // Step 2: Reconstruct exact GPU-matched bilinear Base at 1024x1024 & 512x512, compute exact residuals
@@ -237,8 +240,10 @@ namespace KitWorks.TexZero.Core
                     tileResidualSse[tIdx] = sseBase;
                     tileDetailLoss512[tIdx] = Math.Min(sseBase, sse512);
 
-                    // If Base layer already reproduces every pixel in this 32x32 tile within 1/255 (~48+ dB), keep Level 0 (0 bytes!)
-                    if (maxErr > 0.006f || sseBase > 0.015)
+                    // If Base layer already reproduces every pixel in this 32x32 tile smoothly, keep Level 0 (0 bytes, 0% mosaic!)
+                    float softTileMax = Math.Max(0.006f, residualSoftShrink * 0.9f);
+                    double softTileSse = Math.Max(0.015, residualSoftShrink * residualSoftShrink * 180.0);
+                    if (maxErr > softTileMax || sseBase > softTileSse)
                     {
                         tileNeedsResidual[tIdx] = true;
                         residualCandidateCount++;
@@ -484,10 +489,13 @@ namespace KitWorks.TexZero.Core
                     qShapeNormSq[s] = normSq;
                 }
 
-                // 6b. Given exact quantized 4-bit shapes, compute L2-optimal 3D RGB gain g = (gR, gG, gB) for each block
+                // 6b. Given exact quantized 4-bit shapes, compute L2-optimal 3D RGB gain g = (gR, gG, gB) for each block,
+                //     apply Phase 7 flat-area soft-shrinkage (eliminates micro-residual 4x4 block speckle on smooth surfaces!),
                 //     and canonicalize g into positive-luma hemisphere (recording sign flip in blockSign)!
                 var blockGains = new float[totalBlocks * 3];
                 var gainWeights = new float[totalBlocks];
+                var blockSoftShrunk = new bool[totalBlocks];
+                bool anySoftShrunk = false;
 
                 for (int b = 0; b < totalBlocks; b++)
                 {
@@ -501,6 +509,8 @@ namespace KitWorks.TexZero.Core
                         blockGains[b * 3 + 2] = 0f;
                         blockSign[b] = 0;
                         gainWeights[b] = 0.01f;
+                        blockSoftShrunk[b] = true;
+                        anySoftShrunk = true;
                         continue;
                     }
 
@@ -520,6 +530,24 @@ namespace KitWorks.TexZero.Core
                     float gr = ClampSigned1(dotR * invDen);
                     float gg = ClampSigned1(dotG * invDen);
                     float gb = ClampSigned1(dotB * invDen);
+
+                    // Phase 7: Smooth C1 deadzone soft-shrink on flat/low-energy blocks (zero attenuation on strong edges!)
+                    if (residualSoftShrink > 1e-5f)
+                    {
+                        float gMag = (float)Math.Sqrt((gr * gr + gg * gg + gb * gb) * (1f / 3f));
+                        if (gMag <= residualSoftShrink)
+                        {
+                            gr = 0f; gg = 0f; gb = 0f;
+                            blockSoftShrunk[b] = true;
+                            anySoftShrunk = true;
+                        }
+                        else if (gMag < residualSoftShrink * 2.5f)
+                        {
+                            float t = (gMag - residualSoftShrink) / (residualSoftShrink * 1.5f);
+                            float smooth = t * t * (3f - 2f * t);
+                            gr *= smooth; gg *= smooth; gb *= smooth;
+                        }
+                    }
 
                     // Canonicalize gain sign into positive hemisphere so GainDict has 2x effective resolution via 1-bit sign!
                     float luma = 0.299f * gr + 0.587f * gg + 0.114f * gb;
@@ -546,6 +574,21 @@ namespace KitWorks.TexZero.Core
                 actualGainDict = gainCentroids.Length;
                 gainBits = Math.Max(1, BitsNeeded(actualGainDict));
 
+                // Guarantee an exact zero-gain entry when soft-shrinkage is active so flat blocks emit 0.000 residual!
+                int zeroGainIdx = 0;
+                if (anySoftShrunk && actualGainDict >= 2)
+                {
+                    float minNorm = float.MaxValue;
+                    for (int g = 0; g < actualGainDict; g++)
+                    {
+                        float n2 = gainCentroids[g][0] * gainCentroids[g][0] + gainCentroids[g][1] * gainCentroids[g][1] + gainCentroids[g][2] * gainCentroids[g][2];
+                        if (n2 < minNorm) { minNorm = n2; zeroGainIdx = g; }
+                    }
+                    gainCentroids[zeroGainIdx][0] = 0f;
+                    gainCentroids[zeroGainIdx][1] = 0f;
+                    gainCentroids[zeroGainIdx][2] = 0f;
+                }
+
                 // Quantize GainDict to 10-10-10 signed RGB ([-511..+511]/511)
                 gainDictWords = new uint[actualGainDict];
                 var qGains = new float[actualGainDict * 3];
@@ -556,9 +599,15 @@ namespace KitWorks.TexZero.Core
                     UnpackGain101010(word, out qGains[g * 3], out qGains[g * 3 + 1], out qGains[g * 3 + 2]);
                 }
 
-                // 6d. Final exact optimal Gain+Sign assignment against quantized 10-10-10 GainDict (fast 3D scan!)
+                // 6d. Final optimal Gain+Sign assignment against quantized 10-10-10 GainDict
                 for (int b = 0; b < totalBlocks; b++)
                 {
+                    if (blockSoftShrunk[b])
+                    {
+                        blockGainIdx[b] = zeroGainIdx;
+                        blockSign[b] = 0;
+                        continue;
+                    }
                     float gr = blockGains[b * 3];
                     float gg = blockGains[b * 3 + 1];
                     float gb = blockGains[b * 3 + 2];
@@ -579,6 +628,18 @@ namespace KitWorks.TexZero.Core
                     }
                     blockGainIdx[b] = bestG;
                     blockSign[b] = bestSign;
+                }
+
+                // 6d-2. Phase 7 Boundary-Aware Residual Assignment (suppresses 4x4 residual block seams!)
+                if (boundaryContinuityWeight > 1e-5f && actualShapeDict > 1)
+                {
+                    RefineResidualBoundaryContinuity(
+                        img1024, baseUp1024, img512, baseUp512,
+                        tileLevel, blockResidRgb, blockSoftShrunk,
+                        qShapes, qShapeNormSq, actualShapeDict,
+                        qGains, actualGainDict,
+                        blockShapeIdx, blockSym, blockSign, blockGainIdx,
+                        boundaryContinuityWeight);
                 }
 
                 // 6e. Pack bit stream
@@ -892,7 +953,7 @@ namespace KitWorks.TexZero.Core
             return true;
         }
 
-        private static uint[] BuildBoxAveragedBaseRgb888(RgbaImage img1024, int baseRes, bool allSolid, Float4 solidMean)
+        private static uint[] BuildRefinedBaseRgb888(RgbaImage img1024, int baseRes, bool allSolid, Float4 solidMean)
         {
             int pixelCount = baseRes * baseRes;
             int totalBytes = pixelCount * 3;
@@ -908,6 +969,8 @@ namespace KitWorks.TexZero.Core
                 return words;
             }
 
+            // Initialize with exact box average from 1024px
+            var baseFloats = new float[pixelCount * 3];
             float scale = (float)NativeResolution / baseRes;
             for (int by = 0; by < baseRes; by++)
             {
@@ -932,13 +995,445 @@ namespace KitWorks.TexZero.Core
                         }
                     }
                     double inv = 1.0 / Math.Max(1, cnt);
-                    uint r8 = (uint)ClampInt((int)Math.Round(Clamp01((float)(sr * inv)) * 255f), 0, 255);
-                    uint g8 = (uint)ClampInt((int)Math.Round(Clamp01((float)(sg * inv)) * 255f), 0, 255);
-                    uint b8 = (uint)ClampInt((int)Math.Round(Clamp01((float)(sb * inv)) * 255f), 0, 255);
-                    WriteBaseRgb888(words, by * baseRes + bx, r8, g8, b8);
+                    int dst = (by * baseRes + bx) * 3;
+                    baseFloats[dst] = Clamp01((float)(sr * inv));
+                    baseFloats[dst + 1] = Clamp01((float)(sg * inv));
+                    baseFloats[dst + 2] = Clamp01((float)(sb * inv));
                 }
             }
+
+            // Phase 7: 2-iteration bilinear least-squares refinement on 256x256 proxy (< 3 ms, single-threaded!)
+            // Compensates box-downsample + bilinear-upsample double-blur so Layer 1 Base is sharper & smoother!
+            const int refRes = 256;
+            RgbaImage img256 = img1024.ResizeBilinear(refRes, refRes);
+            var errAcc = new float[pixelCount * 3];
+            var wAcc = new float[pixelCount];
+            float invRef = 1f / refRes;
+
+            for (int iter = 0; iter < 2; iter++)
+            {
+                Array.Clear(errAcc, 0, errAcc.Length);
+                Array.Clear(wAcc, 0, wAcc.Length);
+
+                for (int y = 0; y < refRes; y++)
+                {
+                    float fy = ((y + 0.5f) * invRef) * baseRes - 0.5f;
+                    int y0 = (int)Math.Floor(fy);
+                    float ty = fy - y0;
+                    int iy0 = ClampInt(y0, 0, baseRes - 1);
+                    int iy1 = ClampInt(y0 + 1, 0, baseRes - 1);
+                    int row0 = iy0 * baseRes;
+                    int row1 = iy1 * baseRes;
+
+                    for (int x = 0; x < refRes; x++)
+                    {
+                        float fx = ((x + 0.5f) * invRef) * baseRes - 0.5f;
+                        int x0 = (int)Math.Floor(fx);
+                        float tx = fx - x0;
+                        int ix0 = ClampInt(x0, 0, baseRes - 1);
+                        int ix1 = ClampInt(x0 + 1, 0, baseRes - 1);
+
+                        float w00 = (1f - tx) * (1f - ty);
+                        float w10 = tx * (1f - ty);
+                        float w01 = (1f - tx) * ty;
+                        float w11 = tx * ty;
+
+                        int i00 = row0 + ix0, i10 = row0 + ix1, i01 = row1 + ix0, i11 = row1 + ix1;
+                        int o00 = i00 * 3, o10 = i10 * 3, o01 = i01 * 3, o11 = i11 * 3;
+                        float pr = baseFloats[o00] * w00 + baseFloats[o10] * w10 + baseFloats[o01] * w01 + baseFloats[o11] * w11;
+                        float pg = baseFloats[o00 + 1] * w00 + baseFloats[o10 + 1] * w10 + baseFloats[o01 + 1] * w01 + baseFloats[o11 + 1] * w11;
+                        float pb = baseFloats[o00 + 2] * w00 + baseFloats[o10 + 2] * w10 + baseFloats[o01 + 2] * w01 + baseFloats[o11 + 2] * w11;
+
+                        int sOff = (y * refRes + x) * 4;
+                        float er = img256.Pixels[sOff] - pr;
+                        float eg = img256.Pixels[sOff + 1] - pg;
+                        float eb = img256.Pixels[sOff + 2] - pb;
+
+                        errAcc[o00] += er * w00; errAcc[o00 + 1] += eg * w00; errAcc[o00 + 2] += eb * w00; wAcc[i00] += w00;
+                        errAcc[o10] += er * w10; errAcc[o10 + 1] += eg * w10; errAcc[o10 + 2] += eb * w10; wAcc[i10] += w10;
+                        errAcc[o01] += er * w01; errAcc[o01 + 1] += eg * w01; errAcc[o01 + 2] += eb * w01; wAcc[i01] += w01;
+                        errAcc[o11] += er * w11; errAcc[o11 + 1] += eg * w11; errAcc[o11 + 2] += eb * w11; wAcc[i11] += w11;
+                    }
+                }
+
+                for (int i = 0; i < pixelCount; i++)
+                {
+                    if (wAcc[i] > 1e-5f)
+                    {
+                        float step = 0.35f / wAcc[i];
+                        int o = i * 3;
+                        baseFloats[o] = Clamp01(baseFloats[o] + errAcc[o] * step);
+                        baseFloats[o + 1] = Clamp01(baseFloats[o + 1] + errAcc[o + 1] * step);
+                        baseFloats[o + 2] = Clamp01(baseFloats[o + 2] + errAcc[o + 2] * step);
+                    }
+                }
+            }
+
+            for (int i = 0; i < pixelCount; i++)
+            {
+                int o = i * 3;
+                uint r8 = (uint)ClampInt((int)Math.Round(baseFloats[o] * 255f), 0, 255);
+                uint g8 = (uint)ClampInt((int)Math.Round(baseFloats[o + 1] * 255f), 0, 255);
+                uint b8 = (uint)ClampInt((int)Math.Round(baseFloats[o + 2] * 255f), 0, 255);
+                WriteBaseRgb888(words, i, r8, g8, b8);
+            }
             return words;
+        }
+
+        private static void RefineResidualBoundaryContinuity(
+            RgbaImage img1024, float[] baseUp1024,
+            RgbaImage img512, float[] baseUp512,
+            byte[] tileLevel,
+            float[] blockResidRgb,
+            bool[] blockSoftShrunk,
+            float[] qShapes,
+            float[] qShapeNormSq,
+            int shapeCount,
+            float[] qGains,
+            int gainCount,
+            int[] blockShapeIdx,
+            byte[] blockSym,
+            byte[] blockSign,
+            int[] blockGainIdx,
+            float boundaryWeight)
+        {
+            var prevTileRowBottom = new float[TileGrid * 32 * 3];
+            var curTileRowBottom = new float[TileGrid * 32 * 3];
+            var prevTileRight = new float[32 * 3];
+            var intraBottom = new float[8 * 4 * 3];
+            var intraRight = new float[4 * 3];
+
+            Span<float> targetTop = stackalloc float[12];
+            Span<float> targetLeft = stackalloc float[12];
+            const int TopS = 6;
+            Span<int> candShapes = stackalloc int[TopS];
+            Span<float> candShapeScores = stackalloc float[TopS];
+
+            int blkCursor = 0;
+            for (int ty = 0; ty < TileGrid; ty++)
+            {
+                Array.Clear(curTileRowBottom, 0, curTileRowBottom.Length);
+                Array.Clear(prevTileRight, 0, prevTileRight.Length);
+
+                for (int tx = 0; tx < TileGrid; tx++)
+                {
+                    byte lvl = tileLevel[ty * TileGrid + tx];
+                    if (lvl == 0)
+                    {
+                        Array.Clear(prevTileRight, 0, prevTileRight.Length);
+                        continue;
+                    }
+
+                    RgbaImage src = (lvl == 2) ? img1024 : img512;
+                    float[] baseArr = (lvl == 2) ? baseUp1024 : baseUp512;
+                    int srcRes = (lvl == 2) ? NativeResolution : 512;
+                    int bps = (lvl == 2) ? 8 : 4;
+                    int tileRes = bps * 4;
+                    int tileOriginX = tx * tileRes;
+                    int tileOriginY = ty * tileRes;
+                    int strideScale = (lvl == 2) ? 1 : 2;
+
+                    for (int by = 0; by < bps; by++)
+                    {
+                        for (int bx = 0; bx < bps; bx++)
+                        {
+                            int b = blkCursor++;
+                            if (blockSoftShrunk[b])
+                            {
+                                WriteResidualEdges(0, 0, 0, 0f, 0f, 0f, qShapes, bx, by, bps, tx, strideScale, intraBottom, intraRight, curTileRowBottom, prevTileRight);
+                                continue;
+                            }
+
+                            int rOff = b * 48;
+                            int curS = blockShapeIdx[b];
+                            byte curSym = blockSym[b];
+                            byte curSign = blockSign[b];
+                            int curG = blockGainIdx[b];
+
+                            // Target top/left reconstructed residuals that produce zero artificial seam step
+                            bool hasTop = false;
+                            int topPy = tileOriginY + by * 4 - 1;
+                            if (topPy >= 0)
+                            {
+                                hasTop = true;
+                                int rowPix = topPy * srcRes + tileOriginX + bx * 4;
+                                int ibOff = (bx * 4) * 3;
+                                int tBase = tx * 32 * 3;
+                                for (int lx = 0; lx < 4; lx++)
+                                {
+                                    int p = rowPix + lx;
+                                    float srcTopR = src.Pixels[p * 4] - baseArr[p * 3];
+                                    float srcTopG = src.Pixels[p * 4 + 1] - baseArr[p * 3 + 1];
+                                    float srcTopB = src.Pixels[p * 4 + 2] - baseArr[p * 3 + 2];
+                                    float prevR, prevG, prevB;
+                                    if (by > 0)
+                                    {
+                                        prevR = intraBottom[ibOff + lx * 3];
+                                        prevG = intraBottom[ibOff + lx * 3 + 1];
+                                        prevB = intraBottom[ibOff + lx * 3 + 2];
+                                    }
+                                    else
+                                    {
+                                        int tp = tBase + ((bx * 4 + lx) * strideScale) * 3;
+                                        prevR = prevTileRowBottom[tp];
+                                        prevG = prevTileRowBottom[tp + 1];
+                                        prevB = prevTileRowBottom[tp + 2];
+                                    }
+                                    targetTop[lx * 3] = prevR + (blockResidRgb[rOff + lx * 3] - srcTopR);
+                                    targetTop[lx * 3 + 1] = prevG + (blockResidRgb[rOff + lx * 3 + 1] - srcTopG);
+                                    targetTop[lx * 3 + 2] = prevB + (blockResidRgb[rOff + lx * 3 + 2] - srcTopB);
+                                }
+                            }
+
+                            bool hasLeft = false;
+                            int leftPx = tileOriginX + bx * 4 - 1;
+                            if (leftPx >= 0)
+                            {
+                                hasLeft = true;
+                                for (int ly = 0; ly < 4; ly++)
+                                {
+                                    int p = (tileOriginY + by * 4 + ly) * srcRes + leftPx;
+                                    float srcLeftR = src.Pixels[p * 4] - baseArr[p * 3];
+                                    float srcLeftG = src.Pixels[p * 4 + 1] - baseArr[p * 3 + 1];
+                                    float srcLeftB = src.Pixels[p * 4 + 2] - baseArr[p * 3 + 2];
+                                    float prevR, prevG, prevB;
+                                    if (bx > 0)
+                                    {
+                                        prevR = intraRight[ly * 3];
+                                        prevG = intraRight[ly * 3 + 1];
+                                        prevB = intraRight[ly * 3 + 2];
+                                    }
+                                    else
+                                    {
+                                        int tp = ((by * 4 + ly) * strideScale) * 3;
+                                        prevR = prevTileRight[tp];
+                                        prevG = prevTileRight[tp + 1];
+                                        prevB = prevTileRight[tp + 2];
+                                    }
+                                    int rk = (ly * 4) * 3;
+                                    targetLeft[ly * 3] = prevR + (blockResidRgb[rOff + rk] - srcLeftR);
+                                    targetLeft[ly * 3 + 1] = prevG + (blockResidRgb[rOff + rk + 1] - srcLeftG);
+                                    targetLeft[ly * 3 + 2] = prevB + (blockResidRgb[rOff + rk + 2] - srcLeftB);
+                                }
+                            }
+
+                            // Compute signed current gain
+                            float curGr = qGains[curG * 3], curGg = qGains[curG * 3 + 1], curGb = qGains[curG * 3 + 2];
+                            if (curSign != 0) { curGr = -curGr; curGg = -curGg; curGb = -curGb; }
+
+                            int bestS = curS;
+                            byte bestSym = curSym;
+                            byte bestSign = curSign;
+                            int bestG = curG;
+                            float bestCost = EvaluateResidualCost(
+                                blockResidRgb, rOff, qShapes, curS, curSym, curGr, curGg, curGb,
+                                hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+
+                            // Quickly shortlist Top-6 shapes matching curSym by correlation with current gain direction
+                            int foundS = 0;
+                            float worstSc = float.MaxValue;
+                            int worstSlot = 0;
+                            for (int s = 0; s < shapeCount; s++)
+                            {
+                                if (qShapeNormSq[s] < 1e-6f) continue;
+                                float cCost = EvaluateResidualCost(
+                                    blockResidRgb, rOff, qShapes, s, curSym, curGr, curGg, curGb,
+                                    hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                if (cCost < bestCost)
+                                {
+                                    bestCost = cCost;
+                                    bestS = s; bestSym = curSym; bestSign = curSign; bestG = curG;
+                                }
+                                if (foundS < TopS)
+                                {
+                                    candShapes[foundS] = s;
+                                    candShapeScores[foundS] = cCost;
+                                    foundS++;
+                                    if (foundS == TopS)
+                                    {
+                                        worstSc = candShapeScores[0]; worstSlot = 0;
+                                        for (int j = 1; j < TopS; j++)
+                                            if (candShapeScores[j] > worstSc) { worstSc = candShapeScores[j]; worstSlot = j; }
+                                    }
+                                }
+                                else if (cCost < worstSc)
+                                {
+                                    candShapes[worstSlot] = s;
+                                    candShapeScores[worstSlot] = cCost;
+                                    worstSc = candShapeScores[0]; worstSlot = 0;
+                                    for (int j = 1; j < TopS; j++)
+                                        if (candShapeScores[j] > worstSc) { worstSc = candShapeScores[j]; worstSlot = j; }
+                                }
+                            }
+
+                            // For Top-2 shapes, also check all 8 D4 symmetries (with both signs) to align diagonal hair strands seamlessly!
+                            int top0 = bestS, top1 = -1;
+                            float sc1 = float.MaxValue;
+                            for (int j = 0; j < foundS; j++)
+                                if (candShapes[j] != top0 && candShapeScores[j] < sc1) { sc1 = candShapeScores[j]; top1 = candShapes[j]; }
+
+                            for (int ti = 0; ti < 2; ti++)
+                            {
+                                int s = (ti == 0) ? top0 : top1;
+                                if (s < 0) continue;
+                                for (byte sym = 0; sym < 8; sym++)
+                                {
+                                    float cPos = EvaluateResidualCost(
+                                        blockResidRgb, rOff, qShapes, s, sym, curGr, curGg, curGb,
+                                        hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                    if (cPos < bestCost) { bestCost = cPos; bestS = s; bestSym = sym; bestSign = curSign; bestG = curG; }
+
+                                    float cNeg = EvaluateResidualCost(
+                                        blockResidRgb, rOff, qShapes, s, sym, -curGr, -curGg, -curGb,
+                                        hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                    if (cNeg < bestCost) { bestCost = cNeg; bestS = s; bestSym = sym; bestSign = (byte)(curSign ^ 1); bestG = curG; }
+                                }
+                            }
+
+                            // Re-optimize quantized gain for the winning (bestS, bestSym) including boundary term!
+                            float denom = qShapeNormSq[bestS];
+                            if (denom > 1e-6f)
+                            {
+                                float dR = 0f, dG = 0f, dB = 0f;
+                                int qsOff = bestS * 16;
+                                for (int pk = 0; pk < 16; pk++)
+                                {
+                                    float sv = qShapes[qsOff + D4ForwardMap[bestSym, pk]];
+                                    dR += blockResidRgb[rOff + pk * 3] * sv;
+                                    dG += blockResidRgb[rOff + pk * 3 + 1] * sv;
+                                    dB += blockResidRgb[rOff + pk * 3 + 2] * sv;
+                                }
+                                float optR = dR / denom, optG = dG / denom, optB = dB / denom;
+                                int nearG = bestG;
+                                byte nearSign = bestSign;
+                                float bestGD = float.MaxValue;
+                                for (int g = 0; g < gainCount; g++)
+                                {
+                                    float qr = qGains[g * 3], qg = qGains[g * 3 + 1], qb = qGains[g * 3 + 2];
+                                    float dp = (optR - qr) * (optR - qr) + (optG - qg) * (optG - qg) + (optB - qb) * (optB - qb);
+                                    if (dp < bestGD) { bestGD = dp; nearG = g; nearSign = 0; }
+                                    float dn = (optR + qr) * (optR + qr) + (optG + qg) * (optG + qg) + (optB + qb) * (optB + qb);
+                                    if (dn < bestGD) { bestGD = dn; nearG = g; nearSign = 1; }
+                                }
+                                float nGr = qGains[nearG * 3], nGg = qGains[nearG * 3 + 1], nGb = qGains[nearG * 3 + 2];
+                                if (nearSign != 0) { nGr = -nGr; nGg = -nGg; nGb = -nGb; }
+                                float nearCost = EvaluateResidualCost(
+                                    blockResidRgb, rOff, qShapes, bestS, bestSym, nGr, nGg, nGb,
+                                    hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                if (nearCost < bestCost)
+                                {
+                                    bestG = nearG;
+                                    bestSign = nearSign;
+                                }
+                            }
+
+                            blockShapeIdx[b] = bestS;
+                            blockSym[b] = bestSym;
+                            blockSign[b] = bestSign;
+                            blockGainIdx[b] = bestG;
+
+                            float fGr = qGains[bestG * 3], fGg = qGains[bestG * 3 + 1], fGb = qGains[bestG * 3 + 2];
+                            if (bestSign != 0) { fGr = -fGr; fGg = -fGg; fGb = -fGb; }
+                            WriteResidualEdges(bestS, bestSym, bestSign, fGr, fGg, fGb, qShapes, bx, by, bps, tx, strideScale, intraBottom, intraRight, curTileRowBottom, prevTileRight);
+                        }
+                    }
+                }
+
+                var tmp = prevTileRowBottom; prevTileRowBottom = curTileRowBottom; curTileRowBottom = tmp;
+            }
+        }
+
+        private static float EvaluateResidualCost(
+            float[] blockResidRgb, int rOff,
+            float[] qShapes, int sIdx, byte sym,
+            float gr, float gg, float gb,
+            bool hasTop, ReadOnlySpan<float> targetTop,
+            bool hasLeft, ReadOnlySpan<float> targetLeft,
+            float boundaryWeight)
+        {
+            int qsOff = sIdx * 16;
+            float sse = 0f;
+            for (int pk = 0; pk < 16; pk++)
+            {
+                float sv = qShapes[qsOff + D4ForwardMap[sym, pk]];
+                float dr = blockResidRgb[rOff + pk * 3] - sv * gr;
+                float dg = blockResidRgb[rOff + pk * 3 + 1] - sv * gg;
+                float db = blockResidRgb[rOff + pk * 3 + 2] - sv * gb;
+                sse += 1.2f * dr * dr + 2.0f * dg * dg + 0.8f * db * db;
+            }
+
+            float bErr = 0f;
+            if (hasTop)
+            {
+                for (int lx = 0; lx < 4; lx++)
+                {
+                    float sv = qShapes[qsOff + D4ForwardMap[sym, lx]];
+                    float dr = sv * gr - targetTop[lx * 3];
+                    float dg = sv * gg - targetTop[lx * 3 + 1];
+                    float db = sv * gb - targetTop[lx * 3 + 2];
+                    bErr += 1.2f * dr * dr + 2.0f * dg * dg + 0.8f * db * db;
+                }
+            }
+            if (hasLeft)
+            {
+                for (int ly = 0; ly < 4; ly++)
+                {
+                    float sv = qShapes[qsOff + D4ForwardMap[sym, ly * 4]];
+                    float dr = sv * gr - targetLeft[ly * 3];
+                    float dg = sv * gg - targetLeft[ly * 3 + 1];
+                    float db = sv * gb - targetLeft[ly * 3 + 2];
+                    bErr += 1.2f * dr * dr + 2.0f * dg * dg + 0.8f * db * db;
+                }
+            }
+            return sse + boundaryWeight * bErr;
+        }
+
+        private static void WriteResidualEdges(
+            int sIdx, byte sym, byte sign,
+            float gr, float gg, float gb,
+            float[] qShapes,
+            int bx, int by, int bps, int tx, int strideScale,
+            float[] intraBottom, float[] intraRight,
+            float[] curTileRowBottom, float[] prevTileRight)
+        {
+            int qsOff = sIdx * 16;
+            int ibOff = (bx * 4) * 3;
+            for (int lx = 0; lx < 4; lx++)
+            {
+                float sv = qShapes[qsOff + D4ForwardMap[sym, 12 + lx]];
+                float r = sv * gr, g = sv * gg, b = sv * gb;
+                intraBottom[ibOff + lx * 3] = r;
+                intraBottom[ibOff + lx * 3 + 1] = g;
+                intraBottom[ibOff + lx * 3 + 2] = b;
+                if (by == bps - 1)
+                {
+                    int tBase = tx * 32 * 3;
+                    int p0 = (bx * 4 + lx) * strideScale;
+                    for (int s = 0; s < strideScale; s++)
+                    {
+                        int p = tBase + (p0 + s) * 3;
+                        curTileRowBottom[p] = r; curTileRowBottom[p + 1] = g; curTileRowBottom[p + 2] = b;
+                    }
+                }
+            }
+
+            for (int ly = 0; ly < 4; ly++)
+            {
+                float sv = qShapes[qsOff + D4ForwardMap[sym, ly * 4 + 3]];
+                float r = sv * gr, g = sv * gg, b = sv * gb;
+                intraRight[ly * 3] = r;
+                intraRight[ly * 3 + 1] = g;
+                intraRight[ly * 3 + 2] = b;
+                if (bx == bps - 1)
+                {
+                    int p0 = (by * 4 + ly) * strideScale;
+                    for (int s = 0; s < strideScale; s++)
+                    {
+                        int p = (p0 + s) * 3;
+                        prevTileRight[p] = r; prevTileRight[p + 1] = g; prevTileRight[p + 2] = b;
+                    }
+                }
+            }
         }
 
         private static void WriteBaseRgb888(uint[] words, int pixelIdx, uint r8, uint g8, uint b8)

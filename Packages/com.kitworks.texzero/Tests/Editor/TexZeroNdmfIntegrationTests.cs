@@ -1045,6 +1045,232 @@ namespace KitWorks.TexZero.Tests
             Assert.GreaterOrEqual(qm.PsnrRgbDb, 90.0, $"Block-shared GPU output must be bit-identical to unshared fetch! Got {qm.PsnrRgbDb:F2} dB");
         }
 
+        [Test]
+        public void Phase7_AntiMosaic_OnOff_CompilesZeroErrZeroWarn_ReducesGpuBlockiness_AndWorksWithPreviewAndUv0()
+        {
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Assert.IsNotNull(lilOutline);
+
+            // Synthesize diagonal strands + smooth blush image where 4x4 blockiness is clearly measurable
+            var srcImg = new RgbaImage(512, 512);
+            for (int y = 0; y < 512; y++)
+            {
+                float v = y / 511f;
+                for (int x = 0; x < 512; x++)
+                {
+                    float u = x / 511f;
+                    float strand = 0.5f + 0.5f * Mathf.Sin((u * 48f + v * 26f + 0.3f * Mathf.Sin(v * 12f)) * Mathf.PI);
+                    float blush = Mathf.Exp(-((u - 0.3f) * (u - 0.3f) + (v - 0.3f) * (v - 0.3f)) * 25f);
+                    float r = Mathf.Clamp01(0.55f + 0.18f * strand + 0.15f * blush);
+                    float g = Mathf.Clamp01(0.47f + 0.16f * strand + 0.05f * blush);
+                    float b = Mathf.Clamp01(0.42f + 0.14f * strand + 0.02f * blush);
+                    srcImg.SetPixel(x, y, new Float4(r, g, b, 1f));
+                }
+            }
+
+            // 1. Direct GPU shader compile + Blockiness comparison for AVQ (Anti-Mosaic OFF vs ON) and YCoCgResidual (ON)
+            AdaptiveVqBc1Result avqOff = AdaptiveVqBc1Encoder.Encode(srcImg, maxDictSize: 256, boundaryContinuityWeight: 0f);
+            AdaptiveVqBc1Result avqOn = AdaptiveVqBc1Encoder.Encode(srcImg, maxDictSize: 256, boundaryContinuityWeight: 0.45f);
+            YCoCgResidualResult resOn = YCoCgResidualEncoder.Encode(srcImg, targetBaseRes: 80, residualSoftShrink: 0.012f, boundaryContinuityWeight: 0.45f);
+
+            GeneratedBlobShaderInfo sInfoAvqOff = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p7test_avq_off",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                EnableAntiMosaic = false,
+                AntiMosaicStrength = 0f,
+                MainAdaptiveVqBc1 = avqOff
+            });
+            GeneratedBlobShaderInfo sInfoAvqOn = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p7test_avq_on",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                EnableAntiMosaic = true,
+                AntiMosaicStrength = 0.85f,
+                MainAdaptiveVqBc1 = avqOn
+            });
+            GeneratedBlobShaderInfo sInfoResOn = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p7test_res_on",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                EnableAntiMosaic = true,
+                AntiMosaicStrength = 0.85f,
+                MainYCoCgResidual = resOn
+            });
+
+            if (!AssetDatabase.IsValidFolder(TempAssetDir))
+                AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+
+            string pOff = TempAssetDir + "/P7AvqOff.shader";
+            string pOn = TempAssetDir + "/P7AvqOn.shader";
+            string pRes = TempAssetDir + "/P7ResOn.shader";
+            File.WriteAllText(pOff, sInfoAvqOff.ShaderSource, new System.Text.UTF8Encoding(false));
+            File.WriteAllText(pOn, sInfoAvqOn.ShaderSource, new System.Text.UTF8Encoding(false));
+            File.WriteAllText(pRes, sInfoResOn.ShaderSource, new System.Text.UTF8Encoding(false));
+            AssetDatabase.ImportAsset(pOff, ImportAssetOptions.ForceUpdate);
+            AssetDatabase.ImportAsset(pOn, ImportAssetOptions.ForceUpdate);
+            AssetDatabase.ImportAsset(pRes, ImportAssetOptions.ForceUpdate);
+
+            Shader shOff = AssetDatabase.LoadAssetAtPath<Shader>(pOff);
+            Shader shOn = AssetDatabase.LoadAssetAtPath<Shader>(pOn);
+            Shader shRes = AssetDatabase.LoadAssetAtPath<Shader>(pRes);
+            Assert.IsNotNull(shOff);
+            Assert.IsNotNull(shOn);
+            Assert.IsNotNull(shRes);
+            AssertZeroShaderErrorsAndWarnings(shOff);
+            AssertZeroShaderErrorsAndWarnings(shOn);
+            AssertZeroShaderErrorsAndWarnings(shRes);
+
+            var mOff = new Material(shOff) { name = "P7MatOff" };
+            mOff.SetFloat("_AsUnlit", 1f);
+            mOff.SetFloat("_TZ_PaletteFilter", 1f);
+            mOff.SetFloat("_TZ_AntiMosaicStrength", 0f);
+            _createdObjects.Add(mOff);
+
+            var mOn = new Material(shOn) { name = "P7MatOn" };
+            mOn.SetFloat("_AsUnlit", 1f);
+            mOn.SetFloat("_TZ_PaletteFilter", 1f);
+            mOn.SetFloat("_TZ_AntiMosaicStrength", 0.85f);
+            _createdObjects.Add(mOn);
+
+            var mRes = new Material(shRes) { name = "P7MatRes" };
+            mRes.SetFloat("_AsUnlit", 1f);
+            mRes.SetFloat("_TZ_PaletteFilter", 1f);
+            mRes.SetFloat("_TZ_AntiMosaicStrength", 0.85f);
+            _createdObjects.Add(mRes);
+
+            Mesh quad = CreateUnityQuadMesh(4, "P7Quad");
+            RgbaImage rOff = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, mOff, 512);
+            RgbaImage rOn = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, mOn, 512);
+            RgbaImage rRes = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, mRes, 512);
+
+            BlockinessMetrics bmOff = ImageMetrics.ComputeBlockiness(srcImg, rOff);
+            BlockinessMetrics bmOn = ImageMetrics.ComputeBlockiness(srcImg, rOn);
+            BlockinessMetrics bmRes = ImageMetrics.ComputeBlockiness(srcImg, rRes);
+            QualityMetrics qmOff = ImageMetrics.Compute(srcImg, rOff);
+            QualityMetrics qmOn = ImageMetrics.Compute(srcImg, rOn);
+            QualityMetrics qmRes = ImageMetrics.Compute(srcImg, rRes);
+
+            Debug.Log($"[Phase7 GPU Anti-Mosaic] AVQ OFF: PSNR={qmOff.PsnrRgbDb:F2}dB R4={bmOff.BlockinessRatio4:F3} GradErr={bmOff.GradientRoughnessError:F4} | AVQ ON: PSNR={qmOn.PsnrRgbDb:F2}dB R4={bmOn.BlockinessRatio4:F3} GradErr={bmOn.GradientRoughnessError:F4} | RES ON: PSNR={qmRes.PsnrRgbDb:F2}dB R4={bmRes.BlockinessRatio4:F3} GradErr={bmRes.GradientRoughnessError:F4}");
+            Assert.Less(bmOn.GradientRoughnessError, bmOff.GradientRoughnessError,
+                $"Expected GPU Anti-Mosaic ON to reduce gradient roughness error ({bmOn.GradientRoughnessError:F4} vs OFF {bmOff.GradientRoughnessError:F4})!");
+            Assert.LessOrEqual(bmOn.CombinedBlockinessRatio, bmOff.CombinedBlockinessRatio + 0.01,
+                $"Expected GPU Anti-Mosaic ON blockiness ({bmOn.CombinedBlockinessRatio:F3}) <= OFF ({bmOff.CombinedBlockinessRatio:F3})!");
+
+            // 2. End-to-end NDMF build + UV0 direct overwrite + Anti-Mosaic ON/OFF toggle + Live Preview check
+            Texture2D texSrc = CreateTexture(srcImg, "TexP7Avatar");
+            Material matAm = CreateLilMaterial(lilOutline, "MatP7Am", texSrc);
+            Mesh skinMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P7Uv0SkinMesh");
+
+            var avatar = new GameObject("Phase7Avatar");
+            _createdObjects.Add(avatar);
+            var smrGo = new GameObject("P7Body");
+            smrGo.transform.SetParent(avatar.transform, false);
+            var smr = smrGo.AddComponent<SkinnedMeshRenderer>();
+            smr.sharedMesh = skinMesh;
+            smr.sharedMaterial = matAm;
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
+            opt.DefaultMainTexMode = TexZeroMode.AdaptiveVqBc1_1024;
+            opt.DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
+            opt.EnableImportanceUvRepack = true;
+            opt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+            opt.EnableAntiMosaic = true;
+            opt.AntiMosaicStrength = 0.85f;
+            opt.PreBakeOutputFolder = TempAssetDir + "/P7Cache";
+
+            int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(1, baked);
+            AssertZeroShaderErrorsAndWarnings(opt.BakedShaderCache.Entries[0].BakedShader);
+
+            AvatarProcessor.ProcessAvatar(avatar);
+            Assert.IsNull(smr.sharedMaterial.GetTexture("_MainTex"));
+            Assert.AreEqual(0.85f, smr.sharedMaterial.GetFloat("_TZ_AntiMosaicStrength"), 1e-3f);
+            Assert.AreEqual(0, smr.sharedMesh.uv4.Length, "UV0 direct overwrite must leave mesh.uv4 empty!");
+            Assert.AreEqual(1, smr.sharedMesh.blendShapeCount, "BlendShapes must be 100% preserved!");
+        }
+
+        [Test]
+        public void Phase7_TransparentOutline_MultiSlot_AntiMosaic_AssetBundleCompilesFastWithZeroWarn()
+        {
+            // Worst-case stress test: TransparentOutline + AdaptiveVqBc1_1024 + EdgeAdaptiveAA + AntiMosaic ON
+            // + BC5 BumpMap + EmissionMap + ShadowColorTex + RimColorTex + AlphaMask (all inside 60 KB _TZ_Blob!)
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            RgbaImage normImg = ProceduralTextureFactory.CreateSmoothGradient(128);
+            RgbaImage maskImg = ProceduralTextureFactory.CreateSmoothGradient(64);
+
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(anime, maxDictSize: 512, maxConstantBytes: 42000, useD4Symmetry: true, boundaryContinuityWeight: 0.45f);
+            PackedNormalBc5Result bc5 = SecondarySlotEncoder.EncodeNormalBc5(normImg, targetResolution: 128, maxUint4Budget: 320);
+            BlockBC1Result emi = BlockBC1Encoder.Encode(anime, targetResolution: 64, maxConstantBytes: 4096);
+            BlockBC1Result shad = BlockBC1Encoder.Encode(anime, targetResolution: 64, maxConstantBytes: 4096);
+            BlockBC1Result rim = BlockBC1Encoder.Encode(anime, targetResolution: 64, maxConstantBytes: 4096);
+            PackedMask4BitResult alphaMask = SecondarySlotEncoder.EncodeMask4Bit("_AlphaMask", maskImg, targetResolution: 64, maxUint4Budget: 160);
+
+            GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p7_trans_fast_guard",
+                Variant = LilToonRenderVariant.TransparentOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                EnableAntiMosaic = true,
+                AntiMosaicStrength = 0.85f,
+                UseRepackedUv = true,
+                RepackedUvOnUv0 = true,
+                OutlineUsesMain = true,
+                FastForwardAdd = true,
+                StripUnusedVariants = true,
+                StripLowPriorityAddVariants = true,
+                MainAdaptiveVqBc1 = avq,
+                BumpMapBc5 = bc5,
+                EmissionMap = emi,
+                ShadowColorTex = shad,
+                RimColorTex = rim,
+                AlphaMask = alphaMask
+            });
+
+            if (!AssetDatabase.IsValidFolder(TempAssetDir))
+                AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+            string shaderPath = TempAssetDir + "/P7TransFastGuard.shader";
+            File.WriteAllText(shaderPath, gen.ShaderSource, new System.Text.UTF8Encoding(false));
+            AssetDatabase.ImportAsset(shaderPath, ImportAssetOptions.ForceUpdate);
+            Shader sh = AssetDatabase.LoadAssetAtPath<Shader>(shaderPath);
+            Assert.IsNotNull(sh);
+            AssertZeroShaderErrorsAndWarnings(sh);
+
+            string outDir = Path.Combine(Path.GetTempPath(), "TexZeroP7TransFast_" + Guid.NewGuid().ToString("N"));
+            bool prevStrip = TexZeroShaderVariantStripper.Enabled;
+            bool prevLow = TexZeroShaderVariantStripper.StripLowPriorityAddVariants;
+            try
+            {
+                Directory.CreateDirectory(outDir);
+                TexZeroShaderVariantStripper.Enabled = true;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = true;
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var builds = new[] { new AssetBundleBuild { assetBundleName = "p7_trans_guard", assetNames = new[] { shaderPath } } };
+                BuildPipeline.BuildAssetBundles(outDir, builds, BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle, BuildTarget.StandaloneWindows64);
+                sw.Stop();
+
+                double sec = sw.Elapsed.TotalSeconds;
+                long abBytes = File.Exists(Path.Combine(outDir, "p7_trans_guard")) ? new FileInfo(Path.Combine(outDir, "p7_trans_guard")).Length : 0L;
+                Debug.Log($"[Phase7 Compile Guard] TransparentOutline Multi-Slot Anti-Mosaic AssetBundle compiled in {sec:F2}s! (AB LZ4={abBytes / 1024.0:F1} KB, Blob={gen.TotalBytes / 1024.0:F1} KB)");
+                Assert.Less(sec, 90.0, $"TransparentOutline Anti-Mosaic shader compile took too long ({sec:F1}s) — FXC explosion regression!");
+            }
+            finally
+            {
+                TexZeroShaderVariantStripper.Enabled = prevStrip;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = prevLow;
+                if (Directory.Exists(outDir)) { try { Directory.Delete(outDir, true); } catch { } }
+            }
+        }
+
         private Mesh CreateSharedVertexTwoSubmeshMesh(string name)
         {
             var mesh = new Mesh { name = name };

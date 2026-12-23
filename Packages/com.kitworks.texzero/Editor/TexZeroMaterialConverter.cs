@@ -76,6 +76,8 @@ namespace KitWorks.TexZero.Editor
         public BakedMainEncodingKind BakedMainKind;
         public bool PaletteBilinear;
         public TexZeroBlockFilter BlockFilter = TexZeroBlockFilter.Rgss4x;
+        public bool EnableAntiMosaic = true;
+        public float AntiMosaicStrength = 0.85f;
         public TexZeroDctPreset DctPreset;
         public bool OutlineSharesMain;
         public UvCropRect MainUvCrop;
@@ -228,6 +230,7 @@ namespace KitWorks.TexZero.Editor
             TexZeroPaletteFilterMode filterPref = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
             plan.RequestedMainMode = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
             plan.BlockFilter = optimizer.ResolveBlockFilter(rule);
+            plan.EnableAntiMosaic = optimizer.ResolveAntiMosaic(rule, out plan.AntiMosaicStrength);
             plan.DctPreset = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
 
             Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
@@ -580,6 +583,8 @@ namespace KitWorks.TexZero.Editor
                         clonedMat.SetFloat("_TZ_PaletteFilter", (plan.PaletteBilinear || plan.BlockFilter != TexZeroBlockFilter.Point1Sample) ? 1f : 0f);
                     if (clonedMat.HasProperty("_TZ_UseForOutline"))
                         clonedMat.SetFloat("_TZ_UseForOutline", (detachMain && plan.OutlineSharesMain) ? 1f : 0f);
+                    if (clonedMat.HasProperty("_TZ_AntiMosaicStrength"))
+                        clonedMat.SetFloat("_TZ_AntiMosaicStrength", plan.EnableAntiMosaic ? Mathf.Clamp01(plan.AntiMosaicStrength) : 0f);
 
                     if (detachMain)
                         PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
@@ -1412,11 +1417,12 @@ namespace KitWorks.TexZero.Editor
         private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroAvatarOptimizer optimizer)
         {
             var sb = new StringBuilder(256);
-            sb.Append("v6a|").Append((int)plan.BakedMainKind)
+            sb.Append("v7b|").Append((int)plan.BakedMainKind)
               .Append('|').Append(plan.MainTexHash ?? "none")
               .Append('|').Append((int)optimizer.QualityPreset)
               .Append('|').Append(plan.PaletteBilinear ? "B" : "N")
               .Append("|F").Append((int)plan.BlockFilter)
+              .Append("|AM").Append(plan.EnableAntiMosaic ? "1" : "0")
               .Append('|').Append(optimizer.StripUnusedShaderVariantsOnBuild ? "S1" : "S0")
               .Append('|').Append(optimizer.StripLowPriorityAddVariants ? "LA1" : "LA0")
               .Append('|').Append(optimizer.FastForwardAdd ? "FFA1" : "FFA0")

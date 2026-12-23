@@ -35,6 +35,11 @@ namespace KitWorks.TexZero
         public bool OverrideUvRepack = false;
         public bool EnableUvRepack = false;
 
+        // Phase 7: Per-material Anti-Mosaic override
+        public bool OverrideAntiMosaic = false;
+        public bool EnableAntiMosaic = true;
+        [Range(0f, 1f)] public float AntiMosaicStrength = 0.85f;
+
         public List<TexZeroSlotRule> ExtraSlotOverrides = new List<TexZeroSlotRule>();
     }
 
@@ -63,6 +68,11 @@ namespace KitWorks.TexZero
         public bool StripLowPriorityAddVariants = true;
         [Tooltip("Use lightweight Bilinear/Point filter in ForwardAdd point-light passes for faster runtime GPU and smaller Shader AB.")]
         public bool FastForwardAdd = true;
+        [Tooltip("Phase 7 Anti-Mosaic: enables boundary-aware VQ encoding, flat-area residual soft-shrink, and in-loop GPU 4x4 block-boundary deblocking + directional edge-tangent smoothing.")]
+        public bool EnableAntiMosaic = true;
+        [Range(0f, 1f)]
+        [Tooltip("Strength of runtime GPU Anti-Mosaic deblocking & directional smoothing (0.0 = OFF, 0.85 = natural smooth default, 1.0 = max smoothness).")]
+        public float AntiMosaicStrength = 0.85f;
 
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
@@ -108,6 +118,17 @@ namespace KitWorks.TexZero
             if (rule != null && rule.OverrideUvRepack)
                 return rule.EnableUvRepack;
             return EnableImportanceUvRepack;
+        }
+
+        public bool ResolveAntiMosaic(TexZeroMaterialRule rule, out float strength)
+        {
+            if (rule != null && rule.OverrideAntiMosaic)
+            {
+                strength = rule.EnableAntiMosaic ? Mathf.Clamp01(rule.AntiMosaicStrength) : 0f;
+                return rule.EnableAntiMosaic;
+            }
+            strength = EnableAntiMosaic ? Mathf.Clamp01(AntiMosaicStrength) : 0f;
+            return EnableAntiMosaic;
         }
 
         public ResolvedProfilePolicies ResolveProfilePolicies()
@@ -210,7 +231,10 @@ namespace KitWorks.TexZero
                 OverrideBlockFilter = false,
                 BlockFilter = DefaultBlockFilter,
                 OverrideUvRepack = false,
-                EnableUvRepack = EnableImportanceUvRepack
+                EnableUvRepack = EnableImportanceUvRepack,
+                OverrideAntiMosaic = false,
+                EnableAntiMosaic = EnableAntiMosaic,
+                AntiMosaicStrength = AntiMosaicStrength
             };
             MaterialRules.Add(created);
             return created;

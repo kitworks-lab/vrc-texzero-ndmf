@@ -67,6 +67,8 @@ namespace KitWorks.TexZero.Core
         public bool FastForwardAdd = true;
         public bool StripUnusedVariants = true;
         public bool StripLowPriorityAddVariants = true;
+        public bool EnableAntiMosaic = true;
+        public float AntiMosaicStrength = 0.85f;
         public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
         public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
         public UvCropRect MainUvCrop = UvCropRect.Full;
@@ -139,8 +141,9 @@ namespace KitWorks.TexZero.Core
                 return (wOff, u4Off);
             };
 
-            // Compile-time filter, repacked UV, outline, and pass optimization defines (zero FXC X4121 warnings)
+            // Compile-time filter, anti-mosaic, repacked UV, outline, and pass optimization defines (zero FXC X4121 warnings)
             defines.AppendLine("        #define TZ_BLOCK_FILTER " + (int)payload.BlockFilter);
+            defines.AppendLine("        #define TZ_ANTI_MOSAIC " + (payload.EnableAntiMosaic ? "1" : "0"));
             defines.AppendLine("        #define TZ_OUTLINE_USES_MAIN " + (payload.OutlineUsesMain ? "1" : "0"));
             if (payload.FastForwardAdd)
             {
@@ -521,6 +524,11 @@ namespace KitWorks.TexZero.Core
             bool defaultFilterOn = payload.BilinearFilter || payload.BlockFilter != TexZeroBlockFilter.Point1Sample;
             sb.AppendLine("        [HideInInspector] _TZ_PaletteFilter (\"TexZero Filter Mode\", Int) = " + (defaultFilterOn ? "1" : "0"));
             sb.AppendLine("        [HideInInspector] _TZ_UseForOutline (\"TexZero Outline Reuse\", Float) = 0");
+            float clampedAntiMosaic = payload.EnableAntiMosaic ? Math.Max(0f, Math.Min(1f, payload.AntiMosaicStrength)) : 0f;
+            sb.AppendLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "        _TZ_AntiMosaicStrength (\"TexZero Anti-Mosaic Strength\", Range(0, 1)) = {0:F3}",
+                clampedAntiMosaic));
             sb.AppendLine("    }");
             sb.AppendLine();
             bool shadowNeedsBlob = lilRender > 0 || hasBakedOutlineWidth;
@@ -751,7 +759,7 @@ namespace KitWorks.TexZero.Core
             #pragma vertex vert
             #pragma fragment frag" + blobDef + @"
             " + pragmas + @"
-            " + extraPreInclude + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
+            " + extraPreInclude + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/" + passInclude + @"""
@@ -781,7 +789,7 @@ namespace KitWorks.TexZero.Core
             #pragma multi_compile_shadowcaster
             #pragma multi_compile_instancing
             #define LIL_PASS_SHADOWCASTER" + olDef + blobDef + @"
-            " + preInc + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
+            " + preInc + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_shadowcaster.hlsl""
@@ -806,7 +814,7 @@ namespace KitWorks.TexZero.Core
             #pragma fragment frag
             #pragma shader_feature EDITOR_VISUALIZATION
             #define LIL_PASS_META" + blobDef + @"
-            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline;
+            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_meta.hlsl""

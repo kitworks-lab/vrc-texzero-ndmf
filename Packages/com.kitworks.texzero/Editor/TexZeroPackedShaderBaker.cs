@@ -139,6 +139,8 @@ namespace KitWorks.TexZero.Editor
                 FastForwardAdd = optimizer.FastForwardAdd,
                 StripUnusedVariants = optimizer.StripUnusedShaderVariantsOnBuild,
                 StripLowPriorityAddVariants = optimizer.StripLowPriorityAddVariants,
+                EnableAntiMosaic = plan.EnableAntiMosaic,
+                AntiMosaicStrength = plan.AntiMosaicStrength,
                 ActiveFeatures = plan.ActiveFeatures,
                 MainUvCrop = useRepack ? UvCropRect.Full : plan.MainUvCrop
             };
@@ -190,7 +192,9 @@ namespace KitWorks.TexZero.Editor
                         preset.ResidualGainDictSize,
                         mainBudgetU4 * 16,
                         effectiveCrop,
-                        activeTileMask);
+                        activeTileMask,
+                        residualSoftShrink: plan.EnableAntiMosaic ? 0.0055f : 0f,
+                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f);
                     payload.MainYCoCgResidual = res;
                     usedU4 += res.TotalUint4s;
                     gridW = res.Width;
@@ -210,7 +214,9 @@ namespace KitWorks.TexZero.Editor
                         preset.AdaptiveVqDictSize,
                         mainBudgetU4 * 16,
                         effectiveCrop,
-                        activeTileMask);
+                        activeTileMask,
+                        useD4Symmetry: true,
+                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f);
                     payload.MainAdaptiveVqBc1 = avq;
                     usedU4 += avq.TotalUint4s;
                     gridW = avq.Width;

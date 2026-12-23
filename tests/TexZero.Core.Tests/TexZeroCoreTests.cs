@@ -1114,5 +1114,158 @@ namespace KitWorks.TexZero.Core.Tests
             });
             Assert.DoesNotContain("LIL_FEATURE_OUTLINE_RECEIVE_SHADOW", infoNoOutline.ShaderSource);
         }
+
+        [Fact]
+        public void Phase7_BlockinessMetrics_DistinguishesSmoothImagesFrom4x4And8x8Mosaic()
+        {
+            // 1. Smooth gradient has BlockinessRatio4 ~= 1.00 and BlockinessRatio8 ~= 1.00
+            RgbaImage smooth = ProceduralTextureFactory.CreateSmoothGradient(256);
+            BlockinessMetrics bmSmooth = ImageMetrics.ComputeBlockiness(smooth);
+            Assert.InRange(bmSmooth.BlockinessRatio4, 0.90, 1.10);
+            Assert.InRange(bmSmooth.BlockinessRatio8, 0.90, 1.10);
+            Assert.True(bmSmooth.ExcessBlockiness < 0.10, $"Expected near-zero excess blockiness on smooth gradient, got {bmSmooth.ExcessBlockiness:F4}");
+
+            // 2. Synthetic 4x4 block-quantized mosaic (piecewise constant 4x4 blocks) -> high BlockinessRatio4!
+            var mosaic4 = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+            {
+                int by = (y / 4) * 4 + 2;
+                for (int x = 0; x < 256; x++)
+                {
+                    int bx = (x / 4) * 4 + 2;
+                    Float4 c = smooth.GetPixel(bx, by);
+                    // Add tiny interior jitter so interiorGrad > 0 while boundary jump dominates
+                    float j = ((x + y) & 1) == 0 ? 0.001f : -0.001f;
+                    mosaic4.SetPixel(x, y, new Float4(
+                        Math.Min(1f, Math.Max(0f, c.X + j)),
+                        Math.Min(1f, Math.Max(0f, c.Y + j)),
+                        Math.Min(1f, Math.Max(0f, c.Z + j)), 1f));
+                }
+            }
+            BlockinessMetrics bm4 = ImageMetrics.ComputeBlockiness(smooth, mosaic4);
+            Assert.True(bm4.BlockinessRatio4 > 1.5, $"Expected 4x4 mosaic BlockinessRatio4 > 1.5, got {bm4.BlockinessRatio4:F3}");
+            Assert.True(bm4.ExcessBlockiness > 0.5, $"Expected ExcessBlockiness > 0.5, got {bm4.ExcessBlockiness:F3}");
+
+            // 3. Synthetic 8x8 mosaic -> high BlockinessRatio8!
+            var mosaic8 = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+            {
+                int by = (y / 8) * 8 + 4;
+                for (int x = 0; x < 256; x++)
+                {
+                    int bx = (x / 8) * 8 + 4;
+                    Float4 c = smooth.GetPixel(bx, by);
+                    float j = ((x + y) & 1) == 0 ? 0.001f : -0.001f;
+                    mosaic8.SetPixel(x, y, new Float4(
+                        Math.Min(1f, Math.Max(0f, c.X + j)),
+                        Math.Min(1f, Math.Max(0f, c.Y + j)),
+                        Math.Min(1f, Math.Max(0f, c.Z + j)), 1f));
+                }
+            }
+            BlockinessMetrics bm8 = ImageMetrics.ComputeBlockiness(smooth, mosaic8);
+            Assert.True(bm8.BlockinessRatio8 > 1.8, $"Expected 8x8 mosaic BlockinessRatio8 > 1.8, got {bm8.BlockinessRatio8:F3}");
+            _output.WriteLine($"Blockiness: Smooth R4={bmSmooth.BlockinessRatio4:F3}/R8={bmSmooth.BlockinessRatio8:F3} | Mosaic4 R4={bm4.BlockinessRatio4:F3} | Mosaic8 R8={bm8.BlockinessRatio8:F3}");
+        }
+
+        [Fact]
+        public void Phase7_BoundaryAwareAdaptiveVq_AndSoftShrinkYCoCgResidual_ReduceBlockinessAndStayDeterministic()
+        {
+            // Synthesize realistic avatar skin + diagonal hair strands + soft blush + sharp eye border
+            var avatarTex = new RgbaImage(1024, 1024);
+            for (int y = 0; y < 1024; y++)
+            {
+                float v = y / 1023f;
+                for (int x = 0; x < 1024; x++)
+                {
+                    float u = x / 1023f;
+                    float r, g, b;
+                    if (y < 512)
+                    {
+                        // Smooth skin gradient + soft blush (tests flat-area anti-mosaic!)
+                        float blush = (float)Math.Exp(-((u - 0.35f) * (u - 0.35f) + (v - 0.25f) * (v - 0.25f)) * 35f);
+                        r = 0.94f - 0.06f * u + 0.04f * blush;
+                        g = 0.84f - 0.08f * v - 0.10f * blush;
+                        b = 0.78f - 0.05f * u - 0.06f * blush;
+                    }
+                    else
+                    {
+                        // Diagonal hair strands with smooth highlight band (tests diagonal staircase + block boundary continuity!)
+                        float strand = 0.5f + 0.5f * (float)Math.Sin((u * 72f + v * 34f + 0.35f * Math.Sin(v * 14f)) * Math.PI);
+                        float spec = (float)Math.Exp(-(v - 0.72f) * (v - 0.72f) * 70f);
+                        r = Math.Min(1f, 0.56f + 0.16f * strand + 0.20f * spec);
+                        g = Math.Min(1f, 0.48f + 0.15f * strand + 0.18f * spec);
+                        b = Math.Min(1f, 0.42f + 0.13f * strand + 0.16f * spec);
+                    }
+                    avatarTex.SetPixel(x, y, new Float4(r, g, b, 1f));
+                }
+            }
+
+            // 1. AdaptiveVqBc1: boundaryWeight=0 (Phase 6) vs boundaryWeight=0.45 (Phase 7)
+            AdaptiveVqBc1Result avqOff = AdaptiveVqBc1Encoder.Encode(avatarTex, maxDictSize: 512, boundaryContinuityWeight: 0f);
+            AdaptiveVqBc1Result avqOn = AdaptiveVqBc1Encoder.Encode(avatarTex, maxDictSize: 512, boundaryContinuityWeight: 0.45f);
+            AdaptiveVqBc1Result avqOn2 = AdaptiveVqBc1Encoder.Encode(avatarTex, maxDictSize: 512, boundaryContinuityWeight: 0.45f);
+
+            // Strict single-threaded determinism check
+            Assert.Equal(avqOn.PackedIndexWords, avqOn2.PackedIndexWords);
+            Assert.True(avqOn.TotalConstantBytes <= 61440);
+
+            RgbaImage decAvqOff = AdaptiveVqBc1Encoder.Decode(avqOff, 1024, 1024, bilinear: false);
+            RgbaImage decAvqOn = AdaptiveVqBc1Encoder.Decode(avqOn, 1024, 1024, bilinear: false);
+            QualityMetrics qAvqOff = ImageMetrics.Compute(avatarTex, decAvqOff);
+            QualityMetrics qAvqOn = ImageMetrics.Compute(avatarTex, decAvqOn);
+            BlockinessMetrics bAvqOff = ImageMetrics.ComputeBlockiness(avatarTex, decAvqOff);
+            BlockinessMetrics bAvqOn = ImageMetrics.ComputeBlockiness(avatarTex, decAvqOn);
+
+            _output.WriteLine($"[Phase7 AVQ] OFF: PSNR={qAvqOff.PsnrRgbDb:F2} dB, R4={bAvqOff.BlockinessRatio4:F3}, R8={bAvqOff.BlockinessRatio8:F3} ({avqOff.EncodeTimeMs:F0}ms)");
+            _output.WriteLine($"[Phase7 AVQ] ON : PSNR={qAvqOn.PsnrRgbDb:F2} dB, R4={bAvqOn.BlockinessRatio4:F3}, R8={bAvqOn.BlockinessRatio8:F3} ({avqOn.EncodeTimeMs:F0}ms)");
+            Assert.True(bAvqOn.CombinedBlockinessRatio < bAvqOff.CombinedBlockinessRatio,
+                $"Expected Boundary-Aware AVQ blockiness ({bAvqOn.CombinedBlockinessRatio:F3}) < OFF ({bAvqOff.CombinedBlockinessRatio:F3})");
+            Assert.True(qAvqOn.PsnrRgbDb >= qAvqOff.PsnrRgbDb - 0.4,
+                $"Boundary-Aware AVQ PSNR dropped unexpectedly: {qAvqOff.PsnrRgbDb:F2} -> {qAvqOn.PsnrRgbDb:F2}");
+
+            // 2. YCoCgResidual1024: softShrink=0/boundary=0 vs softShrink=0.012/boundary=0.45
+            YCoCgResidualResult resOff = YCoCgResidualEncoder.Encode(avatarTex, targetBaseRes: 80, residualSoftShrink: 0f, boundaryContinuityWeight: 0f);
+            YCoCgResidualResult resOn = YCoCgResidualEncoder.Encode(avatarTex, targetBaseRes: 80, residualSoftShrink: 0.012f, boundaryContinuityWeight: 0.45f);
+            Assert.True(resOn.TotalConstantBytes <= 61440);
+
+            RgbaImage decResOff = YCoCgResidualEncoder.Decode(resOff, 1024, 1024, bilinear: false);
+            RgbaImage decResOn = YCoCgResidualEncoder.Decode(resOn, 1024, 1024, bilinear: false);
+            QualityMetrics qResOff = ImageMetrics.Compute(avatarTex, decResOff);
+            QualityMetrics qResOn = ImageMetrics.Compute(avatarTex, decResOn);
+            BlockinessMetrics bResOff = ImageMetrics.ComputeBlockiness(avatarTex, decResOff);
+            BlockinessMetrics bResOn = ImageMetrics.ComputeBlockiness(avatarTex, decResOn);
+
+            _output.WriteLine($"[Phase7 RES] OFF: PSNR={qResOff.PsnrRgbDb:F2} dB, R4={bResOff.BlockinessRatio4:F3}, R8={bResOff.BlockinessRatio8:F3}, Base={resOff.BaseWidth} ({resOff.EncodeTimeMs:F0}ms)");
+            _output.WriteLine($"[Phase7 RES] ON : PSNR={qResOn.PsnrRgbDb:F2} dB, R4={bResOn.BlockinessRatio4:F3}, R8={bResOn.BlockinessRatio8:F3}, Base={resOn.BaseWidth} ({resOn.EncodeTimeMs:F0}ms)");
+            Assert.True(bResOn.CombinedBlockinessRatio <= bResOff.CombinedBlockinessRatio + 0.02,
+                $"Expected Phase 7 YCoCgResidual blockiness ({bResOn.CombinedBlockinessRatio:F3}) <= OFF ({bResOff.CombinedBlockinessRatio:F3})");
+            Assert.True(qResOn.PsnrRgbDb >= 34.0, $"Expected Phase 7 YCoCgResidual PSNR >= 34 dB, got {qResOn.PsnrRgbDb:F2}");
+
+            // 3. Shader generator emits TZ_ANTI_MOSAIC and _TZ_AntiMosaicStrength cleanly
+            GeneratedBlobShaderInfo genOn = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p7am_on_test",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                EnableAntiMosaic = true,
+                AntiMosaicStrength = 0.85f,
+                MainAdaptiveVqBc1 = avqOn
+            });
+            GeneratedBlobShaderInfo genOff = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p7am_off_test",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                EnableAntiMosaic = false,
+                AntiMosaicStrength = 0f,
+                MainAdaptiveVqBc1 = avqOff
+            });
+            Assert.Contains("#define TZ_ANTI_MOSAIC 1", genOn.ShaderSource);
+            Assert.Contains("_TZ_AntiMosaicStrength", genOn.ShaderSource);
+            Assert.Contains("0.850", genOn.ShaderSource);
+            Assert.Contains("#define TZ_ANTI_MOSAIC 0", genOff.ShaderSource);
+        }
     }
 }
