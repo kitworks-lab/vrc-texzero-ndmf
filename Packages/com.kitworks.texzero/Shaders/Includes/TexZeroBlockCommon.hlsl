@@ -1753,9 +1753,298 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
     #endif
     return col;
 }
+#elif defined(TZ_MAIN_MODE_EDGE_SPLIT_SMOOTH) || defined(TZ_MAIN_MODE_TILED_2DGS) || defined(TZ_MAIN_MODE_DIFFUSION_CURVES)
+//--------------------------------------------------------------------------------------------------
+// Phase 8 Shared 24-bit RGB888 Smooth Continuous Base Reader (Single [loop] -> zero FXC explosion!)
+//--------------------------------------------------------------------------------------------------
+float3 TexZeroFetchP8BaseRgb888(int x, int y)
+{
+    uint wx = (uint)clamp(x, 0, TZ_P8_BASE_W - 1);
+    uint wy = (uint)clamp(y, 0, TZ_P8_BASE_H - 1);
+    uint byteOff = (wy * (uint)TZ_P8_BASE_W + wx) * 3u;
+    uint wIdx = (uint)TZ_P8_BASE_WORD_OFF + (byteOff >> 2u);
+    uint bShift = (byteOff & 3u) * 8u;
+    uint w0 = TexZeroBlobReadUint(wIdx);
+    uint packed;
+    if (bShift <= 8u)
+    {
+        packed = w0 >> bShift;
+    }
+    else
+    {
+        uint w1 = TexZeroBlobReadUint(wIdx + 1u);
+        packed = (w0 >> bShift) | (w1 << (32u - bShift));
+    }
+    return float3(
+        (float)(packed & 0xFFu) * (1.0 / 255.0),
+        (float)((packed >> 8u) & 0xFFu) * (1.0 / 255.0),
+        (float)((packed >> 16u) & 0xFFu) * (1.0 / 255.0));
+}
+
+float3 TexZeroSampleP8BaseRgb888Bilinear(float2 ruv)
+{
+    ruv = saturate(ruv);
+    float fx = ruv.x * (float)TZ_P8_BASE_W - 0.5;
+    float fy = ruv.y * (float)TZ_P8_BASE_H - 0.5;
+    int x0 = (int)floor(fx);
+    int y0 = (int)floor(fy);
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    float3 c00 = 0.0, c10 = 0.0, c01 = 0.0, c11 = 0.0;
+    [loop] for (uint bi = 0u; bi < 4u; bi++)
+    {
+        int sx = x0 + (int)(bi & 1u);
+        int sy = y0 + (int)(bi >> 1u);
+        float3 sc = TexZeroFetchP8BaseRgb888(sx, sy);
+        if (bi == 0u) c00 = sc;
+        else if (bi == 1u) c10 = sc;
+        else if (bi == 2u) c01 = sc;
+        else c11 = sc;
+    }
+    return lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
+}
+
+#if defined(TZ_MAIN_MODE_EDGE_SPLIT_SMOOTH)
+//--------------------------------------------------------------------------------------------------
+// Phase 8 Method 1-b: EdgeSplitSmoothBaked (Continuous RGB888 Base + 32x32 Sharp Vector Contours)
+//--------------------------------------------------------------------------------------------------
+float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
+{
+    float2 ruv = TexZeroRemapMainUv(uv);
+    TexZeroRemapDerivatives(duvdx, duvdy);
+    float3 rgb = TexZeroSampleP8BaseRgb888Bilinear(ruv);
+
+    #if !defined(LIL_PASS_SHADOWCASTER) && defined(TZ_ES_HAS_DATA)
+    {
+        uint tx = (uint)clamp((int)floor(ruv.x * 32.0), 0, 31);
+        uint ty = (uint)clamp((int)floor(ruv.y * 32.0), 0, 31);
+        uint tIdx = ty * 32u + tx;
+        uint hw = TexZeroBlobReadUint((uint)TZ_ES_HDR_WORD_OFF + (tIdx >> 1u));
+        uint hdr16 = ((tIdx & 1u) == 0u) ? (hw & 0xFFFFu) : (hw >> 16u);
+        uint segCount = hdr16 >> 13u;
+        uint firstSeg = hdr16 & 0x1FFFu;
+
+        if (segCount > 0u)
+        {
+            float2 localUv = saturate(ruv * 32.0 - float2((float)tx, (float)ty));
+            float radius = TZ_ES_BAND_RADIUS;
+            float bestDist = radius;
+            float bestSd = 0.0;
+            float bestUAlong = 0.0;
+            uint bestColWord = 0u;
+            bool found = false;
+
+            [loop] for (uint i = 0u; i < segCount; i++)
+            {
+                uint2 seg = TexZeroBlobReadBc1Block(TZ_ES_SEG_U4_OFF, firstSeg + i);
+                float2 p0 = float2(
+                    (float)(seg.x & 0xFFu) * (1.5 / 255.0) - 0.25,
+                    (float)((seg.x >> 8u) & 0xFFu) * (1.5 / 255.0) - 0.25);
+                float2 p1 = float2(
+                    (float)((seg.x >> 16u) & 0xFFu) * (1.5 / 255.0) - 0.25,
+                    (float)((seg.x >> 24u) & 0xFFu) * (1.5 / 255.0) - 0.25);
+                float2 e = p1 - p0;
+                float len2 = dot(e, e);
+                if (len2 > 1e-6)
+                {
+                    float2 p = localUv - p0;
+                    float t = saturate(dot(p, e) / len2);
+                    float2 diff = p - e * t;
+                    float d2 = dot(diff, diff);
+                    if (d2 < bestDist * bestDist)
+                    {
+                        float d = sqrt(d2);
+                        float invLen = rsqrt(len2);
+                        bestDist = d;
+                        bestSd = (p.y * e.x - p.x * e.y) * invLen;
+                        bestUAlong = dot(diff, e) * invLen;
+                        bestColWord = seg.y;
+                        found = true;
+                    }
+                }
+            }
+
+            if (found)
+            {
+                float fwTile = max(length(duvdx), length(duvdy)) * 32.0;
+                float aa = max(fwTile * 0.85, 0.012) + abs(bestUAlong) * 0.75;
+                float sideMix = smoothstep(-aa, aa, bestSd);
+                float3 leftCol = TexZeroUnpackRgb565(bestColWord & 0xFFFFu);
+                float3 rightCol = TexZeroUnpackRgb565(bestColWord >> 16u);
+                float3 edgeCol = lerp(rightCol, leftCol, sideMix);
+                float f = saturate(1.0 - bestDist / radius);
+                float falloff = f * f * (3.0 - 2.0 * f);
+                rgb = lerp(rgb, edgeCol, falloff);
+            }
+        }
+    }
+    #endif
+
+    float alpha = 1.0;
+    #if defined(TZ_MAIN_HAS_SMOOTH_ALPHA)
+        alpha = TexZeroSampleMask4BitBilinear(TZ_MAIN_ALPHA_WORD_OFF, TZ_MAIN_ALPHA_W, TZ_MAIN_ALPHA_H, ruv);
+    #endif
+    float4 col = float4(saturate(rgb), alpha);
+    #if !defined(UNITY_COLORSPACE_GAMMA)
+        col.rgb = lilSRGBToLinear(col.rgb);
+    #endif
+    return col;
+}
+#elif defined(TZ_MAIN_MODE_TILED_2DGS)
+//--------------------------------------------------------------------------------------------------
+// Phase 8 Method 2-b: TiledGaussian2DBaked (Continuous RGB888 Base + 24x24 Seamless 2x2 Anisotropic 2DGS)
+//--------------------------------------------------------------------------------------------------
+float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
+{
+    float2 ruv = TexZeroRemapMainUv(uv);
+    float3 rgb = TexZeroSampleP8BaseRgb888Bilinear(ruv);
+
+    #if !defined(LIL_PASS_SHADOWCASTER) && defined(TZ_TGS_HAS_DATA)
+    {
+        float2 gPos = ruv * 24.0;
+        int tx = clamp((int)floor(gPos.x), 0, 23);
+        int ty = clamp((int)floor(gPos.y), 0, 23);
+        float2 fLocal = gPos - float2((float)tx, (float)ty);
+        int stepX = (fLocal.x < 0.5) ? -1 : 1;
+        int stepY = (fLocal.y < 0.5) ? -1 : 1;
+
+        [loop] for (uint nb = 0u; nb < 4u; nb++)
+        {
+            int ntx = tx + (((nb & 1u) == 0u) ? 0 : stepX);
+            int nty = ty + (((nb >> 1u) == 0u) ? 0 : stepY);
+            if (ntx >= 0 && ntx < 24 && nty >= 0 && nty < 24)
+            {
+                uint hdr = TexZeroBlobReadUint((uint)TZ_TGS_HDR_WORD_OFF + (uint)nty * 24u + (uint)ntx);
+                uint gCount = hdr >> 24u;
+                uint firstIdx = hdr & 0x00FFFFFFu;
+
+                [loop] for (uint k = 0u; k < gCount; k++)
+                {
+                    uint2 g = TexZeroBlobReadBc1Block(TZ_TGS_DATA_U4_OFF, firstIdx + k);
+                    float2 gCenter = float2(
+                        (float)ntx + (float)(g.x & 63u) * (1.0 / 63.0),
+                        (float)nty + (float)((g.x >> 6u) & 63u) * (1.0 / 63.0));
+                    float2 d = gPos - gCenter;
+                    float r2 = dot(d, d);
+                    if (r2 < 0.25)
+                    {
+                        float th = (float)((g.x >> 12u) & 63u) * (3.14159265 / 64.0);
+                        float sn, cs;
+                        sincos(th, sn, cs);
+                        float uSx = (float)((g.x >> 18u) & 127u) * (1.0 / 127.0);
+                        float uSy = (float)((g.x >> 25u) & 127u) * (1.0 / 127.0);
+                        float invSx = 55.5556 * exp2(-3.643856 * uSx);
+                        float invSy = 55.5556 * exp2(-3.643856 * uSy);
+
+                        float xr = d.x * cs + d.y * sn;
+                        float yr = -d.x * sn + d.y * cs;
+                        float q = (xr * invSx) * (xr * invSx) + (yr * invSy) * (yr * invSy);
+                        float win = 1.0 - r2 * 4.0;
+                        float w = exp(-0.5 * q) * (win * win);
+
+                        float3 amp = float3(
+                            ((float)(g.y & 0x7FFu) - 1023.0) * (1.5 / 1023.0),
+                            ((float)((g.y >> 11u) & 0x7FFu) - 1023.0) * (1.5 / 1023.0),
+                            ((float)((g.y >> 22u) & 0x3FFu) - 511.0) * (1.5 / 511.0));
+                        rgb += amp * w;
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    float alpha = 1.0;
+    #if defined(TZ_MAIN_HAS_SMOOTH_ALPHA)
+        alpha = TexZeroSampleMask4BitBilinear(TZ_MAIN_ALPHA_WORD_OFF, TZ_MAIN_ALPHA_W, TZ_MAIN_ALPHA_H, ruv);
+    #endif
+    float4 col = float4(saturate(rgb), alpha);
+    #if !defined(UNITY_COLORSPACE_GAMMA)
+        col.rgb = lilSRGBToLinear(col.rgb);
+    #endif
+    return col;
+}
+#elif defined(TZ_MAIN_MODE_DIFFUSION_CURVES)
+//--------------------------------------------------------------------------------------------------
+// Phase 8 Method 3-b: DiffusionCurvesBaked (Real-Time GPU Harmonic Diffusion Curves + RGB888 Guide)
+//--------------------------------------------------------------------------------------------------
+float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
+{
+    float2 ruv = TexZeroRemapMainUv(uv);
+    TexZeroRemapDerivatives(duvdx, duvdy);
+    float3 guideRgb = TexZeroSampleP8BaseRgb888Bilinear(ruv);
+    float3 rgb = guideRgb;
+
+    #if !defined(LIL_PASS_SHADOWCASTER) && defined(TZ_DC_HAS_DATA)
+    {
+        uint tx = (uint)clamp((int)floor(ruv.x * 24.0), 0, 23);
+        uint ty = (uint)clamp((int)floor(ruv.y * 24.0), 0, 23);
+        uint hdr = TexZeroBlobReadUint((uint)TZ_DC_HDR_WORD_OFF + ty * 24u + tx);
+        uint curveCount = hdr >> 24u;
+        uint firstIdx = hdr & 0x00FFFFFFu;
+
+        if (curveCount > 0u)
+        {
+            float2 localUv = saturate(ruv * 24.0 - float2((float)tx, (float)ty));
+            float fwTile = max(length(duvdx), length(duvdy)) * 24.0;
+            float3 sumRgb = guideRgb * 3.2;
+            float sumW = 3.2;
+
+            [loop] for (uint i = 0u; i < curveCount; i++)
+            {
+                uint2 seg = TexZeroBlobReadBc1Block(TZ_DC_CURVE_U4_OFF, firstIdx + i);
+                float2 p0 = float2(
+                    (float)(seg.x & 0xFFu) * (3.0 / 255.0) - 1.0,
+                    (float)((seg.x >> 8u) & 0xFFu) * (3.0 / 255.0) - 1.0);
+                float2 p1 = float2(
+                    (float)((seg.x >> 16u) & 0xFFu) * (3.0 / 255.0) - 1.0,
+                    (float)((seg.x >> 24u) & 0xFFu) * (3.0 / 255.0) - 1.0);
+                float2 e = p1 - p0;
+                float len2 = dot(e, e);
+                if (len2 > 1e-6)
+                {
+                    float2 p = localUv - p0;
+                    float t = saturate(dot(p, e) / len2);
+                    float2 diff = p - e * t;
+                    float d2 = dot(diff, diff);
+                    if (d2 < 1.0)
+                    {
+                        float len = sqrt(len2);
+                        float invLen = rsqrt(len2);
+                        float sd = (p.y * e.x - p.x * e.y) * invLen;
+                        float uAlong = dot(diff, e) * invLen;
+                        float aa = max(fwTile * 0.85, 0.010) + abs(uAlong) * 0.75;
+                        float sideMix = smoothstep(-aa, aa, sd);
+                        float3 leftCol = TexZeroUnpackRgb565(seg.y & 0xFFFFu);
+                        float3 rightCol = TexZeroUnpackRgb565(seg.y >> 16u);
+                        float3 sideCol = lerp(rightCol, leftCol, sideMix);
+                        float win = 1.0 - d2;
+                        float w = (min(len, 1.5) * win * win) / (d2 + 0.0005);
+                        sumRgb += sideCol * w;
+                        sumW += w;
+                    }
+                }
+            }
+
+            rgb = sumRgb / max(sumW, 1e-6);
+        }
+    }
+    #endif
+
+    float alpha = 1.0;
+    #if defined(TZ_MAIN_HAS_SMOOTH_ALPHA)
+        alpha = TexZeroSampleMask4BitBilinear(TZ_MAIN_ALPHA_WORD_OFF, TZ_MAIN_ALPHA_W, TZ_MAIN_ALPHA_H, ruv);
+    #endif
+    float4 col = float4(saturate(rgb), alpha);
+    #if !defined(UNITY_COLORSPACE_GAMMA)
+        col.rgb = lilSRGBToLinear(col.rgb);
+    #endif
+    return col;
+}
+#endif
 #endif
 
-#if defined(TZ_MAIN_MODE_BC1) || defined(TZ_MAIN_MODE_VQBC1) || defined(TZ_MAIN_MODE_ADAPTIVE_VQBC1) || defined(TZ_MAIN_MODE_YCOCG_RESIDUAL) || defined(TZ_MAIN_MODE_ADAPTIVE_DCT) || defined(TZ_MAIN_MODE_PALETTE) || defined(TZ_MAIN_MODE_DCT128) || defined(TZ_MAIN_MODE_DCT64)
+#if defined(TZ_MAIN_MODE_BC1) || defined(TZ_MAIN_MODE_VQBC1) || defined(TZ_MAIN_MODE_ADAPTIVE_VQBC1) || defined(TZ_MAIN_MODE_YCOCG_RESIDUAL) || defined(TZ_MAIN_MODE_ADAPTIVE_DCT) || defined(TZ_MAIN_MODE_PALETTE) || defined(TZ_MAIN_MODE_DCT128) || defined(TZ_MAIN_MODE_DCT64) || defined(TZ_MAIN_MODE_EDGE_SPLIT_SMOOTH) || defined(TZ_MAIN_MODE_TILED_2DGS) || defined(TZ_MAIN_MODE_DIFFUSION_CURVES)
     #if defined(TZ_USE_REPACKED_UV) && !defined(TZ_REPACKED_ON_UV0)
         #define TZ_MAIN_UV fd.uv3
     #else
@@ -1775,14 +2064,16 @@ float4 TexZeroEvaluateMainBlob(float2 uv, float2 duvdx, float2 duvdy)
         LIL_APPLY_MAIN_TONECORRECTION \
         fd.col *= _Color;
 
-    // Phase 6: Compile-time TZ_OUTLINE_USES_MAIN eliminates runtime branch & unused blob references in Outline passes!
+    // Phase 6/8: Compile-time TZ_OUTLINE_USES_MAIN eliminates unused blob refs in Outline passes;
+    // keep _OutlineTex live in DX11 reflection via dead-value guard so lilToon's sampler_OutlineTex stays valid in TransparentOutline!
     #if TZ_OUTLINE_USES_MAIN
         #define OVERRIDE_OUTLINE_COLOR \
             { \
                 float2 tzUv = TZ_MAIN_UV; \
                 float2 tzDdx = ddx(tzUv); \
                 float2 tzDdy = ddy(tzUv); \
-                fd.col = TexZeroEvaluateMainBlob(tzUv, tzDdx, tzDdy); \
+                if (_TZ_PaletteFilter > 10.0) { LIL_GET_OUTLINE_TEX } \
+                else { fd.col = TexZeroEvaluateMainBlob(tzUv, tzDdx, tzDdy); } \
             } \
             LIL_APPLY_OUTLINE_TONECORRECTION \
             LIL_APPLY_OUTLINE_COLOR

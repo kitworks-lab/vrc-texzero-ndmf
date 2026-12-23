@@ -18,7 +18,12 @@ namespace KitWorks.TexZero.Core
         BlockDctShader = 9,
         AdaptiveVqBc1_1024 = 10,
         AdaptiveDct_1024 = 11,
-        YCoCgResidual1024 = 12
+        YCoCgResidual1024 = 12,
+        EdgeSplitSmoothFixed = 13,
+        EdgeSplitSmoothBaked = 14,
+        TiledGaussian2DBaked = 15,
+        DiffusionCurvesFixed = 16,
+        DiffusionCurvesBaked = 17
     }
 
     public enum TexZeroUvRepackChannelMode
@@ -102,6 +107,8 @@ namespace KitWorks.TexZero.Core
         public const int Parametric2DGS = 2;
         public const int TinyNeuralMLP = 3;
         public const int VertexColorBake = 4;
+        public const int EdgeSplitSmoothFixed = 5;
+        public const int DiffusionCurvesFixed = 6;
     }
 
     public readonly struct Float4
@@ -541,6 +548,16 @@ namespace KitWorks.TexZero.Core
         public int ResidualGainDictSize;
         public int SecondaryNormalBc5Resolution;
 
+        // Phase 8: Continuous & Vector (EdgeSplitSmooth, TiledGaussian2D, DiffusionCurves) settings
+        public int EdgeSplitBaseResolution;
+        public int EdgeSplitMaxSegmentsPerTile;
+        public int TiledGaussianBaseResolution;
+        public int TiledGaussianMaxCount;
+        public int TiledGaussianMaxPerTile;
+        public int DiffusionGuideResolution;
+        public int DiffusionMaxCurvesPerTile;
+        public int DiffusionFixedMaxCurves;
+
         public static TexZeroPresetSettings ForPreset(TexZeroQualityPreset preset)
         {
             switch (preset)
@@ -572,7 +589,15 @@ namespace KitWorks.TexZero.Core
                         ResidualBaseResolution = 64,
                         ResidualShapeDictSize = 128,
                         ResidualGainDictSize = 128,
-                        SecondaryNormalBc5Resolution = 128
+                        SecondaryNormalBc5Resolution = 128,
+                        EdgeSplitBaseResolution = 64,
+                        EdgeSplitMaxSegmentsPerTile = 4,
+                        TiledGaussianBaseResolution = 48,
+                        TiledGaussianMaxCount = 1800,
+                        TiledGaussianMaxPerTile = 10,
+                        DiffusionGuideResolution = 32,
+                        DiffusionMaxCurvesPerTile = 6,
+                        DiffusionFixedMaxCurves = 20
                     };
                 case TexZeroQualityPreset.High:
                     return new TexZeroPresetSettings
@@ -601,7 +626,15 @@ namespace KitWorks.TexZero.Core
                         ResidualBaseResolution = 96,
                         ResidualShapeDictSize = 128,
                         ResidualGainDictSize = 128,
-                        SecondaryNormalBc5Resolution = 192
+                        SecondaryNormalBc5Resolution = 192,
+                        EdgeSplitBaseResolution = 80,
+                        EdgeSplitMaxSegmentsPerTile = 6,
+                        TiledGaussianBaseResolution = 64,
+                        TiledGaussianMaxCount = 4200,
+                        TiledGaussianMaxPerTile = 16,
+                        DiffusionGuideResolution = 48,
+                        DiffusionMaxCurvesPerTile = 8,
+                        DiffusionFixedMaxCurves = 30
                     };
                 case TexZeroQualityPreset.Balanced:
                 default:
@@ -631,7 +664,15 @@ namespace KitWorks.TexZero.Core
                         ResidualBaseResolution = 80,
                         ResidualShapeDictSize = 128,
                         ResidualGainDictSize = 128,
-                        SecondaryNormalBc5Resolution = 160
+                        SecondaryNormalBc5Resolution = 160,
+                        EdgeSplitBaseResolution = 80,
+                        EdgeSplitMaxSegmentsPerTile = 6,
+                        TiledGaussianBaseResolution = 64,
+                        TiledGaussianMaxCount = 3000,
+                        TiledGaussianMaxPerTile = 16,
+                        DiffusionGuideResolution = 48,
+                        DiffusionMaxCurvesPerTile = 8,
+                        DiffusionFixedMaxCurves = 24
                     };
             }
         }

@@ -13,13 +13,13 @@ using Debug = UnityEngine.Debug;
 namespace KitWorks.TexZero.Tests
 {
     /// <summary>
-    /// Phase 6 Real Unity + lilToon + NDMF Procedural Benchmark (1024x1024 1:1 Native Basis).
-    /// Compares:
-    ///   Original 1024px | Tex2D 512px (341 KB) | VQ-BC1 512 (RGSS) |
-    ///   Phase 6 AdaptiveVqBc1_1024 (RGB888+D4+LBG+BlockShare: 1-smp / Bilinear / RGSS / EdgeAA) |
-    ///   Phase 6 YCoCgResidual1024 (2-Layer RGB888+D4 Shape-Gain: Bilinear / RGSS / EdgeAA) |
-    ///   AdaptiveDct_1024 (RGSS, RGB888 L0)
-    /// Writes comparison_sheet_phase6_gpu.png + benchmark_phase6_report.md.
+    /// Phase 8 Real Unity + lilToon + NDMF Procedural Benchmark (1024x1024 1:1 Native Basis).
+    /// Compares all 3 Continuous/Vector methods x No-Bake (1 KB Fixed) / Baked (60 KB SM 5.0):
+    ///   Original 1024px | Tex2D 512px (341 KB) |
+    ///   EdgeSplit (No-Bake) | EdgeSplit (Baked) |
+    ///   2DGS (No-Bake) | Tiled2DGS (Baked) |
+    ///   DiffCurve (No-Bake) | DiffCurve (Baked)
+    /// Writes comparison_sheet_phase8_gpu.png + benchmark_phase8_report.md.
     /// </summary>
     public static class TexZeroBenchmarkRunner
     {
@@ -38,6 +38,7 @@ namespace KitWorks.TexZero.Tests
             public string ColLabel;
             public string TableName;
             public bool IsTex2DBaseline;
+            public bool RequiresPreBake;
             public int BaselineTexRes;
             public TexZeroMode Mode;
             public TexZeroBlockFilter BlockFilter = TexZeroBlockFilter.Rgss4x;
@@ -63,22 +64,20 @@ namespace KitWorks.TexZero.Tests
             var specs = new[]
             {
                 new BenchModeSpec { ColLabel = "TEX2D 512", TableName = "Tex2D 512px (341 KB)", IsTex2DBaseline = true, BaselineTexRes = 512 },
-                new BenchModeSpec { ColLabel = "VQ512 RGSS", TableName = "VQ-BC1 512px (4x RGSS)", Mode = TexZeroMode.VqBc1Shader, BlockFilter = TexZeroBlockFilter.Rgss4x },
-                new BenchModeSpec { ColLabel = "AVQ6 1SMP", TableName = "Phase6 AdaptiveVqBc1_1024 (Point 1-smp)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.Point1Sample },
-                new BenchModeSpec { ColLabel = "AVQ6 BILIN", TableName = "Phase6 AdaptiveVqBc1_1024 (Bilinear 4-smp)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.Bilinear4Sample },
-                new BenchModeSpec { ColLabel = "AVQ6 RGSS", TableName = "Phase6 AdaptiveVqBc1_1024 (4x RGSS)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.Rgss4x },
-                new BenchModeSpec { ColLabel = "AVQ6 EDGE", TableName = "Phase6 AdaptiveVqBc1_1024 (EdgeAdaptiveAA)", Mode = TexZeroMode.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA },
-                new BenchModeSpec { ColLabel = "RES1K BILIN", TableName = "Phase6 YCoCgResidual1024 (Bilinear 4-smp)", Mode = TexZeroMode.YCoCgResidual1024, BlockFilter = TexZeroBlockFilter.Bilinear4Sample },
-                new BenchModeSpec { ColLabel = "RES1K EDGE", TableName = "Phase6 YCoCgResidual1024 (EdgeAdaptiveAA)", Mode = TexZeroMode.YCoCgResidual1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA },
-                new BenchModeSpec { ColLabel = "ADCT6 RGSS", TableName = "Phase6 AdaptiveDct_1024 (4x RGSS)", Mode = TexZeroMode.AdaptiveDct_1024, BlockFilter = TexZeroBlockFilter.Rgss4x }
+                new BenchModeSpec { ColLabel = "ES NO-BAKE", TableName = "EdgeSplit (No-Bake 1KB)", RequiresPreBake = false, Mode = TexZeroMode.EdgeSplitSmoothFixed },
+                new BenchModeSpec { ColLabel = "ES BAKED", TableName = "EdgeSplit (Baked 60KB)", RequiresPreBake = true, Mode = TexZeroMode.EdgeSplitSmoothBaked },
+                new BenchModeSpec { ColLabel = "2DGS NO-BAKE", TableName = "2DGS (No-Bake 1KB)", RequiresPreBake = false, Mode = TexZeroMode.Parametric2DGS },
+                new BenchModeSpec { ColLabel = "2DGS BAKED", TableName = "Tiled2DGS (Baked 60KB)", RequiresPreBake = true, Mode = TexZeroMode.TiledGaussian2DBaked },
+                new BenchModeSpec { ColLabel = "DC NO-BAKE", TableName = "DiffCurve (No-Bake 1KB)", RequiresPreBake = false, Mode = TexZeroMode.DiffusionCurvesFixed },
+                new BenchModeSpec { ColLabel = "DC BAKED", TableName = "DiffCurve (Baked 60KB)", RequiresPreBake = true, Mode = TexZeroMode.DiffusionCurvesBaked }
             };
 
             var sb = new StringBuilder();
-            sb.AppendLine("# TexZero NDMF Phase 6 Procedural Benchmark Report (1024x1024 1:1 Native Basis — YCoCgResidual1024, D4+RGB888+LBG AdaptiveVqBc1 & Block-Shared GPU Fetch)");
+            sb.AppendLine("# TexZero NDMF Phase 8 Procedural Benchmark Report (1024x1024 1:1 Native Basis — Continuous & Vector 3 Methods x No-Bake / Baked)");
             sb.AppendLine();
             sb.AppendLine($"- Unity Version: `{Application.unityVersion}` | Color Space: `{QualitySettings.activeColorSpace}` | GPU: `{SystemInfo.graphicsDeviceName}`");
-            sb.AppendLine($"- Native Evaluation Basis: **`{nativeRes}x{nativeRes}` (1:1 GPU Render & 1:1 PSNR/SSIM)** | Reference VRAM: **`{VramEstimator.BytesToKilobytes(origVramBytes):F0} KB` ({VramEstimator.BytesToMegabytes(origVramBytes):F2} MB, BC7 w/ MipMaps)**");
-            sb.AppendLine("- Comparison Sheet (4 Patterns + Real 4x GPU Zoom on `3. ANIME` & `4. LOGO`): `docs/benchmarks/comparison_sheet_phase6_gpu.png`");
+            sb.AppendLine($"- Native Evaluation Basis: **`{nativeRes}x{nativeRes}` (1:1 GPU Render & 1:1 PSNR/SSIM/Blockiness)** | Reference VRAM: **`{VramEstimator.BytesToKilobytes(origVramBytes):F0} KB` ({VramEstimator.BytesToMegabytes(origVramBytes):F2} MB, BC7 w/ MipMaps)**");
+            sb.AppendLine("- Comparison Sheet (4 Patterns + Real 4x GPU Zoom on `3. ANIME` & `4. LOGO`): `docs/benchmarks/comparison_sheet_phase8_gpu.png`");
             sb.AppendLine();
 
             sb.AppendLine("## 1. Fixed lilCustomShader Compilation Status");
@@ -112,17 +111,16 @@ namespace KitWorks.TexZero.Tests
             for (int c = 0; c < specs.Length; c++) colLabels[c + 1] = specs[c].ColLabel;
 
             Shader lilOpaque = Shader.Find("lilToon");
-            const string benchCacheDir = "Assets/TexZeroPhase6BenchCache";
-            var tempRoot = new GameObject("TexZeroPhase6BenchTemp");
+            const string benchCacheDir = "Assets/TexZeroPhase8BenchCache";
+            var tempRoot = new GameObject("TexZeroPhase8BenchTemp");
             var tempOpt = tempRoot.AddComponent<TexZeroAvatarOptimizer>();
             tempOpt.QualityPreset = TexZeroQualityPreset.Balanced;
             tempOpt.PreBakeOutputFolder = benchCacheDir;
 
-            sb.AppendLine("## 2. 1024x1024 1:1 Native GPU Evaluation");
-            sb.AppendLine("| Pattern | Mode | VRAM (KB) | Shader Blob (KB) | 1024px GPU PSNR (dB) | 1024px GPU SSIM | Avg GPU (ms) | Bake (ms) | Tile Breakdown | Shader Compile |");
-            sb.AppendLine("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |");
+            sb.AppendLine("## 2. 1024x1024 1:1 Native GPU Evaluation (All 6 Continuous/Vector Patterns vs Original & Tex2D 512px)");
+            sb.AppendLine("| Pattern | Mode | Pre-Bake | VRAM (KB) | Data / Blob (KB) | 1024px GPU PSNR (dB) | 1024px GPU SSIM | Blockiness (R4 / R8) | Avg GPU (ms) | C# Encode (ms) | Structure Summary | Shader Compile |");
+            sb.AppendLine("| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |");
 
-            var obliqueLines = new List<string>();
             var createdAssets = new List<UnityEngine.Object>();
 
             Vector2 animeZoomCenter = new Vector2(0.00f, 0.12f);
@@ -154,7 +152,7 @@ namespace KitWorks.TexZero.Tests
 
                     RgbaImage refZoomAnime = null;
                     RgbaImage refZoomLogo = null;
-                    RgbaImage refOblique = null;
+                    BlockinessMetrics refBlk = ImageMetrics.ComputeBlockiness(refGpu1024);
 
                     if (p == 2)
                     {
@@ -167,12 +165,10 @@ namespace KitWorks.TexZero.Tests
                         refZoomLogo = RenderMeshWithMaterialZoom(baseQuad, refMat, 256, logoZoomCenter, 0.125f);
                         gpuGrid[5, 0] = refZoomLogo;
                         gpuSubs[5, 0] = "1024PX 4X ZOOM";
-                        // High-res supersampled ground truth for oblique 58-degree aliasing stress test (2048px -> 512px)
-                        refOblique = RenderObliqueQuad(baseQuad, refMat, 1024).ResizeBilinear(384, 384);
                     }
 
                     sb.AppendLine(
-                        $"| {pLabel} | **Original (1024px)** | {VramEstimator.BytesToKilobytes(origVramBytes):F0} KB | 0.0 KB | Reference | Reference | {refGpuMs:F3} | — | Full 1024x1024 | PASS (0 err, 0 warn) |");
+                        $"| {pLabel} | **Original (1024px)** | No | {VramEstimator.BytesToKilobytes(origVramBytes):F0} KB | 0.0 KB | Reference | Reference | {refBlk.BlockinessRatio4:F3} / {refBlk.BlockinessRatio8:F3} | {refGpuMs:F3} | — | Full 1024x1024 | PASS (0 err, 0 warn) |");
 
                     for (int m = 0; m < specs.Length; m++)
                     {
@@ -214,8 +210,9 @@ namespace KitWorks.TexZero.Tests
                                 gpuSubs[5, colIdx] = $"{qz.PsnrRgbDb:F1}DB 512PX";
                             }
 
+                            BlockinessMetrics qBlk = ImageMetrics.ComputeBlockiness(refGpu1024, gpu1024);
                             sb.AppendLine(
-                                $"| {pLabel} | `{spec.TableName}` | {VramEstimator.BytesToKilobytes(baseVram):F0} KB | 0.0 KB | {qm.PsnrRgbDb:F2} | {qm.Ssim:F4} | {gpuMs:F3} | — | Uniform 512px | PASS (0 err, 0 warn) |");
+                                $"| {pLabel} | `{spec.TableName}` | No | {VramEstimator.BytesToKilobytes(baseVram):F0} KB | 0.0 KB | {qm.PsnrRgbDb:F2} | {qm.Ssim:F4} | {qBlk.BlockinessRatio4:F3} / {qBlk.BlockinessRatio8:F3} | {gpuMs:F3} | — | Uniform 512px | PASS (0 err, 0 warn) |");
                             continue;
                         }
 
@@ -245,29 +242,45 @@ namespace KitWorks.TexZero.Tests
                             BlockFilter = spec.BlockFilter
                         });
 
-                        var swBake = Stopwatch.StartNew();
-                        int cnt = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
-                        swBake.Stop();
-                        double bakeMs = swBake.Elapsed.TotalMilliseconds;
-                        tempOpt.BakedShaderCache = opt.BakedShaderCache;
-
-                        double blobKb = 0.0;
-                        string tileSummary = "—";
+                        TexZeroEncodingCache.Clear();
+                        double blobKb = spec.RequiresPreBake ? 0.0 : 1.0;
+                        double encodeMs = 0.0;
+                        string tileSummary = spec.RequiresPreBake ? "—" : "Fixed 64 vec4 (1 KB)";
                         Shader activeBakedShader = null;
-                        if (cnt > 0 && opt.BakedShaderCache != null && opt.BakedShaderCache.Entries.Count > 0)
+
+                        if (spec.RequiresPreBake)
                         {
-                            TexZeroBakedShaderEntry last = opt.BakedShaderCache.Entries[opt.BakedShaderCache.Entries.Count - 1];
-                            activeBakedShader = last.BakedShader;
-                            blobKb = last.TotalConstantBytes / 1024.0;
-                            if (!string.IsNullOrEmpty(last.TileStatsSummary))
-                                tileSummary = last.TileStatsSummary;
+                            var swBake = Stopwatch.StartNew();
+                            int cnt = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+                            swBake.Stop();
+                            encodeMs = swBake.Elapsed.TotalMilliseconds;
+                            tempOpt.BakedShaderCache = opt.BakedShaderCache;
+
+                            if (cnt > 0 && opt.BakedShaderCache != null && opt.BakedShaderCache.Entries.Count > 0)
+                            {
+                                TexZeroBakedShaderEntry last = opt.BakedShaderCache.Entries[opt.BakedShaderCache.Entries.Count - 1];
+                                activeBakedShader = last.BakedShader;
+                                blobKb = last.TotalConstantBytes / 1024.0;
+                                if (!string.IsNullOrEmpty(last.TileStatsSummary))
+                                    tileSummary = last.TileStatsSummary;
+                            }
                         }
 
+                        var swProc = Stopwatch.StartNew();
                         AvatarProcessor.ProcessAvatar(avatar);
+                        swProc.Stop();
+                        if (!spec.RequiresPreBake)
+                        {
+                            if (TexZeroPlugin.LastBuildReport != null && TexZeroPlugin.LastBuildReport.Entries.Count > 0)
+                                encodeMs = TexZeroPlugin.LastBuildReport.Entries[0].EncodeTimeMs;
+                            else
+                                encodeMs = swProc.Elapsed.TotalMilliseconds;
+                        }
 
                         RgbaImage gpu1024Mode = RenderMeshWithMaterial(mf.sharedMesh, mr.sharedMaterial, nativeRes);
                         double gpuMsMode = MeasureQuadGpuTimeMs(mf.sharedMesh, mr.sharedMaterial, nativeRes, warmup: 4, samples: 24);
                         QualityMetrics gpuQm = ImageMetrics.Compute(refGpu1024, gpu1024Mode);
+                        BlockinessMetrics gpuBlk = ImageMetrics.ComputeBlockiness(refGpu1024, gpu1024Mode);
 
                         gpuGrid[p, colIdx] = gpu1024Mode.ResizeBilinear(220, 220);
                         gpuSubs[p, colIdx] = $"{gpuQm.PsnrRgbDb:F1}DB {blobKb:F0}KB";
@@ -285,15 +298,6 @@ namespace KitWorks.TexZero.Tests
                             QualityMetrics qz = ImageMetrics.Compute(refZoomLogo, z);
                             gpuGrid[5, colIdx] = z;
                             gpuSubs[5, colIdx] = $"{qz.PsnrRgbDb:F1}DB {blobKb:F0}KB";
-
-                            // Oblique 58-degree + minified aliasing comparison for AdaptiveVqBc1_1024 across all 4 filters!
-                            if (spec.Mode == TexZeroMode.AdaptiveVqBc1_1024)
-                            {
-                                RgbaImage obl = RenderObliqueQuad(mf.sharedMesh, mr.sharedMaterial, 384);
-                                QualityMetrics qObl = ImageMetrics.Compute(refOblique, obl);
-                                obliqueLines.Add(
-                                    $"| `{spec.BlockFilter}` | {gpuQm.PsnrRgbDb:F2} dB / {gpuQm.Ssim:F4} | {qz.PsnrRgbDb:F2} dB / {qz.Ssim:F4} | **{qObl.PsnrRgbDb:F2} dB / {qObl.Ssim:F4}** | {gpuMsMode:F3} ms |");
-                            }
                         }
 
                         int shaderErrs = 0, shaderWarns = 0;
@@ -320,27 +324,22 @@ namespace KitWorks.TexZero.Tests
                             : $"FAIL ({shaderErrs} err, {shaderWarns} warn)";
 
                         sb.AppendLine(
-                            $"| {pLabel} | `{spec.TableName}` | **0 KB** (-100%) | {blobKb:F1} KB | {gpuQm.PsnrRgbDb:F2} | {gpuQm.Ssim:F4} | {gpuMsMode:F3} | {bakeMs:F1} | {tileSummary} | {compileStr} |");
+                            $"| {pLabel} | `{spec.TableName}` | {(spec.RequiresPreBake ? "Yes" : "No")} | **0 KB** (-100%) | {blobKb:F1} KB | {gpuQm.PsnrRgbDb:F2} | {gpuQm.Ssim:F4} | {gpuBlk.BlockinessRatio4:F3} / {gpuBlk.BlockinessRatio8:F3} | {gpuMsMode:F3} | {encodeMs:F1} | {tileSummary} | {compileStr} |");
 
                         UnityEngine.Object.DestroyImmediate(avatar);
                     }
                 }
 
                 sb.AppendLine();
-                sb.AppendLine("## 3. 4-Filter AA Comparison on `AdaptiveVqBc1_1024` (4. LOGO — 1:1 Native, 4x Closeup Zoom, and Oblique 58° Minification Aliasing)");
-                sb.AppendLine("| Filter Mode | 1:1 1024px PSNR / SSIM | 4x Closeup Zoom PSNR / SSIM | Oblique 58° Minified PSNR / SSIM (vs SSAA Ref) | Avg GPU (ms) |");
-                sb.AppendLine("| :--- | ---: | ---: | ---: | ---: |");
-                foreach (string line in obliqueLines) sb.AppendLine(line);
-                sb.AppendLine();
 
-                RgbaImage gpuSheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, gpuGrid, gpuSubs, cellSize: 196);
-                string gpuPngPath = Path.Combine(outputDir, "comparison_sheet_phase6_gpu.png");
+                RgbaImage gpuSheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, gpuGrid, gpuSubs, cellSize: 220);
+                string gpuPngPath = Path.Combine(outputDir, "comparison_sheet_phase8_gpu.png");
                 SimplePngWriter.SavePng(gpuPngPath, gpuSheet);
-                Debug.Log("[TexZero Phase 6 Benchmark] Saved GPU comparison sheet: " + gpuPngPath);
+                Debug.Log("[TexZero Phase 8 Benchmark] Saved GPU comparison sheet: " + gpuPngPath);
 
-                string reportPath = Path.Combine(outputDir, "benchmark_phase6_report.md");
+                string reportPath = Path.Combine(outputDir, "benchmark_phase8_report.md");
                 File.WriteAllText(reportPath, sb.ToString(), new UTF8Encoding(false));
-                Debug.Log("[TexZero Phase 6 Benchmark] Saved report: " + reportPath);
+                Debug.Log("[TexZero Phase 8 Benchmark] Saved report: " + reportPath);
             }
             finally
             {

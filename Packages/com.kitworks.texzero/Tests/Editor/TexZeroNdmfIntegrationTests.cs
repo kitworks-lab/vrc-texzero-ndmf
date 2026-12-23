@@ -1271,6 +1271,189 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
+        [Test]
+        public void Phase8_AllSixVectorContinuousPatterns_NdmfBuild_ZeroTex_Serialization_AndPreview_Pass()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Assert.IsNotNull(lilOpaque);
+            Assert.IsNotNull(lilOutline);
+
+            Texture2D texAnime = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(256), "P8Anime256");
+            Texture2D texLogo = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(256), "P8Logo256");
+            Texture2D texGrad = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(256), "P8Grad256");
+
+            Material mEsFix = CreateLilMaterial(lilOpaque, "P8_EdgeSplit_Fixed", texLogo);
+            Material mEsBake = CreateLilMaterial(lilOutline, "P8_EdgeSplit_Baked", texAnime);
+            Material m2dgsFix = CreateLilMaterial(lilOpaque, "P8_2DGS_Fixed", texGrad);
+            Material m2dgsBake = CreateLilMaterial(lilOutline, "P8_Tiled2DGS_Baked", texAnime);
+            Material mDcFix = CreateLilMaterial(lilOpaque, "P8_DiffCurve_Fixed", texLogo);
+            Material mDcBake = CreateLilMaterial(lilOutline, "P8_DiffCurve_Baked", texAnime);
+
+            Mesh quad = CreateUnityQuadMesh(4, "P8Quad");
+            var avatar = new GameObject("Phase8AllSixAvatar");
+            _createdObjects.Add(avatar);
+
+            MeshRenderer rEsFix = AddQuadChild(avatar, "PartEsFix", quad, mEsFix);
+            MeshRenderer rEsBake = AddQuadChild(avatar, "PartEsBake", quad, mEsBake);
+            MeshRenderer r2dgsFix = AddQuadChild(avatar, "Part2dgsFix", quad, m2dgsFix);
+            MeshRenderer r2dgsBake = AddQuadChild(avatar, "Part2dgsBake", quad, m2dgsBake);
+            MeshRenderer rDcFix = AddQuadChild(avatar, "PartDcFix", quad, mDcFix);
+            MeshRenderer rDcBake = AddQuadChild(avatar, "PartDcBake", quad, mDcBake);
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
+            opt.QualityPreset = TexZeroQualityPreset.Balanced;
+            opt.PreBakeOutputFolder = TempAssetDir + "/Phase8Cache";
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = mEsFix, MainTexMode = TexZeroMode.EdgeSplitSmoothFixed });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = mEsBake, MainTexMode = TexZeroMode.EdgeSplitSmoothBaked });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = m2dgsFix, MainTexMode = TexZeroMode.Parametric2DGS });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = m2dgsBake, MainTexMode = TexZeroMode.TiledGaussian2DBaked });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = mDcFix, MainTexMode = TexZeroMode.DiffusionCurvesFixed });
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = mDcBake, MainTexMode = TexZeroMode.DiffusionCurvesBaked });
+
+            // Only the 3 Baked patterns should generate pre-baked .shader assets!
+            int bakedCount = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(3, bakedCount, "Expected exactly 3 pre-baked shaders (EdgeSplitBaked, Tiled2DGSBaked, DiffCurveBaked).");
+            Assert.IsNotNull(opt.BakedShaderCache);
+            foreach (TexZeroBakedShaderEntry e in opt.BakedShaderCache.Entries)
+            {
+                Assert.IsNotNull(e.BakedShader);
+                AssertZeroShaderErrorsAndWarnings(e.BakedShader);
+            }
+
+            // Verify NDMF IRenderFilter Live Preview works across all 6 patterns without exceptions or leaks
+            var proxyGo = new GameObject("P8Proxy");
+            _createdObjects.Add(proxyGo);
+            proxyGo.AddComponent<MeshFilter>().sharedMesh = quad;
+            MeshRenderer proxyR = proxyGo.AddComponent<MeshRenderer>();
+            proxyR.sharedMaterial = mEsFix;
+            var filter = new TexZeroPreviewFilter();
+            var ctx = new ComputeContext("Phase8PreviewTest");
+            ImmutableList<RenderGroup> groups = filter.GetTargetGroups(ctx);
+            RenderGroup targetGroup = null;
+            foreach (RenderGroup g in groups)
+                if (g.Renderers.Contains(rEsFix)) { targetGroup = g; break; }
+            Assert.IsNotNull(targetGroup);
+            Task<IRenderFilterNode> prevTask = filter.Instantiate(targetGroup, new[] { ((Renderer)rEsFix, (Renderer)proxyR) }, ctx);
+            Assert.IsTrue(prevTask.IsCompletedSuccessfully);
+            Assert.AreEqual(TexZeroShaderModeId.EdgeSplitSmoothFixed, Mathf.RoundToInt(proxyR.sharedMaterial.GetFloat("_TZ_Mode")));
+            Assert.IsNull(proxyR.sharedMaterial.GetTexture("_MainTex"));
+            prevTask.Result.Dispose();
+
+            // Run full NDMF AvatarProcessor build
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            long finalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatar, out int finalTexCount);
+            Assert.AreEqual(0, finalTexCount, "All 6 Phase 8 patterns must reach 0 unique textures!");
+            Assert.AreEqual(0L, finalBytes, "All 6 Phase 8 patterns must reach 0.00 MB VRAM!");
+
+            Assert.AreEqual("TexZero/lilToon", rEsFix.sharedMaterial.shader.name);
+            Assert.AreEqual(TexZeroShaderModeId.EdgeSplitSmoothFixed, Mathf.RoundToInt(rEsFix.sharedMaterial.GetFloat("_TZ_Mode")));
+            Assert.AreEqual("TexZero/lilToon", r2dgsFix.sharedMaterial.shader.name);
+            Assert.AreEqual(TexZeroShaderModeId.Parametric2DGS, Mathf.RoundToInt(r2dgsFix.sharedMaterial.GetFloat("_TZ_Mode")));
+            Assert.AreEqual("TexZero/lilToon", rDcFix.sharedMaterial.shader.name);
+            Assert.AreEqual(TexZeroShaderModeId.DiffusionCurvesFixed, Mathf.RoundToInt(rDcFix.sharedMaterial.GetFloat("_TZ_Mode")));
+
+            Assert.IsTrue(rEsBake.sharedMaterial.shader.name.StartsWith("Hidden/TexZero/Baked_"));
+            Assert.IsTrue(r2dgsBake.sharedMaterial.shader.name.StartsWith("Hidden/TexZero/Baked_"));
+            Assert.IsTrue(rDcBake.sharedMaterial.shader.name.StartsWith("Hidden/TexZero/Baked_"));
+
+            // Verify serialization round-trip of Fixed modes (_TZ_P0.._TZ_P63)
+            if (!AssetDatabase.IsValidFolder(TempAssetDir)) AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+            Vector4[] snapEs = SnapshotBank(rEsFix.sharedMaterial);
+            Vector4[] snapDc = SnapshotBank(rDcFix.sharedMaterial);
+            AssetDatabase.CreateAsset(new Material(rEsFix.sharedMaterial), TempAssetDir + "/P8EsFixSer.mat");
+            AssetDatabase.CreateAsset(new Material(rDcFix.sharedMaterial), TempAssetDir + "/P8DcFixSer.mat");
+            AssetDatabase.SaveAssets();
+            AssertBankEqual(snapEs, AssetDatabase.LoadAssetAtPath<Material>(TempAssetDir + "/P8EsFixSer.mat"), "EdgeSplitSmoothFixed");
+            AssertBankEqual(snapDc, AssetDatabase.LoadAssetAtPath<Material>(TempAssetDir + "/P8DcFixSer.mat"), "DiffusionCurvesFixed");
+        }
+
+        [Test]
+        public void Phase8_AllThreeBakedModes_TransparentOutline_FxcCompileTimeGuard_ZeroWarn()
+        {
+            // Verify single-loop FXC compile speed (no FXC explosion!) on worst-case TransparentOutline for all 3 baked modes
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            RgbaImage normImg = ProceduralTextureFactory.CreateSmoothGradient(128);
+
+            EdgeSplitSmoothBakedResult es = EdgeSplitSmoothEncoder.EncodeBaked(anime, targetBaseRes: 80, maxConstantBytes: 44000);
+            TiledGaussian2DBakedResult tgs = TiledGaussian2DEncoder.EncodeBaked(anime, targetBaseRes: 64, maxTotalGaussians: 2400, maxPerTile: 12, maxConstantBytes: 44000);
+            DiffusionCurvesBakedResult dc = DiffusionCurvesEncoder.EncodeBaked(anime, targetGuideRes: 48, maxCurvesPerTile: 8, maxConstantBytes: 44000);
+            PackedNormalBc5Result bc5 = SecondarySlotEncoder.EncodeNormalBc5(normImg, targetResolution: 128, maxUint4Budget: 320);
+
+            var cases = new (string name, BakedShaderPayload payload)[]
+            {
+                ("p8_es_trans", new BakedShaderPayload
+                {
+                    CompositeKey = "p8_es_trans_guard",
+                    Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked,
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainEdgeSplitSmooth = es, BumpMapBc5 = bc5
+                }),
+                ("p8_tgs_trans", new BakedShaderPayload
+                {
+                    CompositeKey = "p8_tgs_trans_guard",
+                    Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.TiledGaussian2DBaked,
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainTiledGaussian2D = tgs, BumpMapBc5 = bc5
+                }),
+                ("p8_dc_trans", new BakedShaderPayload
+                {
+                    CompositeKey = "p8_dc_trans_guard",
+                    Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.DiffusionCurvesBaked,
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainDiffusionCurves = dc, BumpMapBc5 = bc5
+                })
+            };
+
+            if (!AssetDatabase.IsValidFolder(TempAssetDir))
+                AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+
+            string outDir = Path.Combine(Path.GetTempPath(), "TexZeroP8TransGuard_" + Guid.NewGuid().ToString("N"));
+            bool prevStrip = TexZeroShaderVariantStripper.Enabled;
+            bool prevLow = TexZeroShaderVariantStripper.StripLowPriorityAddVariants;
+            try
+            {
+                Directory.CreateDirectory(outDir);
+                TexZeroShaderVariantStripper.Enabled = true;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = true;
+
+                foreach (var c in cases)
+                {
+                    GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(c.payload);
+                    string shaderPath = $"{TempAssetDir}/{c.name}.shader";
+                    File.WriteAllText(shaderPath, gen.ShaderSource, new System.Text.UTF8Encoding(false));
+                    AssetDatabase.ImportAsset(shaderPath, ImportAssetOptions.ForceUpdate);
+                    Shader sh = AssetDatabase.LoadAssetAtPath<Shader>(shaderPath);
+                    Assert.IsNotNull(sh);
+                    AssertZeroShaderErrorsAndWarnings(sh);
+
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var builds = new[] { new AssetBundleBuild { assetBundleName = c.name, assetNames = new[] { shaderPath } } };
+                    BuildPipeline.BuildAssetBundles(outDir, builds, BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle, BuildTarget.StandaloneWindows64);
+                    sw.Stop();
+
+                    double sec = sw.Elapsed.TotalSeconds;
+                    long abBytes = File.Exists(Path.Combine(outDir, c.name)) ? new FileInfo(Path.Combine(outDir, c.name)).Length : 0L;
+                    Debug.Log($"[Phase8 FXC Guard] {c.name} TransparentOutline AB compiled in {sec:F2}s (AB LZ4={abBytes / 1024.0:F1} KB, Blob={gen.TotalBytes / 1024.0:F1} KB)");
+                    Assert.Less(sec, 120.0, $"Phase 8 {c.name} TransparentOutline compile exceeded 120s ({sec:F1}s)!");
+                }
+            }
+            finally
+            {
+                TexZeroShaderVariantStripper.Enabled = prevStrip;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = prevLow;
+                if (Directory.Exists(outDir)) { try { Directory.Delete(outDir, true); } catch { } }
+            }
+        }
+
         private Mesh CreateSharedVertexTwoSubmeshMesh(string name)
         {
             var mesh = new Mesh { name = name };

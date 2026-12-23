@@ -20,9 +20,11 @@ namespace KitWorks.TexZero.Editor
             switch (modeId)
             {
                 case TexZeroShaderModeId.SolidColor: modeLabel = "SolidColor (Texture-Free Constant)"; break;
-                case TexZeroShaderModeId.Parametric2DGS: modeLabel = $"Parametric2DGS ({Mathf.RoundToInt(material.GetFloat("_TZ_ParamCount"))} Gaussians)"; break;
+                case TexZeroShaderModeId.Parametric2DGS: modeLabel = $"Parametric2DGS (No-Bake 1KB, {Mathf.RoundToInt(material.GetFloat("_TZ_ParamCount"))} Gaussians)"; break;
                 case TexZeroShaderModeId.TinyNeuralMLP: modeLabel = "TinyNeuralMLP (8->12->8->4 SIREN, 62 vec4)"; break;
                 case TexZeroShaderModeId.VertexColorBake: modeLabel = "VertexColorBake (Mesh Vertex Color)"; break;
+                case TexZeroShaderModeId.EdgeSplitSmoothFixed: modeLabel = $"EdgeSplitSmoothFixed (No-Bake 1KB, 4x4 Base + {Mathf.RoundToInt(material.GetFloat("_TZ_ParamCount"))} Edges)"; break;
+                case TexZeroShaderModeId.DiffusionCurvesFixed: modeLabel = $"DiffusionCurvesFixed (No-Bake 1KB, {Mathf.RoundToInt(material.GetFloat("_TZ_ParamCount"))} Curves)"; break;
                 default: modeLabel = "KeepTexture (_MainTex)"; break;
             }
 

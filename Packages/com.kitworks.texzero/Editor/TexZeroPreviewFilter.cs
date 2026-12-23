@@ -236,6 +236,8 @@ namespace KitWorks.TexZero.Editor
               .Append(opt.StripUnusedShaderVariantsOnBuild).Append('|')
               .Append(opt.StripLowPriorityAddVariants).Append('|')
               .Append(opt.FastForwardAdd).Append('|')
+              .Append(opt.EnableAntiMosaic).Append('|')
+              .Append(Mathf.RoundToInt(opt.AntiMosaicStrength * 100f)).Append('|')
               .Append((int)opt.DefaultSecondaryMaskPolicy).Append('|')
               .Append((int)opt.DefaultEmissionPolicy).Append('|')
               .Append((int)opt.DefaultNormalPolicy).Append('|')

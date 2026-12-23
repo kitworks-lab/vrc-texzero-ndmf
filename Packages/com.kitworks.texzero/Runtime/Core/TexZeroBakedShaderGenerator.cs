@@ -14,7 +14,10 @@ namespace KitWorks.TexZero.Core
         BlockDct = 4,
         AdaptiveVqBc1_1024 = 5,
         AdaptiveDct_1024 = 6,
-        YCoCgResidual1024 = 7
+        YCoCgResidual1024 = 7,
+        EdgeSplitSmoothBaked = 8,
+        TiledGaussian2DBaked = 9,
+        DiffusionCurvesBaked = 10
     }
 
     [Flags]
@@ -81,6 +84,9 @@ namespace KitWorks.TexZero.Core
         public AdaptiveVqBc1Result MainAdaptiveVqBc1;
         public AdaptiveDctResult MainAdaptiveDct;
         public YCoCgResidualResult MainYCoCgResidual;
+        public EdgeSplitSmoothBakedResult MainEdgeSplitSmooth;
+        public TiledGaussian2DBakedResult MainTiledGaussian2D;
+        public DiffusionCurvesBakedResult MainDiffusionCurves;
 
         // Optional baked secondary payloads (all packed into the SAME single static const uint4 _TZ_Blob[])
         public PackedMask4BitResult AlphaMask;
@@ -341,6 +347,82 @@ namespace KitWorks.TexZero.Core
                 }
                 if (!payload.UseRepackedUv && adct.UvCrop.IsCropped) AppendUvCropDefine(defines, adct.UvCrop);
                 bakedSlots.Add("_MainTex(AdaptiveDCT-1024 L3=" + adct.Level3TileCount + "/1024 " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
+            }
+            else if (payload.MainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked && payload.MainEdgeSplitSmooth != null)
+            {
+                EdgeSplitSmoothBakedResult es = payload.MainEdgeSplitSmooth;
+                var (baseWordOff, _) = appendAligned(es.BaseRgbWords);
+                var (hdrWordOff, _) = appendAligned(es.TileHeaderWords);
+                var (_, segU4Off) = appendAligned(es.SegmentWords);
+
+                defines.AppendLine("        #define TZ_MAIN_MODE_EDGE_SPLIT_SMOOTH");
+                defines.AppendLine("        #define TZ_P8_BASE_WORD_OFF " + baseWordOff + "u");
+                defines.AppendLine("        #define TZ_P8_BASE_W " + es.BaseWidth);
+                defines.AppendLine("        #define TZ_P8_BASE_H " + es.BaseHeight);
+                defines.AppendLine("        #define TZ_ES_HDR_WORD_OFF " + hdrWordOff + "u");
+                defines.AppendLine("        #define TZ_ES_SEG_U4_OFF " + segU4Off + "u");
+                if (es.TotalSegmentEntries > 0) defines.AppendLine("        #define TZ_ES_HAS_DATA 1");
+                defines.AppendLine(string.Format(CultureInfo.InvariantCulture, "        #define TZ_ES_BAND_RADIUS {0:F4}", es.BandRadiusTile));
+                if (es.HasVaryingAlpha && es.AlphaWords != null)
+                {
+                    var (aWordOff, _) = appendAligned(es.AlphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + es.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + es.AlphaHeight + "u");
+                }
+                if (!payload.UseRepackedUv && es.UvCrop.IsCropped) AppendUvCropDefine(defines, es.UvCrop);
+                bakedSlots.Add("_MainTex(EdgeSplitSmooth Base=" + es.BaseWidth + "px Segs=" + es.TotalSegmentEntries + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
+            }
+            else if (payload.MainKind == BakedMainEncodingKind.TiledGaussian2DBaked && payload.MainTiledGaussian2D != null)
+            {
+                TiledGaussian2DBakedResult tgs = payload.MainTiledGaussian2D;
+                var (baseWordOff, _) = appendAligned(tgs.BaseRgbWords);
+                var (hdrWordOff, _) = appendAligned(tgs.TileHeaderWords);
+                var (_, gaussU4Off) = appendAligned(tgs.GaussianWords);
+
+                defines.AppendLine("        #define TZ_MAIN_MODE_TILED_2DGS");
+                defines.AppendLine("        #define TZ_P8_BASE_WORD_OFF " + baseWordOff + "u");
+                defines.AppendLine("        #define TZ_P8_BASE_W " + tgs.BaseWidth);
+                defines.AppendLine("        #define TZ_P8_BASE_H " + tgs.BaseHeight);
+                defines.AppendLine("        #define TZ_TGS_HDR_WORD_OFF " + hdrWordOff + "u");
+                defines.AppendLine("        #define TZ_TGS_DATA_U4_OFF " + gaussU4Off + "u");
+                if (tgs.TotalGaussians > 0) defines.AppendLine("        #define TZ_TGS_HAS_DATA 1");
+                if (tgs.HasVaryingAlpha && tgs.AlphaWords != null)
+                {
+                    var (aWordOff, _) = appendAligned(tgs.AlphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + tgs.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + tgs.AlphaHeight + "u");
+                }
+                if (!payload.UseRepackedUv && tgs.UvCrop.IsCropped) AppendUvCropDefine(defines, tgs.UvCrop);
+                bakedSlots.Add("_MainTex(Tiled2DGS Base=" + tgs.BaseWidth + "px N=" + tgs.TotalGaussians + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
+            }
+            else if (payload.MainKind == BakedMainEncodingKind.DiffusionCurvesBaked && payload.MainDiffusionCurves != null)
+            {
+                DiffusionCurvesBakedResult dc = payload.MainDiffusionCurves;
+                var (guideWordOff, _) = appendAligned(dc.GuideRgbWords);
+                var (hdrWordOff, _) = appendAligned(dc.TileHeaderWords);
+                var (_, curveU4Off) = appendAligned(dc.CurveWords);
+
+                defines.AppendLine("        #define TZ_MAIN_MODE_DIFFUSION_CURVES");
+                defines.AppendLine("        #define TZ_P8_BASE_WORD_OFF " + guideWordOff + "u");
+                defines.AppendLine("        #define TZ_P8_BASE_W " + dc.GuideWidth);
+                defines.AppendLine("        #define TZ_P8_BASE_H " + dc.GuideHeight);
+                defines.AppendLine("        #define TZ_DC_HDR_WORD_OFF " + hdrWordOff + "u");
+                defines.AppendLine("        #define TZ_DC_CURVE_U4_OFF " + curveU4Off + "u");
+                if (dc.TotalCurveEntries > 0) defines.AppendLine("        #define TZ_DC_HAS_DATA 1");
+                if (dc.HasVaryingAlpha && dc.AlphaWords != null)
+                {
+                    var (aWordOff, _) = appendAligned(dc.AlphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + dc.AlphaWidth + "u");
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + dc.AlphaHeight + "u");
+                }
+                if (!payload.UseRepackedUv && dc.UvCrop.IsCropped) AppendUvCropDefine(defines, dc.UvCrop);
+                bakedSlots.Add("_MainTex(DiffusionCurves Guide=" + dc.GuideWidth + "px Curves=" + dc.TotalCurveEntries + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
             }
 
             // 2. Pack Secondary Slots

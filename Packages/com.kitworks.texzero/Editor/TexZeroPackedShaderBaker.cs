@@ -159,7 +159,10 @@ namespace KitWorks.TexZero.Editor
                     : ((plan.MainUvCrop.IsCropped ||
                         plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
                         plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024 ||
-                        plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024) ? 1024 : 512);
+                        plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024 ||
+                        plan.BakedMainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked ||
+                        plan.BakedMainKind == BakedMainEncodingKind.TiledGaussian2DBaked ||
+                        plan.BakedMainKind == BakedMainEncodingKind.DiffusionCurvesBaked) ? 1024 : 512);
 
                 RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
                 if (mainImg == null) return null;
@@ -176,7 +179,10 @@ namespace KitWorks.TexZero.Editor
                 }
                 else if ((plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
                           plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024 ||
-                          plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024) &&
+                          plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024 ||
+                          plan.BakedMainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked ||
+                          plan.BakedMainKind == BakedMainEncodingKind.TiledGaussian2DBaked ||
+                          plan.BakedMainKind == BakedMainEncodingKind.DiffusionCurvesBaked) &&
                          users != null && users.Count > 0)
                 {
                     List<Float2> triUvs = TexZeroTextureReader.ExtractActiveSubmeshTriangleUvs(users);
@@ -305,6 +311,65 @@ namespace KitWorks.TexZero.Editor
                     gridH = pal.GridHeight;
                     palCount = pal.PaletteSize;
                     encKind = "PackedPalette";
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked)
+                {
+                    EdgeSplitSmoothBakedResult es = EdgeSplitSmoothEncoder.EncodeBaked(
+                        mainImg,
+                        preset.EdgeSplitBaseResolution,
+                        preset.EdgeSplitMaxSegmentsPerTile,
+                        mainBudgetU4 * 16,
+                        effectiveCrop,
+                        activeTileMask);
+                    payload.MainEdgeSplitSmooth = es;
+                    usedU4 += es.TotalUint4s;
+                    gridW = es.Width;
+                    gridH = es.Height;
+                    palCount = es.TotalSegmentEntries;
+                    activeTiles = es.ActiveTileCount;
+                    full1024Tiles = es.EdgeTileCount;
+                    solidTiles = es.SmoothOnlyTileCount;
+                    tileStatsSummary = es.BuildSummary();
+                    encKind = "EdgeSplitSmoothBaked";
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.TiledGaussian2DBaked)
+                {
+                    TiledGaussian2DBakedResult tgs = TiledGaussian2DEncoder.EncodeBaked(
+                        mainImg,
+                        preset.TiledGaussianBaseResolution,
+                        preset.TiledGaussianMaxCount,
+                        preset.TiledGaussianMaxPerTile,
+                        mainBudgetU4 * 16,
+                        effectiveCrop,
+                        activeTileMask);
+                    payload.MainTiledGaussian2D = tgs;
+                    usedU4 += tgs.TotalUint4s;
+                    gridW = tgs.Width;
+                    gridH = tgs.Height;
+                    palCount = tgs.TotalGaussians;
+                    activeTiles = tgs.ActiveTileCount;
+                    full1024Tiles = tgs.NonEmptyTileCount;
+                    tileStatsSummary = tgs.BuildSummary();
+                    encKind = "TiledGaussian2DBaked";
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.DiffusionCurvesBaked)
+                {
+                    DiffusionCurvesBakedResult dc = DiffusionCurvesEncoder.EncodeBaked(
+                        mainImg,
+                        preset.DiffusionGuideResolution,
+                        preset.DiffusionMaxCurvesPerTile,
+                        mainBudgetU4 * 16,
+                        effectiveCrop,
+                        activeTileMask);
+                    payload.MainDiffusionCurves = dc;
+                    usedU4 += dc.TotalUint4s;
+                    gridW = dc.Width;
+                    gridH = dc.Height;
+                    palCount = dc.TotalCurveEntries;
+                    activeTiles = dc.ActiveTileCount;
+                    full1024Tiles = dc.CurveTileCount;
+                    tileStatsSummary = dc.BuildSummary();
+                    encKind = "DiffusionCurvesBaked";
                 }
             }
 

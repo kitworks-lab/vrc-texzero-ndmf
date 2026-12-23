@@ -14,33 +14,43 @@ namespace KitWorks.TexZero.Editor
             TexZeroMode.Auto,
             TexZeroMode.KeepTexture,
             TexZeroMode.SolidColor,
+            TexZeroMode.EdgeSplitSmoothFixed,
+            TexZeroMode.EdgeSplitSmoothBaked,
             TexZeroMode.Parametric2DGS,
-            TexZeroMode.TinyNeuralMLP,
-            TexZeroMode.VertexColorBake,
-            TexZeroMode.PackedPaletteShader,
-            TexZeroMode.BlockBC1Shader,
-            TexZeroMode.VqBc1Shader,
-            TexZeroMode.BlockDctShader,
-            TexZeroMode.AdaptiveVqBc1_1024,
+            TexZeroMode.TiledGaussian2DBaked,
+            TexZeroMode.DiffusionCurvesFixed,
+            TexZeroMode.DiffusionCurvesBaked,
             TexZeroMode.YCoCgResidual1024,
-            TexZeroMode.AdaptiveDct_1024
+            TexZeroMode.AdaptiveVqBc1_1024,
+            TexZeroMode.AdaptiveDct_1024,
+            TexZeroMode.VqBc1Shader,
+            TexZeroMode.BlockBC1Shader,
+            TexZeroMode.BlockDctShader,
+            TexZeroMode.PackedPaletteShader,
+            TexZeroMode.TinyNeuralMLP,
+            TexZeroMode.VertexColorBake
         };
 
         private static readonly string[] AllModeLabels =
         {
             "Auto (自動最適)",
             "KeepTexture (元テクスチャ維持)",
-            "SolidColor (単色・0 KB)",
-            "Parametric2DGS (2Dガウス超軽量)",
-            "TinyNeuralMLP (小型ニューラル)",
-            "VertexColorBake (頂点カラー焼込)",
-            "PackedPaletteShader (パレット圧縮)",
-            "BlockBC1Shader (256px BC1)",
-            "VqBc1Shader (512px VQ-BC1)",
-            "BlockDctShader (GPU-JPEG 8x8 DCT)",
-            "AdaptiveVqBc1_1024 (適応1024px D4 VQ-BC1)",
-            "YCoCgResidual1024 (2階層 輝度残差 1024px)",
-            "AdaptiveDct_1024 (適応1024px GPU-JPEG)"
+            "SolidColor [事前ベイクなし・0KB]",
+            "①-a EdgeSplitSmooth [事前ベイクなし・1KB即時]",
+            "①-b EdgeSplitSmooth [事前ベイクあり・60KB高精細]",
+            "②-a Parametric2DGS [事前ベイクなし・1KB即時]",
+            "②-b TiledGaussian2D [事前ベイクあり・60KB高精細]",
+            "③-a DiffusionCurves [事前ベイクなし・1KB即時]",
+            "③-b DiffusionCurves [事前ベイクあり・60KB高精細]",
+            "YCoCgResidual1024 [事前ベイクあり・60KB]",
+            "AdaptiveVqBc1_1024 [事前ベイクあり・60KB]",
+            "AdaptiveDct_1024 [事前ベイクあり・60KB]",
+            "VqBc1Shader [事前ベイクあり・512px]",
+            "BlockBC1Shader [事前ベイクあり・256px]",
+            "BlockDctShader [事前ベイクあり・GPU-JPEG]",
+            "PackedPaletteShader [事前ベイクあり・パレット]",
+            "TinyNeuralMLP [事前ベイクなし・1KB]",
+            "VertexColorBake [事前ベイクなし・頂点カラー]"
         };
 
         private sealed class MaterialScanRow
@@ -79,7 +89,7 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 7 — Anti-Mosaic デブロッキング / 境界連続VQ / 滑らか残差 / UV0上書き", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 8 — 連続＆ベクター 3方式 × 事前ベイク あり/なし (全6パターン) + Anti-Mosaic", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
             EditorGUILayout.Space(4);
@@ -217,19 +227,24 @@ namespace KitWorks.TexZero.Editor
         private void DrawBulkModeSwitchToolbar(TexZeroAvatarOptimizer optimizer)
         {
             EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField("全対象を一括切替 (One-Click Bulk Mode / Filter / UV Repack Switch)", EditorStyles.miniBoldLabel);
+            EditorGUILayout.LabelField("全対象を一括切替 — 連続＆ベクター (上段: 事前ベイクなし 1KB即時 / 下段: 事前ベイクあり 60KB高精細)", EditorStyles.miniBoldLabel);
+
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("① EdgeSplit (ベイクなし 1KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.EdgeSplitSmoothFixed);
+            if (GUILayout.Button("② 2DGS (ベイクなし 1KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.Parametric2DGS);
+            if (GUILayout.Button("③ DiffCurve (ベイクなし 1KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.DiffusionCurvesFixed);
+            EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("① EdgeSplit (ベイクあり 60KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.EdgeSplitSmoothBaked);
+            if (GUILayout.Button("② Tiled2DGS (ベイクあり 60KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.TiledGaussian2DBaked);
+            if (GUILayout.Button("③ DiffCurve (ベイクあり 60KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.DiffusionCurvesBaked);
+            EditorGUILayout.EndHorizontal();
 
             EditorGUILayout.BeginHorizontal();
             if (GUILayout.Button("YCoCgResidual 1024", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.YCoCgResidual1024);
             if (GUILayout.Button("AdaptiveVQ 1024", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.AdaptiveVqBc1_1024);
-            if (GUILayout.Button("AdaptiveDCT 1024", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.AdaptiveDct_1024);
-            if (GUILayout.Button("VQ-BC1 512", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.VqBc1Shader);
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.BeginHorizontal();
             if (GUILayout.Button("Auto", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.Auto);
-            if (GUILayout.Button("BlockBC1", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.BlockBC1Shader);
-            if (GUILayout.Button("2DGS", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.Parametric2DGS);
             if (GUILayout.Button("KeepTexture", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.KeepTexture);
             EditorGUILayout.EndHorizontal();
 
@@ -513,7 +528,10 @@ namespace KitWorks.TexZero.Editor
                 effectiveMode == TexZeroMode.AdaptiveVqBc1_1024 ||
                 effectiveMode == TexZeroMode.YCoCgResidual1024 ||
                 effectiveMode == TexZeroMode.AdaptiveDct_1024 ||
-                effectiveMode == TexZeroMode.BlockDctShader;
+                effectiveMode == TexZeroMode.BlockDctShader ||
+                effectiveMode == TexZeroMode.EdgeSplitSmoothBaked ||
+                effectiveMode == TexZeroMode.TiledGaussian2DBaked ||
+                effectiveMode == TexZeroMode.DiffusionCurvesBaked;
 
             if (supportsBlockFilterAndRepack)
             {
@@ -583,6 +601,9 @@ namespace KitWorks.TexZero.Editor
                 case BakedMainEncodingKind.AdaptiveVqBc1_1024:
                 case BakedMainEncodingKind.YCoCgResidual1024:
                 case BakedMainEncodingKind.AdaptiveDct_1024:
+                case BakedMainEncodingKind.EdgeSplitSmoothBaked:
+                case BakedMainEncodingKind.TiledGaussian2DBaked:
+                case BakedMainEncodingKind.DiffusionCurvesBaked:
                     kb += Math.Min(60.0, preset.ShaderMaxConstantBytes / 1024.0);
                     break;
                 case BakedMainEncodingKind.PackedPalette:
@@ -607,10 +628,15 @@ namespace KitWorks.TexZero.Editor
             switch (mode)
             {
                 case TexZeroMode.KeepTexture: return "[元テクスチャ保持]";
-                case TexZeroMode.SolidColor: return "[単色・超軽量0KB]";
-                case TexZeroMode.Parametric2DGS: return "[滑らかグラデ・超軽量]";
-                case TexZeroMode.TinyNeuralMLP: return "[小型MLP・高ALU]";
-                case TexZeroMode.VertexColorBake: return "[頂点カラー・軽量]";
+                case TexZeroMode.SolidColor: return "[単色・事前ベイクなし 0KB]";
+                case TexZeroMode.EdgeSplitSmoothFixed: return "[①-a 事前ベイクなし 1KB・4x4連続+鋭輪郭16本]";
+                case TexZeroMode.EdgeSplitSmoothBaked: return "[①-b 事前ベイクあり 60KB・80px連続+32x32鋭輪郭ベクター]";
+                case TexZeroMode.Parametric2DGS: return "[②-a 事前ベイクなし 1KB・2Dガウス最大32個]";
+                case TexZeroMode.TiledGaussian2DBaked: return "[②-b 事前ベイクあり 60KB・64px連続+24x24異方性2DGS]";
+                case TexZeroMode.DiffusionCurvesFixed: return "[③-a 事前ベイクなし 1KB・拡散曲線最大30本]";
+                case TexZeroMode.DiffusionCurvesBaked: return "[③-b 事前ベイクあり 60KB・48px調和ガイド+24x24拡散曲線]";
+                case TexZeroMode.TinyNeuralMLP: return "[事前ベイクなし 1KB・小型MLP]";
+                case TexZeroMode.VertexColorBake: return "[事前ベイクなし・頂点カラー]";
                 case TexZeroMode.PackedPaletteShader: return "[ドット/パレット]";
                 case TexZeroMode.BlockBC1Shader: return "[256px標準ブロック]";
                 case TexZeroMode.VqBc1Shader: return "[512px高精細・衣装/髪]";
@@ -642,8 +668,12 @@ namespace KitWorks.TexZero.Editor
         {
             if (row.MainTex == null) return;
             TexZeroMode mode = plan != null ? plan.EffectiveMainMode : optimizer.DefaultMainTexMode;
-            int readSize = (mode == TexZeroMode.AdaptiveVqBc1_1024 || mode == TexZeroMode.AdaptiveDct_1024 || mode == TexZeroMode.YCoCgResidual1024) ? 512
-                         : (mode == TexZeroMode.VqBc1Shader || mode == TexZeroMode.BlockBC1Shader || mode == TexZeroMode.BlockDctShader) ? 256
+            int readSize = (mode == TexZeroMode.AdaptiveVqBc1_1024 || mode == TexZeroMode.AdaptiveDct_1024 ||
+                            mode == TexZeroMode.YCoCgResidual1024 || mode == TexZeroMode.EdgeSplitSmoothBaked ||
+                            mode == TexZeroMode.TiledGaussian2DBaked || mode == TexZeroMode.DiffusionCurvesBaked) ? 512
+                         : (mode == TexZeroMode.VqBc1Shader || mode == TexZeroMode.BlockBC1Shader ||
+                            mode == TexZeroMode.BlockDctShader || mode == TexZeroMode.EdgeSplitSmoothFixed ||
+                            mode == TexZeroMode.DiffusionCurvesFixed) ? 256
                          : 128;
             RgbaImage img = TexZeroTextureReader.ReadRgbaImage(row.MainTex, readSize);
             if (img == null) return;
@@ -666,6 +696,49 @@ namespace KitWorks.TexZero.Editor
                     Gaussian2DResult g = Gaussian2DEncoder.Encode(img, preset.GaussianCount, preset.GaussianRefineSteps);
                     decoded = Gaussian2DEncoder.Decode(g, img.Width, img.Height);
                     encodeMs = g.EncodeTimeMs;
+                    break;
+                }
+                case TexZeroMode.EdgeSplitSmoothFixed:
+                {
+                    EdgeSplitSmoothFixedResult es = EdgeSplitSmoothEncoder.EncodeFixed(img, EdgeSplitSmoothEncoder.FixedMaxSegments);
+                    decoded = EdgeSplitSmoothEncoder.DecodeFixed(es, img.Width, img.Height);
+                    encodeMs = es.EncodeTimeMs;
+                    extra = $" | Segs={es.SegmentCount}";
+                    break;
+                }
+                case TexZeroMode.EdgeSplitSmoothBaked:
+                {
+                    EdgeSplitSmoothBakedResult es = EdgeSplitSmoothEncoder.EncodeBaked(
+                        img, preset.EdgeSplitBaseResolution, preset.EdgeSplitMaxSegmentsPerTile, preset.ShaderMaxConstantBytes);
+                    decoded = EdgeSplitSmoothEncoder.DecodeBaked(es, img.Width, img.Height);
+                    encodeMs = es.EncodeTimeMs;
+                    extra = " | " + es.BuildSummary();
+                    break;
+                }
+                case TexZeroMode.TiledGaussian2DBaked:
+                {
+                    TiledGaussian2DBakedResult tgs = TiledGaussian2DEncoder.EncodeBaked(
+                        img, preset.TiledGaussianBaseResolution, preset.TiledGaussianMaxCount, preset.TiledGaussianMaxPerTile, preset.ShaderMaxConstantBytes);
+                    decoded = TiledGaussian2DEncoder.DecodeBaked(tgs, img.Width, img.Height);
+                    encodeMs = tgs.EncodeTimeMs;
+                    extra = " | " + tgs.BuildSummary();
+                    break;
+                }
+                case TexZeroMode.DiffusionCurvesFixed:
+                {
+                    DiffusionCurvesFixedResult dc = DiffusionCurvesEncoder.EncodeFixed(img, preset.DiffusionFixedMaxCurves);
+                    decoded = DiffusionCurvesEncoder.DecodeFixed(dc, img.Width, img.Height);
+                    encodeMs = dc.EncodeTimeMs;
+                    extra = $" | Curves={dc.CurveCount}";
+                    break;
+                }
+                case TexZeroMode.DiffusionCurvesBaked:
+                {
+                    DiffusionCurvesBakedResult dc = DiffusionCurvesEncoder.EncodeBaked(
+                        img, preset.DiffusionGuideResolution, preset.DiffusionMaxCurvesPerTile, preset.ShaderMaxConstantBytes);
+                    decoded = DiffusionCurvesEncoder.DecodeBaked(dc, img.Width, img.Height);
+                    encodeMs = dc.EncodeTimeMs;
+                    extra = " | " + dc.BuildSummary();
                     break;
                 }
                 case TexZeroMode.TinyNeuralMLP:

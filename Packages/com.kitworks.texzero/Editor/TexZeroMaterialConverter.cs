@@ -109,6 +109,8 @@ namespace KitWorks.TexZero.Editor
     {
         private static readonly Dictionary<string, Gaussian2DResult> GaussianCache = new Dictionary<string, Gaussian2DResult>();
         private static readonly Dictionary<string, SolidColorResult> SolidCache = new Dictionary<string, SolidColorResult>();
+        private static readonly Dictionary<string, EdgeSplitSmoothFixedResult> EdgeSplitFixedCache = new Dictionary<string, EdgeSplitSmoothFixedResult>();
+        private static readonly Dictionary<string, DiffusionCurvesFixedResult> DiffusionFixedCache = new Dictionary<string, DiffusionCurvesFixedResult>();
         private static readonly Dictionary<string, UvRepackLayout> RepackLayoutCache = new Dictionary<string, UvRepackLayout>();
 
         public static Gaussian2DResult GetOrEncodeGaussian2D(string hash, RgbaImage img, int count, int refineSteps)
@@ -117,6 +119,24 @@ namespace KitWorks.TexZero.Editor
             if (GaussianCache.TryGetValue(key, out Gaussian2DResult cached)) return cached;
             Gaussian2DResult res = Gaussian2DEncoder.Encode(img, count, refineSteps);
             GaussianCache[key] = res;
+            return res;
+        }
+
+        public static EdgeSplitSmoothFixedResult GetOrEncodeEdgeSplitFixed(string hash, RgbaImage img, int maxSegments)
+        {
+            string key = $"{hash}_{maxSegments}";
+            if (EdgeSplitFixedCache.TryGetValue(key, out EdgeSplitSmoothFixedResult cached)) return cached;
+            EdgeSplitSmoothFixedResult res = EdgeSplitSmoothEncoder.EncodeFixed(img, maxSegments);
+            EdgeSplitFixedCache[key] = res;
+            return res;
+        }
+
+        public static DiffusionCurvesFixedResult GetOrEncodeDiffusionFixed(string hash, RgbaImage img, int maxCurves)
+        {
+            string key = $"{hash}_{maxCurves}";
+            if (DiffusionFixedCache.TryGetValue(key, out DiffusionCurvesFixedResult cached)) return cached;
+            DiffusionCurvesFixedResult res = DiffusionCurvesEncoder.EncodeFixed(img, maxCurves);
+            DiffusionFixedCache[key] = res;
             return res;
         }
 
@@ -146,6 +166,8 @@ namespace KitWorks.TexZero.Editor
         {
             GaussianCache.Clear();
             SolidCache.Clear();
+            EdgeSplitFixedCache.Clear();
+            DiffusionFixedCache.Clear();
             RepackLayoutCache.Clear();
             TinyNeuralMlpEncoder.ClearCache();
         }
@@ -290,6 +312,9 @@ namespace KitWorks.TexZero.Editor
             else if (effectiveMain == TexZeroMode.AdaptiveVqBc1_1024) plan.BakedMainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024;
             else if (effectiveMain == TexZeroMode.AdaptiveDct_1024) plan.BakedMainKind = BakedMainEncodingKind.AdaptiveDct_1024;
             else if (effectiveMain == TexZeroMode.YCoCgResidual1024) plan.BakedMainKind = BakedMainEncodingKind.YCoCgResidual1024;
+            else if (effectiveMain == TexZeroMode.EdgeSplitSmoothBaked) plan.BakedMainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked;
+            else if (effectiveMain == TexZeroMode.TiledGaussian2DBaked) plan.BakedMainKind = BakedMainEncodingKind.TiledGaussian2DBaked;
+            else if (effectiveMain == TexZeroMode.DiffusionCurvesBaked) plan.BakedMainKind = BakedMainEncodingKind.DiffusionCurvesBaked;
             else plan.BakedMainKind = BakedMainEncodingKind.KeepTexture;
 
             if (filterPref == TexZeroPaletteFilterMode.Auto)
@@ -311,7 +336,10 @@ namespace KitWorks.TexZero.Editor
                 plan.BakedMainKind == BakedMainEncodingKind.BlockDct ||
                 plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
                 plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024 ||
-                plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024;
+                plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024 ||
+                plan.BakedMainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked ||
+                plan.BakedMainKind == BakedMainEncodingKind.TiledGaussian2DBaked ||
+                plan.BakedMainKind == BakedMainEncodingKind.DiffusionCurvesBaked;
 
             bool hasScrollRotate = srcMat.HasProperty("_MainTex_ScrollRotate") && srcMat.GetVector("_MainTex_ScrollRotate").sqrMagnitude > 1e-6f;
             Vector2 mainScale = srcMat.HasProperty("_MainTex") ? srcMat.GetTextureScale("_MainTex") : Vector2.one;
@@ -350,7 +378,10 @@ namespace KitWorks.TexZero.Editor
                 List<Float2> activeUvs = TexZeroTextureReader.ExtractActiveSubmeshUvs(users);
                 int targetRes = (plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
                                  plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024 ||
-                                 plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024)
+                                 plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024 ||
+                                 plan.BakedMainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked ||
+                                 plan.BakedMainKind == BakedMainEncodingKind.TiledGaussian2DBaked ||
+                                 plan.BakedMainKind == BakedMainEncodingKind.DiffusionCurvesBaked)
                     ? 1024
                     : (plan.BakedMainKind == BakedMainEncodingKind.VqBc1
                         ? preset.VqBc1Resolution
@@ -366,7 +397,9 @@ namespace KitWorks.TexZero.Editor
                 effectiveMain == TexZeroMode.SolidColor ||
                 effectiveMain == TexZeroMode.Parametric2DGS ||
                 effectiveMain == TexZeroMode.TinyNeuralMLP ||
-                effectiveMain == TexZeroMode.VertexColorBake;
+                effectiveMain == TexZeroMode.VertexColorBake ||
+                effectiveMain == TexZeroMode.EdgeSplitSmoothFixed ||
+                effectiveMain == TexZeroMode.DiffusionCurvesFixed;
 
             bool allowSecondaryBlobBake = !(plan.RespectGuard && plan.Guard != null && plan.Guard.HasMaterialSwap);
 
@@ -641,7 +674,9 @@ namespace KitWorks.TexZero.Editor
                     if (fb == TexZeroMode.PackedPaletteShader || fb == TexZeroMode.BlockBC1Shader ||
                         fb == TexZeroMode.VqBc1Shader || fb == TexZeroMode.BlockDctShader ||
                         fb == TexZeroMode.AdaptiveVqBc1_1024 || fb == TexZeroMode.AdaptiveDct_1024 ||
-                        fb == TexZeroMode.YCoCgResidual1024 || fb == TexZeroMode.Auto)
+                        fb == TexZeroMode.YCoCgResidual1024 || fb == TexZeroMode.EdgeSplitSmoothBaked ||
+                        fb == TexZeroMode.TiledGaussian2DBaked || fb == TexZeroMode.DiffusionCurvesBaked ||
+                        fb == TexZeroMode.Auto)
                     {
                         fb = TexZeroMode.Parametric2DGS;
                     }
@@ -792,6 +827,48 @@ namespace KitWorks.TexZero.Editor
                     entry.MeasuredPsnrDb = qm.PsnrRgbDb;
                     entry.MeasuredSsim = qm.Ssim;
                     entry.EncodeTimeMs = gs.EncodeTimeMs;
+                    break;
+                }
+
+                case TexZeroMode.EdgeSplitSmoothFixed:
+                {
+                    EdgeSplitSmoothFixedResult es = TexZeroEncodingCache.GetOrEncodeEdgeSplitFixed(
+                        hash, img, EdgeSplitSmoothEncoder.FixedMaxSegments);
+                    QualityMetrics qm = ImageMetrics.Compute(img, EdgeSplitSmoothEncoder.DecodeFixed(es, img.Width, img.Height));
+
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, plan.OutlineSharesMain);
+                    TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
+                    clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.EdgeSplitSmoothFixed);
+                    clonedMat.SetFloat("_TZ_Flags", baseFlags);
+                    clonedMat.SetFloat("_TZ_ParamCount", es.SegmentCount);
+                    WriteParameterBank(clonedMat, es.PackedVectors);
+                    PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
+
+                    entry.AppliedMode = TexZeroMode.EdgeSplitSmoothFixed;
+                    entry.MeasuredPsnrDb = qm.PsnrRgbDb;
+                    entry.MeasuredSsim = qm.Ssim;
+                    entry.EncodeTimeMs = es.EncodeTimeMs;
+                    break;
+                }
+
+                case TexZeroMode.DiffusionCurvesFixed:
+                {
+                    DiffusionCurvesFixedResult dc = TexZeroEncodingCache.GetOrEncodeDiffusionFixed(
+                        hash, img, preset.DiffusionFixedMaxCurves);
+                    QualityMetrics qm = ImageMetrics.Compute(img, DiffusionCurvesEncoder.DecodeFixed(dc, img.Width, img.Height));
+
+                    DetachMainTexAndDuplicates(clonedMat, mainTex, plan.OutlineSharesMain);
+                    TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
+                    clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.DiffusionCurvesFixed);
+                    clonedMat.SetFloat("_TZ_Flags", baseFlags);
+                    clonedMat.SetFloat("_TZ_ParamCount", dc.CurveCount);
+                    WriteParameterBank(clonedMat, dc.PackedVectors);
+                    PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
+
+                    entry.AppliedMode = TexZeroMode.DiffusionCurvesFixed;
+                    entry.MeasuredPsnrDb = qm.PsnrRgbDb;
+                    entry.MeasuredSsim = qm.Ssim;
+                    entry.EncodeTimeMs = dc.EncodeTimeMs;
                     break;
                 }
 
@@ -1417,7 +1494,7 @@ namespace KitWorks.TexZero.Editor
         private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroAvatarOptimizer optimizer)
         {
             var sb = new StringBuilder(256);
-            sb.Append("v7b|").Append((int)plan.BakedMainKind)
+            sb.Append("v8a|").Append((int)plan.BakedMainKind)
               .Append('|').Append(plan.MainTexHash ?? "none")
               .Append('|').Append((int)optimizer.QualityPreset)
               .Append('|').Append(plan.PaletteBilinear ? "B" : "N")

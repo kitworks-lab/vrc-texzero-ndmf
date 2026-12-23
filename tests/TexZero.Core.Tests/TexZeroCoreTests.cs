@@ -1267,5 +1267,153 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Contains("0.850", genOn.ShaderSource);
             Assert.Contains("#define TZ_ANTI_MOSAIC 0", genOff.ShaderSource);
         }
+
+        [Fact]
+        public void Phase8_EdgeSplitSmooth_FixedAndBaked_BudgetRoundTripDeterminismAndZeroMosaic()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            RgbaImage logo = ProceduralTextureFactory.CreateSharpLogoAndStripes(512);
+            RgbaImage grad = ProceduralTextureFactory.CreateSmoothGradient(512);
+
+            // 1. Fixed (1 KB = 64 vec4) determinism + roundtrip
+            EdgeSplitSmoothFixedResult fix1 = EdgeSplitSmoothEncoder.EncodeFixed(logo);
+            EdgeSplitSmoothFixedResult fix2 = EdgeSplitSmoothEncoder.EncodeFixed(logo);
+            Assert.Equal(EdgeSplitSmoothEncoder.ParameterBankSize, fix1.PackedVectors.Length);
+            Assert.InRange(fix1.SegmentCount, 1, EdgeSplitSmoothEncoder.FixedMaxSegments);
+            Assert.Equal(fix1.SegmentCount, fix2.SegmentCount);
+            for (int i = 0; i < fix1.PackedVectors.Length; i++)
+            {
+                Assert.Equal(fix1.PackedVectors[i].X, fix2.PackedVectors[i].X);
+                Assert.Equal(fix1.PackedVectors[i].Y, fix2.PackedVectors[i].Y);
+                Assert.Equal(fix1.PackedVectors[i].Z, fix2.PackedVectors[i].Z);
+                Assert.Equal(fix1.PackedVectors[i].W, fix2.PackedVectors[i].W);
+            }
+            RgbaImage fixDec = EdgeSplitSmoothEncoder.DecodeFixed(fix1, 256, 256);
+            QualityMetrics qFix = ImageMetrics.Compute(logo.ResizeBilinear(256, 256), fixDec);
+            _output.WriteLine($"[Phase8 EdgeSplit Fixed] Logo: Segs={fix1.SegmentCount}, PSNR={qFix.PsnrRgbDb:F2} dB, SSIM={qFix.Ssim:F4} ({fix1.EncodeTimeMs:F1} ms)");
+            Assert.True(qFix.PsnrRgbDb > 13.0, $"EdgeSplit Fixed PSNR unexpectedly low: {qFix.PsnrRgbDb:F2}");
+
+            // Smooth gradient should place 0 unnecessary edges in Baked mode and achieve >40 dB with R4~=1.0!
+            EdgeSplitSmoothBakedResult gradBaked = EdgeSplitSmoothEncoder.EncodeBaked(grad, targetBaseRes: 80);
+            Assert.True(gradBaked.TotalConstantBytes <= 61440);
+            RgbaImage gradDec = EdgeSplitSmoothEncoder.DecodeBaked(gradBaked, 512, 512);
+            QualityMetrics qGrad = ImageMetrics.Compute(grad, gradDec);
+            BlockinessMetrics bGrad = ImageMetrics.ComputeBlockiness(grad, gradDec);
+            _output.WriteLine($"[Phase8 EdgeSplit Baked] Grad: {gradBaked.BuildSummary()}, PSNR={qGrad.PsnrRgbDb:F2} dB, R4={bGrad.BlockinessRatio4:F3}");
+            Assert.True(qGrad.PsnrRgbDb > 36.0, $"Expected smooth gradient PSNR > 36 dB, got {qGrad.PsnrRgbDb:F2}");
+            Assert.True(bGrad.BlockinessRatio4 < 1.15, $"Expected near-zero blockiness on smooth gradient, got R4={bGrad.BlockinessRatio4:F3}");
+
+            // 2. Baked (<= 60 KB) determinism + budget + shader generation
+            EdgeSplitSmoothBakedResult baked1 = EdgeSplitSmoothEncoder.EncodeBaked(anime, targetBaseRes: 80, maxConstantBytes: 56000);
+            EdgeSplitSmoothBakedResult baked2 = EdgeSplitSmoothEncoder.EncodeBaked(anime, targetBaseRes: 80, maxConstantBytes: 56000);
+            Assert.True(baked1.TotalConstantBytes <= 56000, $"Exceeded budget: {baked1.TotalConstantBytes}");
+            Assert.Equal(baked1.BaseRgbWords, baked2.BaseRgbWords);
+            Assert.Equal(baked1.TileHeaderWords, baked2.TileHeaderWords);
+            Assert.Equal(baked1.SegmentWords, baked2.SegmentWords);
+            Assert.True(baked1.TotalSegmentEntries > 0);
+
+            RgbaImage bakedDec = EdgeSplitSmoothEncoder.DecodeBaked(baked1, 512, 512);
+            QualityMetrics qBaked = ImageMetrics.Compute(anime, bakedDec);
+            BlockinessMetrics bBaked = ImageMetrics.ComputeBlockiness(anime, bakedDec);
+            _output.WriteLine($"[Phase8 EdgeSplit Baked] Anime: {baked1.BuildSummary()}, Blob={baked1.TotalConstantBytes / 1024.0:F1} KB, PSNR={qBaked.PsnrRgbDb:F2} dB, SSIM={qBaked.Ssim:F4}, R4={bBaked.BlockinessRatio4:F3} ({baked1.EncodeTimeMs:F1} ms)");
+            Assert.True(qBaked.PsnrRgbDb > 23.0, $"EdgeSplit Baked Anime PSNR too low: {qBaked.PsnrRgbDb:F2}");
+
+            GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p8_es_test",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked,
+                MainEdgeSplitSmooth = baked1
+            });
+            Assert.True(gen.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_MAIN_MODE_EDGE_SPLIT_SMOOTH", gen.ShaderSource);
+        }
+
+        [Fact]
+        public void Phase8_TiledGaussian2D_Baked_BudgetRoundTripDeterminismAndSmoothness()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            RgbaImage grad = ProceduralTextureFactory.CreateSmoothGradient(512);
+
+            TiledGaussian2DBakedResult tgs1 = TiledGaussian2DEncoder.EncodeBaked(anime, targetBaseRes: 64, maxTotalGaussians: 2400, maxPerTile: 12, maxConstantBytes: 56000);
+            TiledGaussian2DBakedResult tgs2 = TiledGaussian2DEncoder.EncodeBaked(anime, targetBaseRes: 64, maxTotalGaussians: 2400, maxPerTile: 12, maxConstantBytes: 56000);
+            Assert.True(tgs1.TotalConstantBytes <= 56000, $"Exceeded budget: {tgs1.TotalConstantBytes}");
+            Assert.True(tgs1.TotalGaussians > 100);
+            Assert.Equal(tgs1.BaseRgbWords, tgs2.BaseRgbWords);
+            Assert.Equal(tgs1.TileHeaderWords, tgs2.TileHeaderWords);
+            Assert.Equal(tgs1.GaussianWords, tgs2.GaussianWords);
+
+            RgbaImage dec = TiledGaussian2DEncoder.DecodeBaked(tgs1, 512, 512);
+            QualityMetrics qm = ImageMetrics.Compute(anime, dec);
+            BlockinessMetrics bm = ImageMetrics.ComputeBlockiness(anime, dec);
+            _output.WriteLine($"[Phase8 Tiled2DGS Baked] Anime: {tgs1.BuildSummary()}, Blob={tgs1.TotalConstantBytes / 1024.0:F1} KB, PSNR={qm.PsnrRgbDb:F2} dB, SSIM={qm.Ssim:F4}, R4={bm.BlockinessRatio4:F3} ({tgs1.EncodeTimeMs:F1} ms)");
+            Assert.True(qm.PsnrRgbDb > 26.0, $"Tiled2DGS Baked Anime PSNR too low: {qm.PsnrRgbDb:F2}");
+
+            TiledGaussian2DBakedResult gradTgs = TiledGaussian2DEncoder.EncodeBaked(grad, targetBaseRes: 64, maxTotalGaussians: 1200);
+            RgbaImage gradDec = TiledGaussian2DEncoder.DecodeBaked(gradTgs, 512, 512);
+            BlockinessMetrics bGrad = ImageMetrics.ComputeBlockiness(grad, gradDec);
+            Assert.True(bGrad.BlockinessRatio4 < 1.15, $"Tiled2DGS smooth gradient should have zero blockiness, got R4={bGrad.BlockinessRatio4:F3}");
+
+            GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p8_tgs_test",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.TiledGaussian2DBaked,
+                MainTiledGaussian2D = tgs1
+            });
+            Assert.True(gen.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_MAIN_MODE_TILED_2DGS", gen.ShaderSource);
+        }
+
+        [Fact]
+        public void Phase8_DiffusionCurves_FixedAndBaked_BudgetRoundTripDeterminism()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            RgbaImage logo = ProceduralTextureFactory.CreateSharpLogoAndStripes(512);
+
+            // 1. Fixed (1 KB = 64 vec4)
+            DiffusionCurvesFixedResult fix1 = DiffusionCurvesEncoder.EncodeFixed(logo, maxCurves: 24);
+            DiffusionCurvesFixedResult fix2 = DiffusionCurvesEncoder.EncodeFixed(logo, maxCurves: 24);
+            Assert.Equal(DiffusionCurvesEncoder.ParameterBankSize, fix1.PackedVectors.Length);
+            Assert.InRange(fix1.CurveCount, 1, 24);
+            Assert.Equal(fix1.CurveCount, fix2.CurveCount);
+            for (int i = 0; i < fix1.PackedVectors.Length; i++)
+            {
+                Assert.Equal(fix1.PackedVectors[i].X, fix2.PackedVectors[i].X);
+                Assert.Equal(fix1.PackedVectors[i].Y, fix2.PackedVectors[i].Y);
+                Assert.Equal(fix1.PackedVectors[i].Z, fix2.PackedVectors[i].Z);
+                Assert.Equal(fix1.PackedVectors[i].W, fix2.PackedVectors[i].W);
+            }
+
+            RgbaImage fixDec = DiffusionCurvesEncoder.DecodeFixed(fix1, 256, 256);
+            QualityMetrics qFix = ImageMetrics.Compute(logo.ResizeBilinear(256, 256), fixDec);
+            _output.WriteLine($"[Phase8 Diffusion Fixed] Logo: Curves={fix1.CurveCount}, PSNR={qFix.PsnrRgbDb:F2} dB, SSIM={qFix.Ssim:F4} ({fix1.EncodeTimeMs:F1} ms)");
+            Assert.True(qFix.PsnrRgbDb > 12.0, $"Diffusion Fixed PSNR unexpectedly low: {qFix.PsnrRgbDb:F2}");
+
+            // 2. Baked (<= 60 KB)
+            DiffusionCurvesBakedResult baked1 = DiffusionCurvesEncoder.EncodeBaked(anime, targetGuideRes: 48, maxCurvesPerTile: 8, maxConstantBytes: 56000);
+            DiffusionCurvesBakedResult baked2 = DiffusionCurvesEncoder.EncodeBaked(anime, targetGuideRes: 48, maxCurvesPerTile: 8, maxConstantBytes: 56000);
+            Assert.True(baked1.TotalConstantBytes <= 56000, $"Exceeded budget: {baked1.TotalConstantBytes}");
+            Assert.Equal(baked1.GuideRgbWords, baked2.GuideRgbWords);
+            Assert.Equal(baked1.TileHeaderWords, baked2.TileHeaderWords);
+            Assert.Equal(baked1.CurveWords, baked2.CurveWords);
+            Assert.True(baked1.TotalCurveEntries > 0);
+
+            RgbaImage bakedDec = DiffusionCurvesEncoder.DecodeBaked(baked1, 512, 512);
+            QualityMetrics qBaked = ImageMetrics.Compute(anime, bakedDec);
+            BlockinessMetrics bBaked = ImageMetrics.ComputeBlockiness(anime, bakedDec);
+            _output.WriteLine($"[Phase8 Diffusion Baked] Anime: {baked1.BuildSummary()}, Blob={baked1.TotalConstantBytes / 1024.0:F1} KB, PSNR={qBaked.PsnrRgbDb:F2} dB, SSIM={qBaked.Ssim:F4}, R4={bBaked.BlockinessRatio4:F3} ({baked1.EncodeTimeMs:F1} ms)");
+            Assert.True(qBaked.PsnrRgbDb > 21.0, $"Diffusion Baked Anime PSNR too low: {qBaked.PsnrRgbDb:F2}");
+
+            GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p8_dc_test",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.DiffusionCurvesBaked,
+                MainDiffusionCurves = baked1
+            });
+            Assert.True(gen.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_MAIN_MODE_DIFFUSION_CURVES", gen.ShaderSource);
+        }
     }
 }
