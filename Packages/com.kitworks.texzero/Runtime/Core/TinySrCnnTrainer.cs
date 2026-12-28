@@ -15,10 +15,15 @@ namespace KitWorks.TexZero.Core
         public const int Hidden2 = 4;
         public const int TotalParams = 121;
         public const int PackedFloat4Count = 31; // 31 * 16 B = 496 bytes!
+        public const int Fast5InputDim = 4;
+        public const int Fast5Hidden = 4;
+        public const int Fast5TotalParams = 24;
+        public const int Fast5PackedFloat4Count = 6; // 6 * 16 B = 96 bytes!
         public const float LeakySlope = 0.1f;
         public const float MaxResidualClamp = 0.22f;
 
         public readonly Float4[] PackedWeights;
+        public readonly bool IsFast5;
         public readonly double ValPsnrBeforeDb;
         public readonly double ValPsnrAfterDb;
         public readonly double ValPsnrGainDb;
@@ -29,7 +34,7 @@ namespace KitWorks.TexZero.Core
         public readonly int EpochsRun;
         public readonly double TrainTimeMs;
 
-        public int ConstantBytes => PackedFloat4Count * 16;
+        public int ConstantBytes => (PackedWeights != null ? PackedWeights.Length : (IsFast5 ? Fast5PackedFloat4Count : PackedFloat4Count)) * 16;
 
         public TinySrCnnResult(
             Float4[] packedWeights,
@@ -40,9 +45,11 @@ namespace KitWorks.TexZero.Core
             int trainPatchCount,
             int valPatchCount,
             int epochsRun,
-            double trainTimeMs)
+            double trainTimeMs,
+            bool isFast5 = false)
         {
-            PackedWeights = packedWeights ?? CreateZeroWeights();
+            IsFast5 = isFast5;
+            PackedWeights = packedWeights ?? (isFast5 ? CreateZeroFast5Weights() : CreateZeroWeights());
             ValPsnrBeforeDb = valPsnrBeforeDb;
             ValPsnrAfterDb = valPsnrAfterDb;
             ValPsnrGainDb = valPsnrAfterDb - valPsnrBeforeDb;
@@ -61,10 +68,17 @@ namespace KitWorks.TexZero.Core
             return arr;
         }
 
-        public static TinySrCnnResult CreateIdentityFallback(double valPsnrDb, double trainTimeMs)
+        public static Float4[] CreateZeroFast5Weights()
+        {
+            var arr = new Float4[Fast5PackedFloat4Count];
+            for (int i = 0; i < arr.Length; i++) arr[i] = Float4.Zero;
+            return arr;
+        }
+
+        public static TinySrCnnResult CreateIdentityFallback(double valPsnrDb, double trainTimeMs, bool isFast5 = false)
         {
             return new TinySrCnnResult(
-                CreateZeroWeights(),
+                isFast5 ? CreateZeroFast5Weights() : CreateZeroWeights(),
                 valPsnrDb,
                 valPsnrDb,
                 recommendedGain: 0f,
@@ -72,7 +86,8 @@ namespace KitWorks.TexZero.Core
                 trainPatchCount: 0,
                 valPatchCount: 0,
                 epochsRun: 0,
-                trainTimeMs: trainTimeMs);
+                trainTimeMs: trainTimeMs,
+                isFast5: isFast5);
         }
     }
 
@@ -507,8 +522,354 @@ namespace KitWorks.TexZero.Core
         }
 
         /// <summary>
-        /// Evaluates a trained Tiny SR-CNN on a full RgbaImage on CPU (exact bit-for-bit algorithmic parity
-        /// with the HLSL GPU inference path in TexZeroBlockCommon.hlsl).
+        /// Phase 10 #2: 100% single-threaded deterministic C# Adam trainer for ultra-lightweight 5-tap cross
+        /// 1-hidden-layer Tiny SR-CNN (4 diffs (yN-yC, yS-yC, yW-yC, yE-yC) -> 4 LeakyReLU -> 1 output).
+        /// Packs into 6 float4 = 96 bytes and runs in only 5 float4 dot products (1/5 ALU of 2-layer SR-CNN)
+        /// with ZERO extra _TZ_Blob fetches!
+        /// </summary>
+        public static TinySrCnnResult TrainFast5(
+            RgbaImage highResTeacher,
+            RgbaImage decodedStudent,
+            int totalPatches = 6144,
+            int epochs = 100,
+            bool simulateAntiMosaicOnStudent = true,
+            float antiMosaicStrength = 0.85f,
+            uint seed = 0x7E905215u,
+            bool[] activeTileMask = null)
+        {
+            if (highResTeacher == null) throw new ArgumentNullException(nameof(highResTeacher));
+            if (decodedStudent == null) throw new ArgumentNullException(nameof(decodedStudent));
+
+            var sw = Stopwatch.StartNew();
+
+            RgbaImage studentWork = (simulateAntiMosaicOnStudent && antiMosaicStrength > 0.02f)
+                ? ApplyAntiMosaicSimulation(decodedStudent, antiMosaicStrength)
+                : decodedStudent;
+
+            int swW = studentWork.Width;
+            int swH = studentWork.Height;
+            if (swW < 4 || swH < 4)
+            {
+                sw.Stop();
+                return TinySrCnnResult.CreateIdentityFallback(99.99, sw.Elapsed.TotalMilliseconds, isFast5: true);
+            }
+
+            var stuLuma = new float[swW * swH];
+            float[] spx = studentWork.Pixels;
+            for (int i = 0; i < stuLuma.Length; i++)
+            {
+                int o = i * 4;
+                stuLuma[i] = 0.299f * spx[o] + 0.587f * spx[o + 1] + 0.114f * spx[o + 2];
+            }
+
+            int twW = highResTeacher.Width;
+            int twH = highResTeacher.Height;
+            var teaLuma = new float[twW * twH];
+            float[] tpx = highResTeacher.Pixels;
+            for (int i = 0; i < teaLuma.Length; i++)
+            {
+                int o = i * 4;
+                teaLuma[i] = 0.299f * tpx[o] + 0.587f * tpx[o + 1] + 0.114f * tpx[o + 2];
+            }
+
+            int maxPixels = swW * swH;
+            int targetPatches = Math.Max(256, Math.Min(totalPatches, maxPixels * 2));
+            int importantTarget = (targetPatches * 3) / 4;
+
+            bool hasActiveMask = activeTileMask != null && activeTileMask.Length == 1024;
+            Func<int, int, bool> isActivePixel = (px, py) =>
+            {
+                if (!hasActiveMask) return true;
+                int tx = (px * 32) / swW; if (tx < 0) tx = 0; else if (tx > 31) tx = 31;
+                int ty = (py * 32) / swH; if (ty < 0) ty = 0; else if (ty > 31) ty = 31;
+                return activeTileMask[ty * 32 + tx];
+            };
+
+            int stride = (swW >= 768) ? 2 : 1;
+            int candCap = (swW / stride) * (swH / stride);
+            var highGradCoords = new int[Math.Min(candCap, 131072)];
+            int highGradCount = 0;
+            var activeCoords = hasActiveMask ? new int[Math.Min(candCap, 131072)] : null;
+            int activeCoordCount = 0;
+
+            for (int y = 1; y < swH - 1; y += stride)
+            {
+                int r0 = (y - 1) * swW;
+                int r1 = y * swW;
+                int r2 = (y + 1) * swW;
+                for (int x = 1; x < swW - 1; x += stride)
+                {
+                    if (!isActivePixel(x, y)) continue;
+                    if (activeCoords != null && activeCoordCount < activeCoords.Length)
+                        activeCoords[activeCoordCount++] = (y << 16) | x;
+
+                    float c = stuLuma[r1 + x];
+                    float mn = c, mx = c;
+                    float v;
+                    v = stuLuma[r0 + x]; if (v < mn) mn = v; if (v > mx) mx = v;
+                    v = stuLuma[r2 + x]; if (v < mn) mn = v; if (v > mx) mx = v;
+                    v = stuLuma[r1 + x - 1]; if (v < mn) mn = v; if (v > mx) mx = v;
+                    v = stuLuma[r1 + x + 1]; if (v < mn) mn = v; if (v > mx) mx = v;
+                    if (mx - mn > 0.025f && highGradCount < highGradCoords.Length)
+                        highGradCoords[highGradCount++] = (y << 16) | x;
+                }
+            }
+
+            uint rng = seed == 0u ? 0x7E905215u : seed;
+            Func<uint> nextU32 = () =>
+            {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                return rng;
+            };
+            Func<float> nextFloat = () => (nextU32() & 0x00FFFFFFu) * (1f / 16777216f);
+
+            var featX = new float[targetPatches * TinySrCnnResult.Fast5InputDim];
+            var gates = new float[targetPatches];
+            var targetDelta = new float[targetPatches];
+
+            float invSwW = 1f / swW;
+            float invSwH = 1f / swH;
+            bool subTexelJitter = (twW > swW || twH > swH);
+
+            for (int p = 0; p < targetPatches; p++)
+            {
+                float u, v;
+                if (p < importantTarget && highGradCount > 0)
+                {
+                    int packed = highGradCoords[(int)(nextU32() % (uint)highGradCount)];
+                    int px = packed & 0xFFFF;
+                    int py = packed >> 16;
+                    float jx = subTexelJitter ? (nextFloat() - 0.5f) * 0.75f : 0f;
+                    float jy = subTexelJitter ? (nextFloat() - 0.5f) * 0.75f : 0f;
+                    u = Clamp01((px + 0.5f + jx) * invSwW);
+                    v = Clamp01((py + 0.5f + jy) * invSwH);
+                }
+                else if (activeCoords != null && activeCoordCount > 0)
+                {
+                    int packed = activeCoords[(int)(nextU32() % (uint)activeCoordCount)];
+                    int px = packed & 0xFFFF;
+                    int py = packed >> 16;
+                    u = Clamp01((px + 0.5f) * invSwW);
+                    v = Clamp01((py + 0.5f) * invSwH);
+                }
+                else
+                {
+                    u = (1.5f + nextFloat() * (swW - 3f)) * invSwW;
+                    v = (1.5f + nextFloat() * (swH - 3f)) * invSwH;
+                }
+
+                float yC = SampleLumaBilinear(stuLuma, swW, swH, u, v);
+                float yN = SampleLumaBilinear(stuLuma, swW, swH, u, v + invSwH);
+                float yS = SampleLumaBilinear(stuLuma, swW, swH, u, v - invSwH);
+                float yW = SampleLumaBilinear(stuLuma, swW, swH, u - invSwW, v);
+                float yE = SampleLumaBilinear(stuLuma, swW, swH, u + invSwW, v);
+
+                float mn = yC, mx = yC;
+                if (yN < mn) mn = yN; if (yN > mx) mx = yN;
+                if (yS < mn) mn = yS; if (yS > mx) mx = yS;
+                if (yW < mn) mn = yW; if (yW > mx) mx = yW;
+                if (yE < mn) mn = yE; if (yE > mx) mx = yE;
+                float cRng = mx - mn;
+
+                int fOff = p * 4;
+                featX[fOff + 0] = yN - yC;
+                featX[fOff + 1] = yS - yC;
+                featX[fOff + 2] = yW - yC;
+                featX[fOff + 3] = yE - yC;
+
+                gates[p] = Clamp01((cRng - 0.015f) * 18.0f);
+
+                float yGt = SampleLumaBilinear(teaLuma, twW, twH, u, v);
+                float diff = yGt - yC;
+                if (diff < -TinySrCnnResult.MaxResidualClamp) diff = -TinySrCnnResult.MaxResidualClamp;
+                else if (diff > TinySrCnnResult.MaxResidualClamp) diff = TinySrCnnResult.MaxResidualClamp;
+                targetDelta[p] = diff;
+            }
+
+            var order = new int[targetPatches];
+            for (int i = 0; i < targetPatches; i++) order[i] = i;
+            for (int i = targetPatches - 1; i > 0; i--)
+            {
+                int j = (int)(nextU32() % (uint)(i + 1));
+                int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+            }
+
+            int valCount = Math.Max(64, targetPatches / 5);
+            int trainCount = targetPatches - valCount;
+
+            double valMseBefore = 0.0;
+            for (int vi = 0; vi < valCount; vi++)
+            {
+                double d = targetDelta[order[trainCount + vi]];
+                valMseBefore += d * d;
+            }
+            valMseBefore /= valCount;
+            double valPsnrBefore = valMseBefore <= 1e-10 ? 99.99 : Math.Min(99.99, 10.0 * Math.Log10(1.0 / valMseBefore));
+
+            if (valMseBefore < 1e-7 || highGradCount < 16)
+            {
+                sw.Stop();
+                return TinySrCnnResult.CreateIdentityFallback(valPsnrBefore, sw.Elapsed.TotalMilliseconds, isFast5: true);
+            }
+
+            // Flat parameter vector (24 floats -> 6 float4 = 96 bytes!):
+            //   [0..15]  W1 (4 x 4)
+            //   [16..19] b1 (4)
+            //   [20..23] W2 (4)
+            const int NParams = TinySrCnnResult.Fast5TotalParams;
+            const int OffB1 = 16;
+            const int OffW2 = 20;
+
+            var theta = new float[NParams];
+            var grad = new float[NParams];
+            var adamM = new float[NParams];
+            var adamV = new float[NParams];
+            var bestTheta = new float[NParams];
+
+            float s1 = (float)Math.Sqrt(2.0 / 4.0);
+            for (int i = 0; i < 16; i++) theta[i] = (nextFloat() * 2f - 1f) * s1;
+            for (int i = 0; i < 4; i++) theta[OffW2 + i] = (nextFloat() * 2f - 1f) * 0.01f;
+
+            double bestValMse = valMseBefore;
+            Array.Copy(theta, bestTheta, NParams);
+
+            const int batchSize = 128;
+            const float beta1 = 0.9f;
+            const float beta2 = 0.999f;
+            const float eps = 1e-8f;
+            const float weightDecay = 5e-5f;
+            int adamStep = 0;
+
+            var z1 = new float[4];
+            var a1 = new float[4];
+
+            int clampedEpochs = Math.Max(10, Math.Min(250, epochs));
+            for (int ep = 0; ep < clampedEpochs; ep++)
+            {
+                float progress = (float)ep / Math.Max(1, clampedEpochs - 1);
+                float lr = 0.0002f + 0.5f * (0.0050f - 0.0002f) * (1f + (float)Math.Cos(Math.PI * progress));
+
+                for (int i = trainCount - 1; i > 0; i--)
+                {
+                    int j = (int)(nextU32() % (uint)(i + 1));
+                    int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+                }
+
+                for (int bStart = 0; bStart < trainCount; bStart += batchSize)
+                {
+                    int bEnd = Math.Min(trainCount, bStart + batchSize);
+                    int bCnt = bEnd - bStart;
+                    Array.Clear(grad, 0, NParams);
+
+                    for (int bi = bStart; bi < bEnd; bi++)
+                    {
+                        int pIdx = order[bi];
+                        float gate = gates[pIdx];
+                        if (gate <= 1e-5f) continue;
+
+                        int fOff = pIdx * 4;
+                        float f0 = featX[fOff + 0], f1 = featX[fOff + 1], f2 = featX[fOff + 2], f3 = featX[fOff + 3];
+
+                        // Forward L1: 4 -> 4 (LeakyReLU)
+                        for (int h = 0; h < 4; h++)
+                        {
+                            int wOff = h * 4;
+                            float sum = theta[OffB1 + h]
+                                + theta[wOff + 0] * f0
+                                + theta[wOff + 1] * f1
+                                + theta[wOff + 2] * f2
+                                + theta[wOff + 3] * f3;
+                            z1[h] = sum;
+                            a1[h] = sum >= 0f ? sum : sum * TinySrCnnResult.LeakySlope;
+                        }
+
+                        // Forward L2: 4 -> 1 (zero DC bias)
+                        float rawOut =
+                            theta[OffW2 + 0] * a1[0] +
+                            theta[OffW2 + 1] * a1[1] +
+                            theta[OffW2 + 2] * a1[2] +
+                            theta[OffW2 + 3] * a1[3];
+                        float pred = rawOut * gate;
+
+                        float err = pred - targetDelta[pIdx];
+                        float dLoss = err;
+                        if (dLoss > 0.15f) dLoss = 0.15f;
+                        else if (dLoss < -0.15f) dLoss = -0.15f;
+                        float dRaw = dLoss * gate;
+
+                        for (int h = 0; h < 4; h++)
+                        {
+                            grad[OffW2 + h] += dRaw * a1[h];
+                            float da1 = dRaw * theta[OffW2 + h];
+                            float dz1 = z1[h] >= 0f ? da1 : da1 * TinySrCnnResult.LeakySlope;
+                            grad[OffB1 + h] += dz1;
+                            int wOff = h * 4;
+                            grad[wOff + 0] += dz1 * f0;
+                            grad[wOff + 1] += dz1 * f1;
+                            grad[wOff + 2] += dz1 * f2;
+                            grad[wOff + 3] += dz1 * f3;
+                        }
+                    }
+
+                    adamStep++;
+                    float invB = 2f / bCnt;
+                    float bc1 = 1f - (float)Math.Pow(beta1, adamStep);
+                    float bc2 = 1f - (float)Math.Pow(beta2, adamStep);
+
+                    for (int k = 0; k < NParams; k++)
+                    {
+                        float g = grad[k] * invB + weightDecay * theta[k];
+                        if (g > 1.0f) g = 1.0f;
+                        else if (g < -1.0f) g = -1.0f;
+
+                        adamM[k] = beta1 * adamM[k] + (1f - beta1) * g;
+                        adamV[k] = beta2 * adamV[k] + (1f - beta2) * g * g;
+
+                        float mHat = adamM[k] / bc1;
+                        float vHat = adamV[k] / bc2;
+                        theta[k] -= lr * mHat / ((float)Math.Sqrt(vHat) + eps);
+                    }
+                }
+
+                if (((ep + 1) % 5) == 0 || ep == clampedEpochs - 1)
+                {
+                    double valMse = EvaluateValidationMseFast5(theta, featX, gates, targetDelta, order, trainCount, valCount);
+                    if (valMse < bestValMse)
+                    {
+                        bestValMse = valMse;
+                        Array.Copy(theta, bestTheta, NParams);
+                    }
+                }
+            }
+
+            double valPsnrAfter = bestValMse <= 1e-10 ? 99.99 : Math.Min(99.99, 10.0 * Math.Log10(1.0 / bestValMse));
+            bool improved = (valPsnrAfter > valPsnrBefore + 0.02);
+
+            sw.Stop();
+            if (!improved)
+            {
+                return TinySrCnnResult.CreateIdentityFallback(valPsnrBefore, sw.Elapsed.TotalMilliseconds, isFast5: true);
+            }
+
+            Float4[] packedWeights = PackFast5Weights(bestTheta, recommendedGain: 1.0f);
+            return new TinySrCnnResult(
+                packedWeights,
+                valPsnrBefore,
+                valPsnrAfter,
+                recommendedGain: 1.0f,
+                fallbackTriggered: false,
+                trainPatchCount: trainCount,
+                valPatchCount: valCount,
+                epochsRun: clampedEpochs,
+                trainTimeMs: sw.Elapsed.TotalMilliseconds,
+                isFast5: true);
+        }
+
+        /// <summary>
+        /// Evaluates a trained Tiny SR-CNN (2-layer Full or 1-layer Fast5) on a full RgbaImage on CPU
+        /// (exact bit-for-bit algorithmic parity with the HLSL GPU inference path in TexZeroBlockCommon.hlsl).
         /// </summary>
         public static RgbaImage ApplyCpu(RgbaImage decoded, TinySrCnnResult model, float strength = 1.0f)
         {
@@ -521,7 +882,7 @@ namespace KitWorks.TexZero.Core
             if (model == null || model.FallbackTriggered || strength <= 1e-4f || model.RecommendedGain <= 1e-4f)
                 return dst;
 
-            float effStr = Clamp01(strength) * model.RecommendedGain;
+            float effStr = Clamp01(strength) * (model.IsFast5 ? 1.0f : model.RecommendedGain);
             var luma = new float[w * h];
             float[] src = decoded.Pixels;
             for (int i = 0; i < luma.Length; i++)
@@ -546,53 +907,83 @@ namespace KitWorks.TexZero.Core
                     int xm1 = x > 0 ? x - 1 : 0;
                     int xp1 = x + 1 < w ? x + 1 : w - 1;
 
-                    float y0 = luma[r0 + xm1], y1 = luma[r0 + x], y2 = luma[r0 + xp1];
-                    float y3 = luma[r1 + xm1], y4 = luma[r1 + x], y5 = luma[r1 + xp1];
-                    float y6 = luma[r2 + xm1], y7 = luma[r2 + x], y8 = luma[r2 + xp1];
+                    float deltaY;
+                    if (model.IsFast5)
+                    {
+                        float yC = luma[r1 + x];
+                        float yS = luma[r0 + x];
+                        float yN = luma[r2 + x];
+                        float yW = luma[r1 + xm1];
+                        float yE = luma[r1 + xp1];
 
-                    float mn = y4, mx = y4;
-                    if (y0 < mn) mn = y0; if (y0 > mx) mx = y0;
-                    if (y1 < mn) mn = y1; if (y1 > mx) mx = y1;
-                    if (y2 < mn) mn = y2; if (y2 > mx) mx = y2;
-                    if (y3 < mn) mn = y3; if (y3 > mx) mx = y3;
-                    if (y5 < mn) mn = y5; if (y5 > mx) mx = y5;
-                    if (y6 < mn) mn = y6; if (y6 > mx) mx = y6;
-                    if (y7 < mn) mn = y7; if (y7 > mx) mx = y7;
-                    if (y8 < mn) mn = y8; if (y8 > mx) mx = y8;
+                        float mn = yC, mx = yC;
+                        if (yN < mn) mn = yN; if (yN > mx) mx = yN;
+                        if (yS < mn) mn = yS; if (yS > mx) mx = yS;
+                        if (yW < mn) mn = yW; if (yW > mx) mx = yW;
+                        if (yE < mn) mn = yE; if (yE > mx) mx = yE;
 
-                    float cRng = mx - mn;
-                    float gate = Clamp01((cRng - 0.015f) * 18.0f);
-                    if (gate <= 1e-5f) continue;
+                        float cRng = mx - mn;
+                        float gate = Clamp01((cRng - 0.015f) * 18.0f);
+                        if (gate <= 1e-5f) continue;
 
-                    var f0 = new Float4(y0 - y4, y1 - y4, y2 - y4, y3 - y4);
-                    var f1 = new Float4(y5 - y4, y6 - y4, y7 - y4, y8 - y4);
+                        var f = new Float4(yN - yC, yS - yC, yW - yC, yE - yC);
+                        Float4 h1 = Leaky4(Add4(
+                            new Float4(Dot4(W[0], f), Dot4(W[1], f), Dot4(W[2], f), Dot4(W[3], f)),
+                            W[4]));
+                        float rawDelta = Dot4(W[5], h1);
+                        deltaY = rawDelta * gate;
+                    }
+                    else
+                    {
+                        float y0 = luma[r0 + xm1], y1 = luma[r0 + x], y2 = luma[r0 + xp1];
+                        float y3 = luma[r1 + xm1], y4 = luma[r1 + x], y5 = luma[r1 + xp1];
+                        float y6 = luma[r2 + xm1], y7 = luma[r2 + x], y8 = luma[r2 + xp1];
 
-                    Float4 h1a = Leaky4(Add4(
-                        new Float4(
-                            Dot4(W[0], f0) + Dot4(W[1], f1),
-                            Dot4(W[2], f0) + Dot4(W[3], f1),
-                            Dot4(W[4], f0) + Dot4(W[5], f1),
-                            Dot4(W[6], f0) + Dot4(W[7], f1)),
-                        Add4(Scale4(W[16], cRng), W[18])));
+                        float mn = y4, mx = y4;
+                        if (y0 < mn) mn = y0; if (y0 > mx) mx = y0;
+                        if (y1 < mn) mn = y1; if (y1 > mx) mx = y1;
+                        if (y2 < mn) mn = y2; if (y2 > mx) mx = y2;
+                        if (y3 < mn) mn = y3; if (y3 > mx) mx = y3;
+                        if (y5 < mn) mn = y5; if (y5 > mx) mx = y5;
+                        if (y6 < mn) mn = y6; if (y6 > mx) mx = y6;
+                        if (y7 < mn) mn = y7; if (y7 > mx) mx = y7;
+                        if (y8 < mn) mn = y8; if (y8 > mx) mx = y8;
 
-                    Float4 h1b = Leaky4(Add4(
-                        new Float4(
-                            Dot4(W[8], f0) + Dot4(W[9], f1),
-                            Dot4(W[10], f0) + Dot4(W[11], f1),
-                            Dot4(W[12], f0) + Dot4(W[13], f1),
-                            Dot4(W[14], f0) + Dot4(W[15], f1)),
-                        Add4(Scale4(W[17], cRng), W[19])));
+                        float cRng = mx - mn;
+                        float gate = Clamp01((cRng - 0.015f) * 18.0f);
+                        if (gate <= 1e-5f) continue;
 
-                    Float4 h2 = Leaky4(Add4(
-                        new Float4(
-                            Dot4(W[20], h1a) + Dot4(W[21], h1b),
-                            Dot4(W[22], h1a) + Dot4(W[23], h1b),
-                            Dot4(W[24], h1a) + Dot4(W[25], h1b),
-                            Dot4(W[26], h1a) + Dot4(W[27], h1b)),
-                        W[28]));
+                        var f0 = new Float4(y0 - y4, y1 - y4, y2 - y4, y3 - y4);
+                        var f1 = new Float4(y5 - y4, y6 - y4, y7 - y4, y8 - y4);
 
-                    float rawDelta = Dot4(W[29], h2) + W[30].X;
-                    float deltaY = rawDelta * gate;
+                        Float4 h1a = Leaky4(Add4(
+                            new Float4(
+                                Dot4(W[0], f0) + Dot4(W[1], f1),
+                                Dot4(W[2], f0) + Dot4(W[3], f1),
+                                Dot4(W[4], f0) + Dot4(W[5], f1),
+                                Dot4(W[6], f0) + Dot4(W[7], f1)),
+                            Add4(Scale4(W[16], cRng), W[18])));
+
+                        Float4 h1b = Leaky4(Add4(
+                            new Float4(
+                                Dot4(W[8], f0) + Dot4(W[9], f1),
+                                Dot4(W[10], f0) + Dot4(W[11], f1),
+                                Dot4(W[12], f0) + Dot4(W[13], f1),
+                                Dot4(W[14], f0) + Dot4(W[15], f1)),
+                            Add4(Scale4(W[17], cRng), W[19])));
+
+                        Float4 h2 = Leaky4(Add4(
+                            new Float4(
+                                Dot4(W[20], h1a) + Dot4(W[21], h1b),
+                                Dot4(W[22], h1a) + Dot4(W[23], h1b),
+                                Dot4(W[24], h1a) + Dot4(W[25], h1b),
+                                Dot4(W[26], h1a) + Dot4(W[27], h1b)),
+                            W[28]));
+
+                        float rawDelta = Dot4(W[29], h2) + W[30].X;
+                        deltaY = rawDelta * gate;
+                    }
+
                     if (deltaY < -TinySrCnnResult.MaxResidualClamp) deltaY = -TinySrCnnResult.MaxResidualClamp;
                     else if (deltaY > TinySrCnnResult.MaxResidualClamp) deltaY = TinySrCnnResult.MaxResidualClamp;
                     deltaY *= effStr;
@@ -665,6 +1056,60 @@ namespace KitWorks.TexZero.Core
             }
 
             return new RgbaImage(w, h, dst);
+        }
+
+        private static double EvaluateValidationMseFast5(
+            float[] theta, float[] featX, float[] gates, float[] targetDelta, int[] order, int trainCount, int valCount)
+        {
+            const int OffB1 = 16, OffW2 = 20;
+            double mse = 0.0;
+            var a1 = new float[4];
+
+            for (int vi = 0; vi < valCount; vi++)
+            {
+                int pIdx = order[trainCount + vi];
+                float gate = gates[pIdx];
+                float pred = 0f;
+                if (gate > 1e-5f)
+                {
+                    int fOff = pIdx * 4;
+                    float f0 = featX[fOff + 0], f1 = featX[fOff + 1], f2 = featX[fOff + 2], f3 = featX[fOff + 3];
+                    for (int h = 0; h < 4; h++)
+                    {
+                        int wOff = h * 4;
+                        float s = theta[OffB1 + h]
+                            + theta[wOff + 0] * f0 + theta[wOff + 1] * f1
+                            + theta[wOff + 2] * f2 + theta[wOff + 3] * f3;
+                        a1[h] = s >= 0f ? s : s * TinySrCnnResult.LeakySlope;
+                    }
+                    float raw = theta[OffW2 + 0] * a1[0] + theta[OffW2 + 1] * a1[1]
+                              + theta[OffW2 + 2] * a1[2] + theta[OffW2 + 3] * a1[3];
+                    pred = raw * gate;
+                    if (pred < -TinySrCnnResult.MaxResidualClamp) pred = -TinySrCnnResult.MaxResidualClamp;
+                    else if (pred > TinySrCnnResult.MaxResidualClamp) pred = TinySrCnnResult.MaxResidualClamp;
+                }
+                double d = pred - targetDelta[pIdx];
+                mse += d * d;
+            }
+            return mse / valCount;
+        }
+
+        private static Float4[] PackFast5Weights(float[] theta, float recommendedGain)
+        {
+            const int OffB1 = 16, OffW2 = 20;
+            var w = new Float4[TinySrCnnResult.Fast5PackedFloat4Count];
+            for (int h = 0; h < 4; h++)
+            {
+                int o = h * 4;
+                w[h] = new Float4(theta[o + 0], theta[o + 1], theta[o + 2], theta[o + 3]);
+            }
+            w[4] = new Float4(theta[OffB1 + 0], theta[OffB1 + 1], theta[OffB1 + 2], theta[OffB1 + 3]);
+            w[5] = new Float4(
+                theta[OffW2 + 0] * recommendedGain,
+                theta[OffW2 + 1] * recommendedGain,
+                theta[OffW2 + 2] * recommendedGain,
+                theta[OffW2 + 3] * recommendedGain);
+            return w;
         }
 
         private static double EvaluateValidationMse(

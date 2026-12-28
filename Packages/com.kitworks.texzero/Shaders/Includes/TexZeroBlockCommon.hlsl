@@ -37,6 +37,10 @@
     #define TZ_PROC_DETAIL_MODE 0
 #endif
 
+#ifndef TZ_GPU_PERF_TIER
+    #define TZ_GPU_PERF_TIER 0
+#endif
+
 // Phase 6/7/9 Pass-Aware Effective Filter, Anti-Mosaic & High-Resolution Expression:
 // - SHADOW_CASTER always forces 1-sample (TZ_SHADOW_1SAMPLE) and disables Anti-Mosaic & Phase 9
 // - FORWARD_ADD downgrades expensive AA (RGSS/EdgeAA) to fast Bilinear and disables Anti-Mosaic & Phase 9
@@ -68,6 +72,14 @@
     #define TZ_EFFECTIVE_SUPERRES 0
     #define TZ_EFFECTIVE_MICRO_NORMAL 0
     #define TZ_EFFECTIVE_PROC_DETAIL 0
+#endif
+
+// Diagonal 4 corner fetches (k=8..11) are ONLY needed in QualityFull (tier 0) with 3x3 Anime4K/2-layer SR-CNN!
+// BalancedFast5 (tier 1) uses 5-tap cross (kMax=8u -> 0 extra fetches!); UltraFastQuad (tier 2) uses 4-tap quad only!
+#if (TZ_EFFECTIVE_SUPERRES >= 2) && (TZ_GPU_PERF_TIER == 0)
+    #define TZ_NEED_DIAG_CORNERS 1
+#else
+    #define TZ_NEED_DIAG_CORNERS 0
 #endif
 
 uint TexZeroBlobReadUint(uint wordIdx)
@@ -446,7 +458,7 @@ float3 TexZeroBlendNormalRnm(float3 n1, float3 n2)
 #endif
 
 #if (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
-#if TZ_EFFECTIVE_SUPERRES == 2
+#if (TZ_EFFECTIVE_SUPERRES == 2) && (TZ_GPU_PERF_TIER == 0)
 float3 TexZeroSample3x3Dir(
     float3 c0, float3 c1, float3 c2,
     float3 c3, float3 c4, float3 c5,
@@ -499,7 +511,7 @@ float3 TexZeroApplyRcas(float3 cC, float3 cN, float3 cS, float3 cW, float3 cE, f
 }
 #endif
 
-#if TZ_EFFECTIVE_SUPERRES == 2
+#if (TZ_EFFECTIVE_SUPERRES == 2) && (TZ_GPU_PERF_TIER == 0)
 float3 TexZeroApplyAnime4kAndRcas(
     float3 c4,
     float3 c0, float3 c1, float3 c2,
@@ -554,6 +566,85 @@ float3 TexZeroApplyAnime4kAndRcas(
     float3 rgbMin = min(min(min(c0, c1), min(c2, c3)), min(min(c4, c5), min(min(c6, c7), c8)));
     float3 rgbMax = max(max(max(c0, c1), max(c2, c3)), max(max(c4, c5), max(max(c6, c7), c8)));
     return clamp(cRcas, rgbMin, rgbMax);
+}
+#endif
+
+// Phase 10 #2: 5-Tap Cross Anime4K + RCAS (ZERO diagonal corner fetches -> 16 -> 12 texels!)
+#if (TZ_EFFECTIVE_SUPERRES == 2) && (TZ_GPU_PERF_TIER == 1)
+float3 TexZeroApplyAnime4kFast5AndRcas(float3 cC, float3 cN, float3 cS, float3 cW, float3 cE, float strength)
+{
+    if (strength <= 0.01) return cC;
+
+    float yC = TexZeroLuma(cC);
+    float yN = TexZeroLuma(cN), yS = TexZeroLuma(cS), yW = TexZeroLuma(cW), yE = TexZeroLuma(cE);
+    float yMin = min(yC, min(min(yN, yS), min(yW, yE)));
+    float yMax = max(yC, max(max(yN, yS), max(yW, yE)));
+    float coring = smoothstep(0.022, 0.075, yMax - yMin);
+    if (coring <= 0.001) return cC;
+
+    float gx = yE - yW;
+    float gy = yN - yS;
+    float gMag = sqrt(gx * gx + gy * gy);
+    float3 cEdge = cC;
+
+    if (gMag > 0.025)
+    {
+        float2 nDir = float2(gx, gy) / gMag;
+        float2 w2 = nDir * nDir; // w2.x + w2.y == 1.0
+        float3 cPosX = (nDir.x >= 0.0) ? cE : cW;
+        float3 cNegX = (nDir.x >= 0.0) ? cW : cE;
+        float3 cPosY = (nDir.y >= 0.0) ? cN : cS;
+        float3 cNegY = (nDir.y >= 0.0) ? cS : cN;
+
+        float3 cPosN = w2.x * cPosX + w2.y * cPosY;
+        float3 cNegN = w2.x * cNegX + w2.y * cNegY;
+        float3 cTan  = w2.y * (0.5 * (cW + cE)) + w2.x * (0.5 * (cS + cN));
+
+        float yPosN = TexZeroLuma(cPosN);
+        float yNegN = TexZeroLuma(cNegN);
+        float yMid = 0.5 * (yPosN + yNegN);
+        float3 pushTarget = (yC >= yMid) ? cPosN : cNegN;
+
+        float darkBias = (yC < yMid) ? 1.15 : 0.90;
+        float edgeConf = smoothstep(0.03, 0.20, gMag);
+        float pushW = saturate(edgeConf * strength * 0.36 * darkBias) * coring;
+
+        float diag = 1.0 - abs(abs(nDir.x) - abs(nDir.y));
+        float3 cSmoothTan = lerp(cC, cTan, diag * 0.20 * edgeConf);
+        cEdge = lerp(cSmoothTan, pushTarget, pushW);
+    }
+
+    float3 cRcas = TexZeroApplyRcas(cEdge, cN, cS, cW, cE, strength * 0.85);
+    float3 rgbMin = min(cC, min(min(cN, cS), min(cW, cE)));
+    float3 rgbMax = max(cC, max(max(cN, cS), max(cW, cE)));
+    return clamp(cRcas, rgbMin, rgbMax);
+}
+#endif
+
+// Phase 10 #2: 5-Tap Cross 1-Layer Tiny SR-CNN Fast5 (6 float4 = 96 B, ONLY 5 dot4 ALU = 1/5 of 2-layer!)
+#if (TZ_EFFECTIVE_SUPERRES == 3) && defined(TZ_HAS_SR_CNN_FAST5) && defined(UNITY_PASS_FORWARDBASE)
+float3 TexZeroApplyTinySrCnnFast5(float3 cC, float3 cN, float3 cS, float3 cW, float3 cE, float strength)
+{
+    if (strength <= 0.01) return cC;
+
+    float yC = TexZeroLuma(cC);
+    float yN = TexZeroLuma(cN), yS = TexZeroLuma(cS), yW = TexZeroLuma(cW), yE = TexZeroLuma(cE);
+    float yMin = min(yC, min(min(yN, yS), min(yW, yE)));
+    float yMax = max(yC, max(max(yN, yS), max(yW, yE)));
+    float gate = saturate((yMax - yMin - 0.015) * 18.0);
+    if (gate <= 1e-4) return cC;
+
+    float4 f = float4(yN - yC, yS - yC, yW - yC, yE - yC);
+    float4 h = float4(
+        dot(_TZ_SrW5[0], f),
+        dot(_TZ_SrW5[1], f),
+        dot(_TZ_SrW5[2], f),
+        dot(_TZ_SrW5[3], f)) + _TZ_SrW5[4];
+    h = max(h, h * 0.1);
+
+    float rawDelta = dot(_TZ_SrW5[5], h);
+    float deltaY = clamp(rawDelta * gate, -0.22, 0.22) * saturate(strength);
+    return saturate(cC + deltaY);
 }
 #endif
 
@@ -644,7 +735,7 @@ void TexZeroApplyPhase9PostFromStencil(
     float yMin = min(yC, min(min(yW, yE), min(yS, yN)));
     float yMax = max(yC, max(max(yW, yE), max(yS, yN)));
 
-    #if TZ_EFFECTIVE_SUPERRES >= 2
+    #if TZ_NEED_DIAG_CORNERS
         float3 cSW = lerp(lerp(pDL, pD0, tx), lerp(pL0, c00, tx), ty);
         float3 cSE = lerp(lerp(pD1, pDR, tx), lerp(c10, pR0, tx), ty);
         float3 cNW = lerp(lerp(pL1, c01, tx), lerp(pUL, pU0, tx), ty);
@@ -656,7 +747,7 @@ void TexZeroApplyPhase9PostFromStencil(
 
     [branch] if (yMax - yMin >= 0.015)
     {
-        #if TZ_EFFECTIVE_SUPERRES >= 2
+        #if TZ_NEED_DIAG_CORNERS
             // Domain-match neighbor smoothness to Anti-Mosaic so block seams are never re-amplified
             if (effAm > 0.02)
             {
@@ -671,9 +762,17 @@ void TexZeroApplyPhase9PostFromStencil(
         #if TZ_EFFECTIVE_SUPERRES == 1
             colRgb = TexZeroApplyRcas(colRgb, cN, cS, cW, cE, effSr);
         #elif TZ_EFFECTIVE_SUPERRES == 2
-            colRgb = TexZeroApplyAnime4kAndRcas(colRgb, cSW, cS, cSE, cW, cE, cNW, cN, cNE, effSr);
-        #elif TZ_EFFECTIVE_SUPERRES == 3 && defined(TZ_HAS_SR_CNN) && defined(UNITY_PASS_FORWARDBASE)
-            colRgb = TexZeroApplyTinySrCnn(colRgb, cSW, cS, cSE, cW, cE, cNW, cN, cNE, effSr);
+            #if TZ_GPU_PERF_TIER == 1
+                colRgb = TexZeroApplyAnime4kFast5AndRcas(colRgb, cN, cS, cW, cE, effSr);
+            #else
+                colRgb = TexZeroApplyAnime4kAndRcas(colRgb, cSW, cS, cSE, cW, cE, cNW, cN, cNE, effSr);
+            #endif
+        #elif TZ_EFFECTIVE_SUPERRES == 3 && defined(UNITY_PASS_FORWARDBASE)
+            #if defined(TZ_HAS_SR_CNN_FAST5)
+                colRgb = TexZeroApplyTinySrCnnFast5(colRgb, cN, cS, cW, cE, effSr);
+            #elif defined(TZ_HAS_SR_CNN)
+                colRgb = TexZeroApplyTinySrCnn(colRgb, cSW, cS, cSE, cW, cE, cNW, cN, cNE, effSr);
+            #endif
         #endif
 
         #if TZ_EFFECTIVE_MICRO_NORMAL > 0
@@ -954,7 +1053,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
 
                     float3 pL0 = c00.rgb, pL1 = c01.rgb, pR0 = c10.rgb, pR1 = c11.rgb;
                     float3 pD0 = c00.rgb, pD1 = c10.rgb, pU0 = c01.rgb, pU1 = c11.rgb;
-                    #if TZ_EFFECTIVE_SUPERRES >= 2
+                    #if TZ_NEED_DIAG_CORNERS
                         float3 pDL = c00.rgb, pDR = c10.rgb, pUL = c01.rgb, pUR = c11.rgb;
                         const uint kMax = 12u;
                     #else
@@ -970,7 +1069,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                         else if (k == 4u) qUv = float2(u00.x, vM1);
                         else if (k == 5u) qUv = float2(u11.x, vM1);
                         else if (k == 6u) qUv = float2(u00.x, vP2);
-                        #if TZ_EFFECTIVE_SUPERRES >= 2
+                        #if TZ_NEED_DIAG_CORNERS
                         else if (k == 7u) qUv = float2(u11.x, vP2);
                         else if (k == 8u) qUv = float2(uM1, vM1);
                         else if (k == 9u) qUv = float2(uP2, vM1);
@@ -988,7 +1087,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                         else if (k == 4u) pD0 = qc;
                         else if (k == 5u) pD1 = qc;
                         else if (k == 6u) pU0 = qc;
-                        #if TZ_EFFECTIVE_SUPERRES >= 2
+                        #if TZ_NEED_DIAG_CORNERS
                         else if (k == 7u) pU1 = qc;
                         else if (k == 8u) pDL = qc;
                         else if (k == 9u) pDR = qc;
@@ -1014,7 +1113,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                     #if (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
                     if (effSr > 0.01 || effMn > 0.01)
                     {
-                        #if TZ_EFFECTIVE_SUPERRES < 2
+                        #if !TZ_NEED_DIAG_CORNERS
                             float3 pDL = c00.rgb, pDR = c10.rgb, pUL = c01.rgb, pUR = c11.rgb;
                         #endif
                         TexZeroApplyPhase9PostFromStencil(
@@ -1222,7 +1321,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
 
                     float3 pL0 = c00.rgb, pL1 = c01.rgb, pR0 = c10.rgb, pR1 = c11.rgb;
                     float3 pD0 = c00.rgb, pD1 = c10.rgb, pU0 = c01.rgb, pU1 = c11.rgb;
-                    #if TZ_EFFECTIVE_SUPERRES >= 2
+                    #if TZ_NEED_DIAG_CORNERS
                         float3 pDL = c00.rgb, pDR = c10.rgb, pUL = c01.rgb, pUR = c11.rgb;
                         const uint kMax = 12u;
                     #else
@@ -1238,7 +1337,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                         else if (k == 4u) qUv = float2(u00.x, vM1);
                         else if (k == 5u) qUv = float2(u11.x, vM1);
                         else if (k == 6u) qUv = float2(u00.x, vP2);
-                        #if TZ_EFFECTIVE_SUPERRES >= 2
+                        #if TZ_NEED_DIAG_CORNERS
                         else if (k == 7u) qUv = float2(u11.x, vP2);
                         else if (k == 8u) qUv = float2(uM1, vM1);
                         else if (k == 9u) qUv = float2(uP2, vM1);
@@ -1256,7 +1355,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                         else if (k == 4u) pD0 = qc;
                         else if (k == 5u) pD1 = qc;
                         else if (k == 6u) pU0 = qc;
-                        #if TZ_EFFECTIVE_SUPERRES >= 2
+                        #if TZ_NEED_DIAG_CORNERS
                         else if (k == 7u) pU1 = qc;
                         else if (k == 8u) pDL = qc;
                         else if (k == 9u) pDR = qc;
@@ -1282,7 +1381,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                     #if (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
                     if (effSr > 0.01 || effMn > 0.01)
                     {
-                        #if TZ_EFFECTIVE_SUPERRES < 2
+                        #if !TZ_NEED_DIAG_CORNERS
                             float3 pDL = c00.rgb, pDR = c10.rgb, pUL = c01.rgb, pUR = c11.rgb;
                         #endif
                         TexZeroApplyPhase9PostFromStencil(
@@ -1572,7 +1671,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
 
                         float3 pL0 = c00.rgb, pL1 = c01.rgb, pR0 = c10.rgb, pR1 = c11.rgb;
                         float3 pD0 = c00.rgb, pD1 = c10.rgb, pU0 = c01.rgb, pU1 = c11.rgb;
-                        #if TZ_EFFECTIVE_SUPERRES >= 2
+                        #if TZ_NEED_DIAG_CORNERS
                             float3 pDL = c00.rgb, pDR = c10.rgb, pUL = c01.rgb, pUR = c11.rgb;
                             const uint kMax = 12u;
                         #else
@@ -1588,7 +1687,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                             else if (k == 4u) qUv = float2(u00.x, vM1);
                             else if (k == 5u) qUv = float2(u11.x, vM1);
                             else if (k == 6u) qUv = float2(u00.x, vP2);
-                            #if TZ_EFFECTIVE_SUPERRES >= 2
+                            #if TZ_NEED_DIAG_CORNERS
                             else if (k == 7u) qUv = float2(u11.x, vP2);
                             else if (k == 8u) qUv = float2(uM1, vM1);
                             else if (k == 9u) qUv = float2(uP2, vM1);
@@ -1606,7 +1705,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                             else if (k == 4u) pD0 = qc;
                             else if (k == 5u) pD1 = qc;
                             else if (k == 6u) pU0 = qc;
-                            #if TZ_EFFECTIVE_SUPERRES >= 2
+                            #if TZ_NEED_DIAG_CORNERS
                             else if (k == 7u) pU1 = qc;
                             else if (k == 8u) pDL = qc;
                             else if (k == 9u) pDR = qc;
@@ -1632,7 +1731,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                         #if (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
                         if (effSr > 0.01 || effMn > 0.01)
                         {
-                            #if TZ_EFFECTIVE_SUPERRES < 2
+                            #if !TZ_NEED_DIAG_CORNERS
                                 float3 pDL = c00.rgb, pDR = c10.rgb, pUL = c01.rgb, pUR = c11.rgb;
                             #endif
                             TexZeroApplyPhase9PostFromStencil(
@@ -1975,7 +2074,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
 
                         float3 pL0 = c00, pL1 = c01, pR0 = c10, pR1 = c11;
                         float3 pD0 = c00, pD1 = c10, pU0 = c01, pU1 = c11;
-                        #if TZ_EFFECTIVE_SUPERRES >= 2
+                        #if TZ_NEED_DIAG_CORNERS
                             float3 pDL = c00, pDR = c10, pUL = c01, pUR = c11;
                             const uint kMax = 12u;
                         #else
@@ -1991,7 +2090,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                             else if (k == 4u) qUv = float2(u00.x, vM1);
                             else if (k == 5u) qUv = float2(u11.x, vM1);
                             else if (k == 6u) qUv = float2(u00.x, vP2);
-                            #if TZ_EFFECTIVE_SUPERRES >= 2
+                            #if TZ_NEED_DIAG_CORNERS
                             else if (k == 7u) qUv = float2(u11.x, vP2);
                             else if (k == 8u) qUv = float2(uM1, vM1);
                             else if (k == 9u) qUv = float2(uP2, vM1);
@@ -2009,7 +2108,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                             else if (k == 4u) pD0 = qc;
                             else if (k == 5u) pD1 = qc;
                             else if (k == 6u) pU0 = qc;
-                            #if TZ_EFFECTIVE_SUPERRES >= 2
+                            #if TZ_NEED_DIAG_CORNERS
                             else if (k == 7u) pU1 = qc;
                             else if (k == 8u) pDL = qc;
                             else if (k == 9u) pDR = qc;
@@ -2035,7 +2134,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                         #if (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
                         if (effSr > 0.01 || effMn > 0.01)
                         {
-                            #if TZ_EFFECTIVE_SUPERRES < 2
+                            #if !TZ_NEED_DIAG_CORNERS
                                 float3 pDL = c00, pDR = c10, pUL = c01, pUR = c11;
                             #endif
                             TexZeroApplyPhase9PostFromStencil(

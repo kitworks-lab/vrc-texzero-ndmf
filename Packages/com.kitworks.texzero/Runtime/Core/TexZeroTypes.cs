@@ -69,6 +69,16 @@ namespace KitWorks.TexZero.Core
         FineGrain = 4
     }
 
+    /// <summary>
+    /// Phase 10 GPU performance / approximation tier (switchable between full quality and fast approximations).
+    /// </summary>
+    public enum TexZeroGpuPerfTier
+    {
+        QualityFull = 0,
+        BalancedFast5 = 1,
+        UltraFastQuad = 2
+    }
+
     public enum TexZeroQualityPreset
     {
         Light = 0,

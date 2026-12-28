@@ -75,6 +75,9 @@ namespace KitWorks.TexZero.Core
         public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
         public bool DisableTileHeaderCache = false; // Phase 10 #1 diagnostics/testing: verifies 0.0000 diff parity & GPU ablation
 
+        // Phase 10: GPU Perf Tier (#2 BalancedFast5 / #3 UltraFastQuad)
+        public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
+
         // Phase 9: High-Resolution Expression (+0.00 MB VRAM)
         public TexZeroSuperResMode SuperResMode = TexZeroSuperResMode.Off;
         public float SuperResStrength = 0.65f;
@@ -179,10 +182,19 @@ namespace KitWorks.TexZero.Core
             defines.AppendLine("        #define TZ_SUPERRES_MODE " + effSuperResMode);
             defines.AppendLine("        #define TZ_MICRO_NORMAL_ENABLED " + (effMicroNormal ? "1" : "0"));
             defines.AppendLine("        #define TZ_PROC_DETAIL_MODE " + effProcDetail);
+            defines.AppendLine("        #define TZ_GPU_PERF_TIER " + (int)payload.GpuPerfTier);
             if (srCnnActive)
             {
-                defines.AppendLine("        #define TZ_HAS_SR_CNN 1");
-                bakedSlots.Add("TinySrCnn(496B,+" + payload.TinySrCnn.ValPsnrGainDb.ToString("F2", CultureInfo.InvariantCulture) + "dB)");
+                if (payload.TinySrCnn.IsFast5)
+                {
+                    defines.AppendLine("        #define TZ_HAS_SR_CNN_FAST5 1");
+                    bakedSlots.Add("TinySrCnnFast5(96B,+" + payload.TinySrCnn.ValPsnrGainDb.ToString("F2", CultureInfo.InvariantCulture) + "dB)");
+                }
+                else
+                {
+                    defines.AppendLine("        #define TZ_HAS_SR_CNN 1");
+                    bakedSlots.Add("TinySrCnn(496B,+" + payload.TinySrCnn.ValPsnrGainDb.ToString("F2", CultureInfo.InvariantCulture) + "dB)");
+                }
             }
             else if (effSuperResMode == (int)TexZeroSuperResMode.RcasOnly)
             {
@@ -718,18 +730,36 @@ namespace KitWorks.TexZero.Core
             if (srCnnActive)
             {
                 sb.AppendLine("        #if defined(UNITY_PASS_FORWARDBASE)");
-                sb.AppendLine("        static const float4 _TZ_SrW[31] = {");
-                Float4[] srw = payload.TinySrCnn.PackedWeights;
-                for (int i = 0; i < TinySrCnnResult.PackedFloat4Count; i++)
+                if (payload.TinySrCnn.IsFast5)
                 {
-                    Float4 v = srw[i];
-                    sb.AppendFormat(
-                        CultureInfo.InvariantCulture,
-                        "            float4({0:F6}, {1:F6}, {2:F6}, {3:F6}){4}\n",
-                        v.X, v.Y, v.Z, v.W,
-                        i + 1 < TinySrCnnResult.PackedFloat4Count ? "," : "");
+                    sb.AppendLine("        static const float4 _TZ_SrW5[6] = {");
+                    Float4[] srw = payload.TinySrCnn.PackedWeights;
+                    for (int i = 0; i < TinySrCnnResult.Fast5PackedFloat4Count; i++)
+                    {
+                        Float4 v = srw[i];
+                        sb.AppendFormat(
+                            CultureInfo.InvariantCulture,
+                            "            float4({0:F6}, {1:F6}, {2:F6}, {3:F6}){4}\n",
+                            v.X, v.Y, v.Z, v.W,
+                            i + 1 < TinySrCnnResult.Fast5PackedFloat4Count ? "," : "");
+                    }
+                    sb.AppendLine("        };");
                 }
-                sb.AppendLine("        };");
+                else
+                {
+                    sb.AppendLine("        static const float4 _TZ_SrW[31] = {");
+                    Float4[] srw = payload.TinySrCnn.PackedWeights;
+                    for (int i = 0; i < TinySrCnnResult.PackedFloat4Count; i++)
+                    {
+                        Float4 v = srw[i];
+                        sb.AppendFormat(
+                            CultureInfo.InvariantCulture,
+                            "            float4({0:F6}, {1:F6}, {2:F6}, {3:F6}){4}\n",
+                            v.X, v.Y, v.Z, v.W,
+                            i + 1 < TinySrCnnResult.PackedFloat4Count ? "," : "");
+                    }
+                    sb.AppendLine("        };");
+                }
                 sb.AppendLine("        #endif");
             }
             sb.AppendLine("        #endif");
