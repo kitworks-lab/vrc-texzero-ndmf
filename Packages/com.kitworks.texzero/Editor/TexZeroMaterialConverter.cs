@@ -36,10 +36,21 @@ namespace KitWorks.TexZero.Editor
         public string Note;
     }
 
+    public sealed class TexZeroSkippedMaterialEntry
+    {
+        public Material Material;
+        public string MaterialName;
+        public string ShaderName;
+        public TexZeroSkipCategory Category;
+        public string SkipCode;
+        public string Reason;
+    }
+
     public sealed class TexZeroBuildReport
     {
         public readonly List<TexZeroMaterialReportEntry> Entries = new List<TexZeroMaterialReportEntry>();
         public readonly List<string> SkippedNonLilToonMaterials = new List<string>();
+        public readonly List<TexZeroSkippedMaterialEntry> SkippedMaterials = new List<TexZeroSkippedMaterialEntry>();
         public long TotalOriginalBytes;
         public long TotalFinalBytes;
         public long UniqueAvatarOriginalBytes;
@@ -263,8 +274,8 @@ namespace KitWorks.TexZero.Editor
         };
 
         /// <summary>
-        /// Single source of truth for collecting all lilToon-compatible materials (including inactive GameObjects
-        /// and auxiliary/option parts) plus skipped non-lilToon materials across an avatar hierarchy.
+        /// Single source of truth for collecting all eligible standard lilToon materials (including inactive GameObjects
+        /// and auxiliary/option parts) plus skipped non-lilToon / special lilToon materials across an avatar hierarchy.
         /// Used identically by PreBakeAllEligibleMaterials, TexZeroPlugin.Execute, TexZeroPreviewFilter, and Inspector Scan.
         /// </summary>
         public static void CollectAvatarMaterials(
@@ -273,9 +284,25 @@ namespace KitWorks.TexZero.Editor
             out List<Material> orderedMaterials,
             out List<Material> skippedNonLilToonMaterials)
         {
+            CollectAvatarMaterials(
+                avatarRoot,
+                out materialUsers,
+                out orderedMaterials,
+                out skippedNonLilToonMaterials,
+                out _);
+        }
+
+        public static void CollectAvatarMaterials(
+            GameObject avatarRoot,
+            out Dictionary<Material, List<(Renderer renderer, int submeshIndex)>> materialUsers,
+            out List<Material> orderedMaterials,
+            out List<Material> skippedNonLilToonMaterials,
+            out List<TexZeroSkippedMaterialEntry> skippedEntries)
+        {
             materialUsers = new Dictionary<Material, List<(Renderer renderer, int submeshIndex)>>();
             orderedMaterials = new List<Material>();
             skippedNonLilToonMaterials = new List<Material>();
+            skippedEntries = new List<TexZeroSkippedMaterialEntry>();
             if (avatarRoot == null) return;
 
             var seenSkipped = new HashSet<Material>();
@@ -290,9 +317,22 @@ namespace KitWorks.TexZero.Editor
                 {
                     Material m = mats[sm];
                     if (m == null) continue;
-                    if (!TexZeroShaderResolver.IsLilToonCompatible(m.shader))
+                    TexZeroShaderEligibilityResult eval = TexZeroShaderResolver.EvaluateMaterialShader(m);
+                    if (!eval.IsEligible)
                     {
-                        if (seenSkipped.Add(m)) skippedNonLilToonMaterials.Add(m);
+                        if (seenSkipped.Add(m))
+                        {
+                            skippedNonLilToonMaterials.Add(m);
+                            skippedEntries.Add(new TexZeroSkippedMaterialEntry
+                            {
+                                Material = m,
+                                MaterialName = m.name,
+                                ShaderName = m.shader != null ? m.shader.name : "<null>",
+                                Category = eval.SkipCategory,
+                                SkipCode = eval.SkipCode,
+                                Reason = eval.Reason
+                            });
+                        }
                         continue;
                     }
                     if (!materialUsers.TryGetValue(m, out var list))
@@ -340,7 +380,7 @@ namespace KitWorks.TexZero.Editor
                     for (int sm = 0; sm < shared.Length; sm++)
                     {
                         Material m = shared[sm];
-                        if (m == null || !TexZeroShaderResolver.IsLilToonCompatible(m.shader)) continue;
+                        if (m == null || !TexZeroShaderResolver.IsLilToonCompatible(m)) continue;
                         if (!usersMap.TryGetValue(m, out var list))
                         {
                             list = new List<(Renderer, int)>();

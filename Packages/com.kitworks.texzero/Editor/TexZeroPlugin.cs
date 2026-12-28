@@ -126,17 +126,18 @@ namespace KitWorks.TexZero.Editor
                     avatarRoot,
                     out Dictionary<Material, List<(Renderer renderer, int submeshIndex)>> materialUsers,
                     out List<Material> orderedMaterials,
-                    out List<Material> skippedNonLilToonMaterials);
+                    out _,
+                    out List<TexZeroSkippedMaterialEntry> skippedEntries);
 
-                for (int s = 0; s < skippedNonLilToonMaterials.Count; s++)
+                for (int s = 0; s < skippedEntries.Count; s++)
                 {
-                    Material skipped = skippedNonLilToonMaterials[s];
-                    string shName = skipped != null && skipped.shader != null ? skipped.shader.name : "<null>";
-                    report.SkippedNonLilToonMaterials.Add($"{skipped?.name} ({shName})");
+                    TexZeroSkippedMaterialEntry se = skippedEntries[s];
+                    report.SkippedMaterials.Add(se);
+                    report.SkippedNonLilToonMaterials.Add($"{se.MaterialName} ({se.ShaderName}) [{se.SkipCode}]");
                 }
-                if (report.SkippedNonLilToonMaterials.Count > 0)
+                if (report.SkippedMaterials.Count > 0)
                 {
-                    Debug.Log($"[TexZero] Safely skipped {report.SkippedNonLilToonMaterials.Count} non-lilToon material(s): {string.Join(", ", report.SkippedNonLilToonMaterials)}");
+                    Debug.Log($"[TexZero] Safely skipped {report.SkippedMaterials.Count} protected/non-eligible material(s): {string.Join(", ", report.SkippedNonLilToonMaterials)}");
                 }
 
                 var materialClones = new Dictionary<Material, Material>();

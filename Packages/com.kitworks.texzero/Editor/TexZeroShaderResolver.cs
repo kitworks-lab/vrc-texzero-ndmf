@@ -11,38 +11,52 @@ namespace KitWorks.TexZero.Editor
         public static bool IsLilToonCompatible(Shader shader)
         {
             if (shader == null) return false;
-            string n = shader.name;
-            if (string.IsNullOrEmpty(n)) return false;
-            return n.Equals("lilToon", StringComparison.Ordinal)
-                || n.StartsWith("Hidden/lilToon", StringComparison.Ordinal)
-                || n.StartsWith("_lil/", StringComparison.Ordinal)
-                || n.StartsWith("TexZero/lilToon", StringComparison.Ordinal)
-                || n.StartsWith("Hidden/TexZero/Packed_", StringComparison.Ordinal)
-                || n.StartsWith("Hidden/TexZero/Baked_", StringComparison.Ordinal);
+            return TexZeroLilToonPolicy.EvaluateShaderEligibility(shader.name).IsEligible;
+        }
+
+        public static bool IsLilToonCompatible(Material material)
+        {
+            return EvaluateMaterialShader(material).IsEligible;
+        }
+
+        public static TexZeroShaderEligibilityResult EvaluateMaterialShader(Material material)
+        {
+            if (material == null || material.shader == null)
+            {
+                return TexZeroLilToonPolicy.EvaluateShaderEligibility(null);
+            }
+
+            string name = material.shader.name ?? string.Empty;
+            TexZeroMultiShaderState multiState = default;
+            if (name.IndexOf("Multi", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (material.HasProperty("_TransparentMode"))
+                {
+                    multiState.HasTransparentMode = true;
+                    multiState.TransparentMode = Mathf.RoundToInt(material.GetFloat("_TransparentMode"));
+                }
+                if (material.HasProperty("_UseOutline"))
+                    multiState.UseOutline = material.GetFloat("_UseOutline") > 0.5f;
+                if (material.HasProperty("_AsOverlay"))
+                    multiState.AsOverlay = material.GetFloat("_AsOverlay") > 0.5f;
+                if (material.HasProperty("_UseClippingCanceller"))
+                    multiState.UseClippingCanceller = material.GetFloat("_UseClippingCanceller") > 0.5f;
+            }
+
+            return TexZeroLilToonPolicy.EvaluateShaderEligibility(name, multiState);
         }
 
         public static LilToonRenderVariant ClassifyVariant(Material material)
         {
             if (material == null || material.shader == null) return LilToonRenderVariant.Opaque;
-            string name = material.shader.name ?? string.Empty;
+            TexZeroShaderEligibilityResult eval = EvaluateMaterialShader(material);
+            if (eval.IsEligible)
+                return eval.RenderVariant;
 
+            string name = material.shader.name ?? string.Empty;
             bool hasOutline = name.IndexOf("Outline", StringComparison.OrdinalIgnoreCase) >= 0;
             bool isCutout = name.IndexOf("Cutout", StringComparison.OrdinalIgnoreCase) >= 0;
             bool isTransparent = name.IndexOf("Transparent", StringComparison.OrdinalIgnoreCase) >= 0;
-
-            // Handle lilToonMulti dynamic properties
-            if (name.IndexOf("Multi", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                if (material.HasProperty("_UseOutline") && material.GetFloat("_UseOutline") > 0.5f)
-                    hasOutline = true;
-                if (material.HasProperty("_TransparentMode"))
-                {
-                    int tm = Mathf.RoundToInt(material.GetFloat("_TransparentMode"));
-                    isCutout = tm == 1 || tm == 5;
-                    isTransparent = tm == 2 || tm == 3 || tm == 4 || tm == 6;
-                }
-            }
-
             if (isTransparent)
                 return hasOutline ? LilToonRenderVariant.TransparentOutline : LilToonRenderVariant.Transparent;
             if (isCutout)

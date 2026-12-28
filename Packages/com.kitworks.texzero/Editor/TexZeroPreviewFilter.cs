@@ -111,7 +111,7 @@ namespace KitWorks.TexZero.Editor
                 for (int sm = 0; sm < mats.Length; sm++)
                 {
                     Material m = mats[sm];
-                    if (m == null || !TexZeroShaderResolver.IsLilToonCompatible(m.shader)) continue;
+                    if (m == null || !TexZeroShaderResolver.IsLilToonCompatible(m)) continue;
                     if (!materialUsers.TryGetValue(m, out var list))
                     {
                         list = new List<(Renderer, int)>();
@@ -226,7 +226,7 @@ namespace KitWorks.TexZero.Editor
             if (mats == null) return false;
             for (int i = 0; i < mats.Length; i++)
             {
-                if (mats[i] != null && TexZeroShaderResolver.IsLilToonCompatible(mats[i].shader))
+                if (mats[i] != null && TexZeroShaderResolver.IsLilToonCompatible(mats[i]))
                     return true;
             }
             return false;

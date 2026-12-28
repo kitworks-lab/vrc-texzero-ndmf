@@ -78,6 +78,7 @@ namespace KitWorks.TexZero.Editor
         }
 
         private readonly List<MaterialScanRow> _rows = new List<MaterialScanRow>();
+        private readonly List<TexZeroSkippedMaterialEntry> _skippedRows = new List<TexZeroSkippedMaterialEntry>();
         private TexZeroAvatarGuardScanResult _lastGuardScan;
         private bool _scanned;
         private Material _previewMaterial;
@@ -252,6 +253,7 @@ namespace KitWorks.TexZero.Editor
 
             EditorGUILayout.Space(6);
             DrawMaterialTable(optimizer);
+            DrawSkippedMaterialsSection();
 
             if (_previewOrigTex != null && _previewDecodedTex != null)
             {
@@ -671,7 +673,7 @@ namespace KitWorks.TexZero.Editor
 
             EditorGUILayout.BeginVertical("helpbox");
             EditorGUILayout.LabelField(
-                $"Materials: {_rows.Count}  |  Unique Textures: {uniqueTexCount} ({VramEstimator.BytesToMegabytes(totalOrig):F2} MB)  |  Est. Shader Blob: {estTotalBlobKb:F1} KB",
+                $"Materials: {_rows.Count} eligible, {_skippedRows.Count} auto-skipped  |  Unique Textures: {uniqueTexCount} ({VramEstimator.BytesToMegabytes(totalOrig):F2} MB)  |  Est. Shader Blob: {estTotalBlobKb:F1} KB",
                 EditorStyles.boldLabel);
             EditorGUILayout.LabelField(
                 $"NDMF Live Preview: {(previewOn ? "ACTIVE" : "OFF")}  |  Filter: {optimizer.DefaultBlockFilter}  |  UV Repack: {(optimizer.EnableImportanceUvRepack ? "ON" : "OFF")}  |  Guard: {(optimizer.RespectAnimatorGuards ? "ON" : "OFF")} ({guardedCount}/{scannedClips} clips)",
@@ -1106,6 +1108,26 @@ namespace KitWorks.TexZero.Editor
             }
         }
 
+        private void DrawSkippedMaterialsSection()
+        {
+            if (_skippedRows.Count == 0) return;
+            EditorGUILayout.Space(6);
+            EditorGUILayout.BeginVertical("box");
+            EditorGUILayout.LabelField($"Auto-Protected / Skipped Materials ({_skippedRows.Count})", EditorStyles.boldLabel);
+            for (int i = 0; i < _skippedRows.Count; i++)
+            {
+                TexZeroSkippedMaterialEntry s = _skippedRows[i];
+                EditorGUILayout.BeginHorizontal();
+                using (new EditorGUI.DisabledScope(true))
+                {
+                    EditorGUILayout.ObjectField(s.Material, typeof(Material), false, GUILayout.Width(160));
+                }
+                EditorGUILayout.LabelField($"[{s.SkipCode}] {s.Reason}", EditorStyles.miniLabel);
+                EditorGUILayout.EndHorizontal();
+            }
+            EditorGUILayout.EndVertical();
+        }
+
         private void DrawPreviewPanel()
         {
             EditorGUILayout.BeginVertical("box");
@@ -1294,6 +1316,7 @@ namespace KitWorks.TexZero.Editor
         private void ScanAvatar(TexZeroAvatarOptimizer optimizer)
         {
             _rows.Clear();
+            _skippedRows.Clear();
             _scanned = true;
             if (optimizer == null) return;
 
@@ -1305,7 +1328,9 @@ namespace KitWorks.TexZero.Editor
                     optimizer.gameObject,
                     out Dictionary<Material, List<(Renderer renderer, int submeshIndex)>> materialUsers,
                     out List<Material> ordered,
-                    out _);
+                    out _,
+                    out List<TexZeroSkippedMaterialEntry> skippedEntries);
+                _skippedRows.AddRange(skippedEntries);
 
                 Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
                     optimizer, ordered, materialUsers);
