@@ -309,6 +309,7 @@ namespace KitWorks.TexZero.Editor
             if (avatarRoot == null) return;
 
             var seenSkipped = new HashSet<Material>();
+            var seenEffectPairs = new HashSet<(Material, string)>();
             Renderer[] renderers = avatarRoot.GetComponentsInChildren<Renderer>(true);
             for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
             {
@@ -316,6 +317,33 @@ namespace KitWorks.TexZero.Editor
                 if (r == null) continue;
                 Material[] mats = r.sharedMaterials;
                 if (mats == null) continue;
+
+                // Phase 15: Safely auto-skip ParticleSystemRenderer / TrailRenderer / LineRenderer / SpriteRenderer
+                // (even when sharing a lilToon material with a SkinnedMeshRenderer, the effect renderer keeps its original material untouched!)
+                if (!TexZeroShaderResolver.IsEligibleMeshRenderer(r))
+                {
+                    string rendTypeName = r.GetType().Name;
+                    string skipCode = TexZeroLilToonPolicy.BuildEffectRendererSkipCode(rendTypeName);
+                    for (int sm = 0; sm < mats.Length; sm++)
+                    {
+                        Material m = mats[sm];
+                        if (m == null) continue;
+                        if (seenEffectPairs.Add((m, rendTypeName)))
+                        {
+                            skippedEntries.Add(new TexZeroSkippedMaterialEntry
+                            {
+                                Material = m,
+                                MaterialName = m.name,
+                                ShaderName = m.shader != null ? m.shader.name : "<null>",
+                                Category = TexZeroSkipCategory.EffectRenderer,
+                                SkipCode = skipCode,
+                                Reason = $"Effect renderer '{r.name}' ({rendTypeName}) is auto-protected; original material preserved."
+                            });
+                        }
+                    }
+                    continue;
+                }
+
                 for (int sm = 0; sm < mats.Length; sm++)
                 {
                     Material m = mats[sm];
@@ -377,7 +405,7 @@ namespace KitWorks.TexZero.Editor
                 for (int r = 0; r < renderers.Length; r++)
                 {
                     Renderer rend = renderers[r];
-                    if (rend == null) continue;
+                    if (rend == null || !TexZeroShaderResolver.IsEligibleMeshRenderer(rend)) continue;
                     Material[] shared = rend.sharedMaterials;
                     if (shared == null) continue;
                     for (int sm = 0; sm < shared.Length; sm++)

@@ -52,7 +52,7 @@ namespace KitWorks.TexZero.Editor
                 for (int r = 0; r < renderers.Length; r++)
                 {
                     Renderer rend = renderers[r];
-                    if (rend == null) continue;
+                    if (rend == null || !TexZeroShaderResolver.IsEligibleMeshRenderer(rend)) continue;
                     Material[] mats = context.Observe(rend, x => x != null ? x.sharedMaterials : Array.Empty<Material>(), MaterialsSequenceEqual);
                     if (HasAnyLilToonMaterial(mats))
                     {
@@ -106,6 +106,7 @@ namespace KitWorks.TexZero.Editor
             for (int i = 0; i < pairList.Count; i++)
             {
                 Renderer proxy = pairList[i].proxy;
+                if (!TexZeroShaderResolver.IsEligibleMeshRenderer(proxy)) continue;
                 Material[] mats = proxy.sharedMaterials;
                 if (mats == null) continue;
                 for (int sm = 0; sm < mats.Length; sm++)
@@ -203,6 +204,7 @@ namespace KitWorks.TexZero.Editor
                 for (int i = 0; i < pairList.Count; i++)
                 {
                     Renderer proxy = pairList[i].proxy;
+                    if (!TexZeroShaderResolver.IsEligibleMeshRenderer(proxy)) continue;
                     Material[] mats = proxy.sharedMaterials;
                     if (mats == null) continue;
                     bool modified = false;

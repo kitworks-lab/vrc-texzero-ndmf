@@ -230,14 +230,15 @@ namespace KitWorks.TexZero.Editor
                     }
                 }
 
-                // Rebind converted cloned materials onto renderers (including inactive GameObjects)
+                // Rebind converted cloned materials ONLY onto eligible SkinnedMeshRenderer / MeshRenderer components
+                // (never mutating ParticleSystemRenderer / TrailRenderer / LineRenderer / SpriteRenderer even if they share a material!)
                 Renderer[] renderers = avatarRoot.GetComponentsInChildren<Renderer>(true);
                 if (materialClones.Count > 0)
                 {
                     for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
                     {
                         Renderer r = renderers[rIdx];
-                        if (r == null) continue;
+                        if (r == null || !TexZeroShaderResolver.IsEligibleMeshRenderer(r)) continue;
                         Material[] mats = r.sharedMaterials;
                         if (mats == null) continue;
                         bool modified = false;
@@ -292,7 +293,7 @@ namespace KitWorks.TexZero.Editor
                 var seenMats = new HashSet<Material>();
                 for (int r = 0; r < renderers.Length; r++)
                 {
-                    if (renderers[r] == null) continue;
+                    if (renderers[r] == null || !TexZeroShaderResolver.IsEligibleMeshRenderer(renderers[r])) continue;
                     Material[] mats = renderers[r].sharedMaterials;
                     if (mats == null) continue;
                     for (int sm = 0; sm < mats.Length; sm++)
@@ -424,7 +425,7 @@ namespace KitWorks.TexZero.Editor
                     for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
                     {
                         Renderer r = renderers[rIdx];
-                        if (r == null) continue;
+                        if (r == null || !TexZeroShaderResolver.IsEligibleMeshRenderer(r)) continue;
                         Material[] mats = r.sharedMaterials;
                         if (mats == null) continue;
                         bool modified = false;

@@ -8,6 +8,12 @@ namespace KitWorks.TexZero.Editor
 {
     public static class TexZeroShaderResolver
     {
+        public static bool IsEligibleMeshRenderer(Renderer renderer)
+        {
+            if (renderer == null) return false;
+            return renderer is SkinnedMeshRenderer || renderer is MeshRenderer;
+        }
+
         public static bool IsLilToonCompatible(Shader shader)
         {
             if (shader == null) return false;
