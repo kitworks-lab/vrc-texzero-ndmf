@@ -321,7 +321,7 @@ namespace KitWorks.TexZero.Core
             float tx, float ty, float fp,
             float strength, float threshold)
         {
-            float fpFade = Clamp01((1.15f - fp) * 2.5f);
+            float fpFade = Clamp01((1.35f - fp) * 2.2f);
             float baseStr = Clamp01(strength) * fpFade;
             if (baseStr <= 0.002f) return colRgb;
 
@@ -338,7 +338,7 @@ namespace KitWorks.TexZero.Core
             float effCrisp = baseStr * edgeGate;
             if (effCrisp <= 0.002f) return colRgb;
 
-            float aaHalf = Math.Max(0.035f, Math.Min(0.45f, fp * 0.55f));
+            float aaHalf = Math.Max(0.030f, Math.Min(0.32f, fp * 0.34f));
 
             float hContrast = Math.Max(dH0, dH1);
             float vContrast = Math.Max(dV0, dV1);
