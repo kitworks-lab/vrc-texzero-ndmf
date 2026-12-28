@@ -1603,7 +1603,7 @@ namespace KitWorks.TexZero.Editor
         private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroAvatarOptimizer optimizer)
         {
             var sb = new StringBuilder(256);
-            sb.Append("v11a|").Append((int)plan.BakedMainKind)
+            sb.Append("v12a|").Append((int)plan.BakedMainKind)
               .Append('|').Append(plan.MainTexHash ?? "none")
               .Append('|').Append((int)optimizer.QualityPreset)
               .Append('|').Append(plan.PaletteBilinear ? "B" : "N")

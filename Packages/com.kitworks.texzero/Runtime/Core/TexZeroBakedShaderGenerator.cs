@@ -74,6 +74,7 @@ namespace KitWorks.TexZero.Core
         public float AntiMosaicStrength = 0.85f;
         public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
         public bool DisableTileHeaderCache = false; // Phase 10 #1 diagnostics/testing: verifies 0.0000 diff parity & GPU ablation
+        public bool UseSplitConstantArrays = true; // Phase 12: split per-table static const uint4 arrays (0.0000 diff, 3-11x faster FXC!)
 
         // Phase 10/11: GPU Perf Tier (#2 BalancedFast5 / #3 UltraFastQuad), #4 Parabolic Wave, #6 CrispColorBoundary (v1/v2)
         public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
@@ -152,18 +153,49 @@ namespace KitWorks.TexZero.Core
             if (payload == null) throw new ArgumentNullException(nameof(payload));
 
             var blobWords = new List<uint>(8192);
+            var secBlobWords = new List<uint>(1024);
+            var mainAlphaWords = new List<uint>(512);
+            var splitMainArrays = new List<(string arrName, string countMacro, uint[] words)>();
             var defines = new StringBuilder(1024);
             var bakedSlots = new List<string>();
-
-            // Helper: align blobWords to 4-uint (uint4) boundary and append uint[] returning start word & uint4 offset
-            Func<uint[], (int wordOff, int u4Off)> appendAligned = words =>
+            bool useSplit = payload.UseSplitConstantArrays;
+            if (useSplit)
             {
-                while ((blobWords.Count & 3) != 0) blobWords.Add(0u);
-                int wOff = blobWords.Count;
+                defines.AppendLine("        #define TZ_SPLIT_ARRAYS 1");
+            }
+
+            // Helper: align list to 4-uint (uint4) boundary and append uint[] returning start word & uint4 offset
+            Func<List<uint>, uint[], (int wordOff, int u4Off)> appendAlignedTo = (target, words) =>
+            {
+                while ((target.Count & 3) != 0) target.Add(0u);
+                int wOff = target.Count;
                 int u4Off = wOff >> 2;
-                if (words != null) blobWords.AddRange(words);
-                while ((blobWords.Count & 3) != 0) blobWords.Add(0u);
+                if (words != null) target.AddRange(words);
+                while ((target.Count & 3) != 0) target.Add(0u);
                 return (wOff, u4Off);
+            };
+            Func<uint[], (int wordOff, int u4Off)> appendAligned = words => appendAlignedTo(blobWords, words);
+            Func<uint[], (int wordOff, int u4Off)> appendSecAligned = words => appendAlignedTo(useSplit ? secBlobWords : blobWords, words);
+            Action<string, string, uint[]> addSplitArray = (arrName, countMacro, words) =>
+            {
+                uint[] safe = PadToUint4Array(words);
+                splitMainArrays.Add((arrName, countMacro, safe));
+            };
+            Action<uint[], int, int> attachMainSmoothAlpha = (alphaWords, aW, aH) =>
+            {
+                defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
+                if (useSplit)
+                {
+                    var (aWordOff, _) = appendAlignedTo(mainAlphaWords, alphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                }
+                else
+                {
+                    var (aWordOff, _) = appendAligned(alphaWords);
+                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
+                }
+                defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + aW + "u");
+                defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + aH + "u");
             };
 
             // Compile-time filter, anti-mosaic, Phase 9 high-res expression, repacked UV, outline, and pass optimization defines (zero FXC X4121 warnings)
@@ -251,6 +283,7 @@ namespace KitWorks.TexZero.Core
             }
 
             // 1. Pack MainTex payload
+            bool mainShadowNeedsRgbBlob = false;
             if (payload.MainKind == BakedMainEncodingKind.BlockBC1 && payload.MainBlockBc1 != null)
             {
                 BlockBC1Result bc1 = payload.MainBlockBc1;
@@ -262,11 +295,11 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine("        #define TZ_MAIN_BLOCKS_X " + bc1.BlocksX);
                 if (bc1.HasSmoothAlpha && bc1.AlphaWords != null)
                 {
-                    var (aWordOff, _) = appendAligned(bc1.AlphaWords);
-                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + bc1.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + bc1.AlphaHeight + "u");
+                    attachMainSmoothAlpha(bc1.AlphaWords, bc1.AlphaWidth, bc1.AlphaHeight);
+                }
+                else if (HasBc1PunchthroughAlpha(bc1.BlockWords))
+                {
+                    mainShadowNeedsRgbBlob = true;
                 }
                 if (!payload.UseRepackedUv && bc1.UvCrop.IsCropped) AppendUvCropDefine(defines, bc1.UvCrop);
                 bakedSlots.Add("_MainTex(BlockBC1 " + bc1.Width + "px " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
@@ -274,8 +307,18 @@ namespace KitWorks.TexZero.Core
             else if (payload.MainKind == BakedMainEncodingKind.VqBc1 && payload.MainVqBc1 != null)
             {
                 VqBc1Result vq = payload.MainVqBc1;
-                var (_, dictU4) = appendAligned(vq.DictBlockWords);
-                var (idxWordOff, _) = appendAligned(vq.PackedIndexWords);
+                int dictU4 = 0;
+                int idxWordOff = 0;
+                if (useSplit)
+                {
+                    addSplitArray("_TZ_VqDict", "TZ_VQ_DICT_U4S", vq.DictBlockWords);
+                    (idxWordOff, _) = appendAligned(vq.PackedIndexWords);
+                }
+                else
+                {
+                    (_, dictU4) = appendAligned(vq.DictBlockWords);
+                    (idxWordOff, _) = appendAligned(vq.PackedIndexWords);
+                }
                 defines.AppendLine("        #define TZ_MAIN_MODE_VQBC1");
                 defines.AppendLine("        #define TZ_MAIN_DICT_U4_OFF " + dictU4 + "u");
                 defines.AppendLine("        #define TZ_MAIN_IDX_WORD_OFF " + idxWordOff + "u");
@@ -287,11 +330,11 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine("        #define TZ_MAIN_IDX_MASK " + ((1u << vq.BitsPerIndex) - 1u) + "u");
                 if (vq.HasSmoothAlpha && vq.AlphaWords != null)
                 {
-                    var (aWordOff, _) = appendAligned(vq.AlphaWords);
-                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + vq.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + vq.AlphaHeight + "u");
+                    attachMainSmoothAlpha(vq.AlphaWords, vq.AlphaWidth, vq.AlphaHeight);
+                }
+                else if (HasBc1PunchthroughAlpha(vq.DictBlockWords))
+                {
+                    mainShadowNeedsRgbBlob = true;
                 }
                 if (!payload.UseRepackedUv && vq.UvCrop.IsCropped) AppendUvCropDefine(defines, vq.UvCrop);
                 bakedSlots.Add("_MainTex(VQ-BC1 " + vq.Width + "px D=" + vq.DictSize + " " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
@@ -311,6 +354,7 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine("        #define TZ_MAIN_PPU " + pal.PixelsPerUint);
                 defines.AppendLine("        #define TZ_MAIN_PAL_MASK " + ((1u << pal.BitsPerPixel) - 1u) + "u");
                 if (payload.MainUvCrop.IsCropped) AppendUvCropDefine(defines, payload.MainUvCrop);
+                mainShadowNeedsRgbBlob = true;
                 bakedSlots.Add("_MainTex(PackedPal " + pal.GridWidth + "px)");
             }
             else if (payload.MainKind == BakedMainEncodingKind.BlockDct && payload.MainBlockDct != null)
@@ -327,11 +371,7 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine("        #define TZ_MAIN_BLOCKS_Y " + dct.BlocksY);
                 if (dct.HasVaryingAlpha && dct.AlphaWords != null)
                 {
-                    var (aWordOff, _) = appendAligned(dct.AlphaWords);
-                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + dct.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + dct.AlphaHeight + "u");
+                    attachMainSmoothAlpha(dct.AlphaWords, dct.AlphaWidth, dct.AlphaHeight);
                 }
                 if (!payload.UseRepackedUv && dct.UvCrop.IsCropped) AppendUvCropDefine(defines, dct.UvCrop);
                 bakedSlots.Add("_MainTex(BlockDCT " + dct.Width + "px " + (dct.WordsPerBlock == 4 ? "2bpp" : "1bpp") + " " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
@@ -339,9 +379,19 @@ namespace KitWorks.TexZero.Core
             else if (payload.MainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 && payload.MainAdaptiveVqBc1 != null)
             {
                 AdaptiveVqBc1Result avq = payload.MainAdaptiveVqBc1;
-                var (hdrWordOff, _) = appendAligned(avq.TileHeaderWords);
-                var (_, dictU4) = appendAligned(avq.DictBlockWords);
-                var (idxWordOff, _) = appendAligned(avq.PackedIndexWords);
+                int hdrWordOff = 0, dictU4 = 0, idxWordOff = 0;
+                if (useSplit)
+                {
+                    addSplitArray("_TZ_AvqHdr", "TZ_AVQ_HDR_U4S", avq.TileHeaderWords);
+                    addSplitArray("_TZ_AvqDict", "TZ_AVQ_DICT_U4S", avq.DictBlockWords);
+                    (idxWordOff, _) = appendAligned(avq.PackedIndexWords);
+                }
+                else
+                {
+                    (hdrWordOff, _) = appendAligned(avq.TileHeaderWords);
+                    (_, dictU4) = appendAligned(avq.DictBlockWords);
+                    (idxWordOff, _) = appendAligned(avq.PackedIndexWords);
+                }
 
                 defines.AppendLine("        #define TZ_MAIN_MODE_ADAPTIVE_VQBC1");
                 defines.AppendLine("        #define TZ_MAIN_TILE_HDR_WORD_OFF " + hdrWordOff + "u");
@@ -361,11 +411,11 @@ namespace KitWorks.TexZero.Core
                 }
                 if (avq.HasSmoothAlpha && avq.AlphaWords != null)
                 {
-                    var (aWordOff, _) = appendAligned(avq.AlphaWords);
-                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + avq.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + avq.AlphaHeight + "u");
+                    attachMainSmoothAlpha(avq.AlphaWords, avq.AlphaWidth, avq.AlphaHeight);
+                }
+                else if (HasBc1PunchthroughAlpha(avq.DictBlockWords) || HasAvqSolidAlphaLessThanOpaque(avq.TileHeaderWords))
+                {
+                    mainShadowNeedsRgbBlob = true;
                 }
                 if (!payload.UseRepackedUv && avq.UvCrop.IsCropped) AppendUvCropDefine(defines, avq.UvCrop);
                 bakedSlots.Add("_MainTex(AdaptiveVQ-1024 D=" + avq.DictSize + (avq.UseD4Symmetry ? "x8D4" : "") + " L2=" + avq.Level2TileCount + "/1024 " + payload.BlockFilter + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
@@ -373,11 +423,23 @@ namespace KitWorks.TexZero.Core
             else if (payload.MainKind == BakedMainEncodingKind.YCoCgResidual1024 && payload.MainYCoCgResidual != null)
             {
                 YCoCgResidualResult res = payload.MainYCoCgResidual;
-                var (baseWordOff, _) = appendAligned(res.BaseRgbWords);
-                var (hdrWordOff, _) = appendAligned(res.TileHeaderWords);
-                var (_, shapeU4Off) = appendAligned(res.ShapeDictWords);
-                var (gainWordOff, _) = appendAligned(res.GainDictWords);
-                var (blkWordOff, _) = appendAligned(res.PackedBlockWords);
+                int baseWordOff = 0, hdrWordOff = 0, shapeU4Off = 0, gainWordOff = 0, blkWordOff = 0;
+                if (useSplit)
+                {
+                    addSplitArray("_TZ_ResBase", "TZ_RES_BASE_U4S", res.BaseRgbWords);
+                    addSplitArray("_TZ_ResHdr", "TZ_RES_HDR_U4S", res.TileHeaderWords);
+                    addSplitArray("_TZ_ResShape", "TZ_RES_SHAPE_U4S", res.ShapeDictWords);
+                    addSplitArray("_TZ_ResGain", "TZ_RES_GAIN_U4S", res.GainDictWords);
+                    (blkWordOff, _) = appendAligned(res.PackedBlockWords);
+                }
+                else
+                {
+                    (baseWordOff, _) = appendAligned(res.BaseRgbWords);
+                    (hdrWordOff, _) = appendAligned(res.TileHeaderWords);
+                    (_, shapeU4Off) = appendAligned(res.ShapeDictWords);
+                    (gainWordOff, _) = appendAligned(res.GainDictWords);
+                    (blkWordOff, _) = appendAligned(res.PackedBlockWords);
+                }
 
                 defines.AppendLine("        #define TZ_MAIN_MODE_YCOCG_RESIDUAL");
                 defines.AppendLine("        #define TZ_RES_BASE_WORD_OFF " + baseWordOff + "u");
@@ -397,11 +459,7 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine("        #define TZ_RES_CODE_MASK " + ((1u << res.BitsPerBlock) - 1u) + "u");
                 if (res.HasVaryingAlpha && res.AlphaWords != null)
                 {
-                    var (aWordOff, _) = appendAligned(res.AlphaWords);
-                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + res.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + res.AlphaHeight + "u");
+                    attachMainSmoothAlpha(res.AlphaWords, res.AlphaWidth, res.AlphaHeight);
                 }
                 if (!payload.UseRepackedUv && res.UvCrop.IsCropped) AppendUvCropDefine(defines, res.UvCrop);
                 bakedSlots.Add("_MainTex(YCoCgResidual-1024 Base=" + res.BaseWidth + "px S=" + res.ShapeDictSize + "x8D4 G=" + res.GainDictSize + " L2=" + res.Level2TileCount + "/1024 " + payload.BlockFilter + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
@@ -409,8 +467,17 @@ namespace KitWorks.TexZero.Core
             else if (payload.MainKind == BakedMainEncodingKind.AdaptiveDct_1024 && payload.MainAdaptiveDct != null)
             {
                 AdaptiveDctResult adct = payload.MainAdaptiveDct;
-                var (hdrWordOff, _) = appendAligned(adct.TileHeaderWords);
-                var (_, dctU4Off) = appendAligned(adct.BlockWords);
+                int hdrWordOff = 0, dctU4Off = 0;
+                if (useSplit)
+                {
+                    addSplitArray("_TZ_AdctHdr", "TZ_ADCT_HDR_U4S", adct.TileHeaderWords);
+                    (_, dctU4Off) = appendAligned(adct.BlockWords);
+                }
+                else
+                {
+                    (hdrWordOff, _) = appendAligned(adct.TileHeaderWords);
+                    (_, dctU4Off) = appendAligned(adct.BlockWords);
+                }
 
                 defines.AppendLine("        #define TZ_MAIN_MODE_ADAPTIVE_DCT");
                 defines.AppendLine("        #define TZ_MAIN_TILE_HDR_WORD_OFF " + hdrWordOff + "u");
@@ -419,11 +486,7 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine("        #define TZ_MAIN_HEIGHT " + adct.Height);
                 if (adct.HasVaryingAlpha && adct.AlphaWords != null)
                 {
-                    var (aWordOff, _) = appendAligned(adct.AlphaWords);
-                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + adct.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + adct.AlphaHeight + "u");
+                    attachMainSmoothAlpha(adct.AlphaWords, adct.AlphaWidth, adct.AlphaHeight);
                 }
                 if (!payload.UseRepackedUv && adct.UvCrop.IsCropped) AppendUvCropDefine(defines, adct.UvCrop);
                 bakedSlots.Add("_MainTex(AdaptiveDCT-1024 L3=" + adct.Level3TileCount + "/1024 " + payload.BlockFilter + (payload.UseRepackedUv ? " +UvRepack" : "") + ")");
@@ -431,9 +494,19 @@ namespace KitWorks.TexZero.Core
             else if (payload.MainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked && payload.MainEdgeSplitSmooth != null)
             {
                 EdgeSplitSmoothBakedResult es = payload.MainEdgeSplitSmooth;
-                var (baseWordOff, _) = appendAligned(es.BaseRgbWords);
-                var (hdrWordOff, _) = appendAligned(es.TileHeaderWords);
-                var (_, segU4Off) = appendAligned(es.SegmentWords);
+                int baseWordOff = 0, hdrWordOff = 0, segU4Off = 0;
+                if (useSplit)
+                {
+                    addSplitArray("_TZ_P8Base", "TZ_P8_BASE_U4S", es.BaseRgbWords);
+                    addSplitArray("_TZ_P8Hdr", "TZ_P8_HDR_U4S", es.TileHeaderWords);
+                    (_, segU4Off) = appendAligned(es.SegmentWords);
+                }
+                else
+                {
+                    (baseWordOff, _) = appendAligned(es.BaseRgbWords);
+                    (hdrWordOff, _) = appendAligned(es.TileHeaderWords);
+                    (_, segU4Off) = appendAligned(es.SegmentWords);
+                }
 
                 defines.AppendLine("        #define TZ_MAIN_MODE_EDGE_SPLIT_SMOOTH");
                 defines.AppendLine("        #define TZ_P8_BASE_WORD_OFF " + baseWordOff + "u");
@@ -445,11 +518,7 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine(string.Format(CultureInfo.InvariantCulture, "        #define TZ_ES_BAND_RADIUS {0:F4}", es.BandRadiusTile));
                 if (es.HasVaryingAlpha && es.AlphaWords != null)
                 {
-                    var (aWordOff, _) = appendAligned(es.AlphaWords);
-                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + es.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + es.AlphaHeight + "u");
+                    attachMainSmoothAlpha(es.AlphaWords, es.AlphaWidth, es.AlphaHeight);
                 }
                 if (!payload.UseRepackedUv && es.UvCrop.IsCropped) AppendUvCropDefine(defines, es.UvCrop);
                 bakedSlots.Add("_MainTex(EdgeSplitSmooth Base=" + es.BaseWidth + "px Segs=" + es.TotalSegmentEntries + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
@@ -457,9 +526,19 @@ namespace KitWorks.TexZero.Core
             else if (payload.MainKind == BakedMainEncodingKind.TiledGaussian2DBaked && payload.MainTiledGaussian2D != null)
             {
                 TiledGaussian2DBakedResult tgs = payload.MainTiledGaussian2D;
-                var (baseWordOff, _) = appendAligned(tgs.BaseRgbWords);
-                var (hdrWordOff, _) = appendAligned(tgs.TileHeaderWords);
-                var (_, gaussU4Off) = appendAligned(tgs.GaussianWords);
+                int baseWordOff = 0, hdrWordOff = 0, gaussU4Off = 0;
+                if (useSplit)
+                {
+                    addSplitArray("_TZ_P8Base", "TZ_P8_BASE_U4S", tgs.BaseRgbWords);
+                    addSplitArray("_TZ_P8Hdr", "TZ_P8_HDR_U4S", tgs.TileHeaderWords);
+                    (_, gaussU4Off) = appendAligned(tgs.GaussianWords);
+                }
+                else
+                {
+                    (baseWordOff, _) = appendAligned(tgs.BaseRgbWords);
+                    (hdrWordOff, _) = appendAligned(tgs.TileHeaderWords);
+                    (_, gaussU4Off) = appendAligned(tgs.GaussianWords);
+                }
 
                 defines.AppendLine("        #define TZ_MAIN_MODE_TILED_2DGS");
                 defines.AppendLine("        #define TZ_P8_BASE_WORD_OFF " + baseWordOff + "u");
@@ -470,11 +549,7 @@ namespace KitWorks.TexZero.Core
                 if (tgs.TotalGaussians > 0) defines.AppendLine("        #define TZ_TGS_HAS_DATA 1");
                 if (tgs.HasVaryingAlpha && tgs.AlphaWords != null)
                 {
-                    var (aWordOff, _) = appendAligned(tgs.AlphaWords);
-                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + tgs.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + tgs.AlphaHeight + "u");
+                    attachMainSmoothAlpha(tgs.AlphaWords, tgs.AlphaWidth, tgs.AlphaHeight);
                 }
                 if (!payload.UseRepackedUv && tgs.UvCrop.IsCropped) AppendUvCropDefine(defines, tgs.UvCrop);
                 bakedSlots.Add("_MainTex(Tiled2DGS Base=" + tgs.BaseWidth + "px N=" + tgs.TotalGaussians + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
@@ -482,12 +557,22 @@ namespace KitWorks.TexZero.Core
             else if (payload.MainKind == BakedMainEncodingKind.DiffusionCurvesBaked && payload.MainDiffusionCurves != null)
             {
                 DiffusionCurvesBakedResult dc = payload.MainDiffusionCurves;
-                var (guideWordOff, _) = appendAligned(dc.GuideRgbWords);
-                var (hdrWordOff, _) = appendAligned(dc.TileHeaderWords);
-                var (_, curveU4Off) = appendAligned(dc.CurveWords);
+                int baseWordOff = 0, hdrWordOff = 0, curveU4Off = 0;
+                if (useSplit)
+                {
+                    addSplitArray("_TZ_P8Base", "TZ_P8_BASE_U4S", dc.GuideRgbWords);
+                    addSplitArray("_TZ_P8Hdr", "TZ_P8_HDR_U4S", dc.TileHeaderWords);
+                    (_, curveU4Off) = appendAligned(dc.CurveWords);
+                }
+                else
+                {
+                    (baseWordOff, _) = appendAligned(dc.GuideRgbWords);
+                    (hdrWordOff, _) = appendAligned(dc.TileHeaderWords);
+                    (_, curveU4Off) = appendAligned(dc.CurveWords);
+                }
 
                 defines.AppendLine("        #define TZ_MAIN_MODE_DIFFUSION_CURVES");
-                defines.AppendLine("        #define TZ_P8_BASE_WORD_OFF " + guideWordOff + "u");
+                defines.AppendLine("        #define TZ_P8_BASE_WORD_OFF " + baseWordOff + "u");
                 defines.AppendLine("        #define TZ_P8_BASE_W " + dc.GuideWidth);
                 defines.AppendLine("        #define TZ_P8_BASE_H " + dc.GuideHeight);
                 defines.AppendLine("        #define TZ_DC_HDR_WORD_OFF " + hdrWordOff + "u");
@@ -495,20 +580,21 @@ namespace KitWorks.TexZero.Core
                 if (dc.TotalCurveEntries > 0) defines.AppendLine("        #define TZ_DC_HAS_DATA 1");
                 if (dc.HasVaryingAlpha && dc.AlphaWords != null)
                 {
-                    var (aWordOff, _) = appendAligned(dc.AlphaWords);
-                    defines.AppendLine("        #define TZ_MAIN_HAS_SMOOTH_ALPHA");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_WORD_OFF " + aWordOff + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_W " + dc.AlphaWidth + "u");
-                    defines.AppendLine("        #define TZ_MAIN_ALPHA_H " + dc.AlphaHeight + "u");
+                    attachMainSmoothAlpha(dc.AlphaWords, dc.AlphaWidth, dc.AlphaHeight);
                 }
                 if (!payload.UseRepackedUv && dc.UvCrop.IsCropped) AppendUvCropDefine(defines, dc.UvCrop);
                 bakedSlots.Add("_MainTex(DiffusionCurves Guide=" + dc.GuideWidth + "px Curves=" + dc.TotalCurveEntries + (payload.UseRepackedUv ? (payload.RepackedUvOnUv0 ? " +Uv0Repack" : " +Uv3Repack") : "") + ")");
             }
 
-            // 2. Pack Secondary Slots
+            if (useSplit && payload.MainKind != BakedMainEncodingKind.KeepTexture && !mainShadowNeedsRgbBlob)
+            {
+                defines.AppendLine("        #define TZ_SHADOW_ALPHA_ONLY 1");
+            }
+
+            // 2. Pack Secondary Slots (into dedicated compact _TZ_SecBlob when split arrays enabled!)
             if (payload.AlphaMask != null)
             {
-                var (wOff, _) = appendAligned(payload.AlphaMask.PackedWords);
+                var (wOff, _) = appendSecAligned(payload.AlphaMask.PackedWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_ALPHAMASK");
                 defines.AppendLine("        #define TZ_SEC_ALPHAMASK_WORD_OFF " + wOff + "u");
                 defines.AppendLine("        #define TZ_SEC_ALPHAMASK_W " + payload.AlphaMask.Width + "u");
@@ -519,7 +605,7 @@ namespace KitWorks.TexZero.Core
             if (payload.BumpMapBc5 != null)
             {
                 PackedNormalBc5Result bc5 = payload.BumpMapBc5;
-                var (blkWordOff, _) = appendAligned(bc5.BlockWords);
+                var (blkWordOff, _) = appendSecAligned(bc5.BlockWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_BUMPMAP_BC5");
                 defines.AppendLine("        #define TZ_SEC_BUMP_BC5_WORD_OFF " + blkWordOff + "u");
                 defines.AppendLine("        #define TZ_SEC_BUMP_W " + bc5.Width);
@@ -527,7 +613,7 @@ namespace KitWorks.TexZero.Core
                 defines.AppendLine("        #define TZ_SEC_BUMP_BX " + bc5.BlocksX);
                 if (bc5.IsVq && bc5.PackedIndexWords != null)
                 {
-                    var (idxWordOff, _) = appendAligned(bc5.PackedIndexWords);
+                    var (idxWordOff, _) = appendSecAligned(bc5.PackedIndexWords);
                     defines.AppendLine("        #define TZ_SEC_BUMP_BC5_IS_VQ 1");
                     defines.AppendLine("        #define TZ_SEC_BUMP_BC5_IDX_WORD_OFF " + idxWordOff + "u");
                     defines.AppendLine("        #define TZ_SEC_BUMP_BC5_DICT_SIZE " + bc5.DictSize);
@@ -538,7 +624,7 @@ namespace KitWorks.TexZero.Core
             }
             else if (payload.BumpMap != null)
             {
-                var (wOff, _) = appendAligned(payload.BumpMap.PackedWords);
+                var (wOff, _) = appendSecAligned(payload.BumpMap.PackedWords);
                 int tpu = payload.BumpMap.BitsPerChannel >= 8 ? 2 : 4;
                 defines.AppendLine("        #define TZ_HAS_SEC_BUMPMAP");
                 defines.AppendLine("        #define TZ_SEC_BUMP_WORD_OFF " + wOff + "u");
@@ -551,7 +637,7 @@ namespace KitWorks.TexZero.Core
 
             if (payload.EmissionMap != null)
             {
-                var (_, u4Off) = appendAligned(payload.EmissionMap.BlockWords);
+                var (_, u4Off) = appendSecAligned(payload.EmissionMap.BlockWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_EMISSION");
                 defines.AppendLine("        #define TZ_SEC_EMI_U4_OFF " + u4Off + "u");
                 defines.AppendLine("        #define TZ_SEC_EMI_W " + payload.EmissionMap.Width + "u");
@@ -562,7 +648,7 @@ namespace KitWorks.TexZero.Core
 
             if (payload.EmissionBlendMask != null)
             {
-                var (wOff, _) = appendAligned(payload.EmissionBlendMask.PackedWords);
+                var (wOff, _) = appendSecAligned(payload.EmissionBlendMask.PackedWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_EMISSION_MASK");
                 defines.AppendLine("        #define TZ_SEC_EMIMASK_WORD_OFF " + wOff + "u");
                 defines.AppendLine("        #define TZ_SEC_EMIMASK_W " + payload.EmissionBlendMask.Width + "u");
@@ -572,7 +658,7 @@ namespace KitWorks.TexZero.Core
 
             if (payload.ShadowStrengthMask != null)
             {
-                var (wOff, _) = appendAligned(payload.ShadowStrengthMask.PackedWords);
+                var (wOff, _) = appendSecAligned(payload.ShadowStrengthMask.PackedWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_SHADOW_STRENGTH");
                 defines.AppendLine("        #define TZ_SEC_SHADSTR_WORD_OFF " + wOff + "u");
                 defines.AppendLine("        #define TZ_SEC_SHADSTR_W " + payload.ShadowStrengthMask.Width + "u");
@@ -582,7 +668,7 @@ namespace KitWorks.TexZero.Core
 
             if (payload.ShadowColorTex != null)
             {
-                var (_, u4Off) = appendAligned(payload.ShadowColorTex.BlockWords);
+                var (_, u4Off) = appendSecAligned(payload.ShadowColorTex.BlockWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_SHADOW_COLOR");
                 defines.AppendLine("        #define TZ_SEC_SHADCOL_U4_OFF " + u4Off + "u");
                 defines.AppendLine("        #define TZ_SEC_SHADCOL_W " + payload.ShadowColorTex.Width + "u");
@@ -594,7 +680,7 @@ namespace KitWorks.TexZero.Core
             bool hasBakedOutlineWidth = payload.OutlineWidthMask != null;
             if (hasBakedOutlineWidth)
             {
-                var (wOff, _) = appendAligned(payload.OutlineWidthMask.PackedWords);
+                var (wOff, _) = appendSecAligned(payload.OutlineWidthMask.PackedWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_OUTLINE_WIDTH");
                 defines.AppendLine("        #define TZ_SEC_OLW_WORD_OFF " + wOff + "u");
                 defines.AppendLine("        #define TZ_SEC_OLW_W " + payload.OutlineWidthMask.Width + "u");
@@ -604,7 +690,7 @@ namespace KitWorks.TexZero.Core
 
             if (payload.RimColorTex != null)
             {
-                var (_, u4Off) = appendAligned(payload.RimColorTex.BlockWords);
+                var (_, u4Off) = appendSecAligned(payload.RimColorTex.BlockWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_RIM_COLOR_BC1");
                 defines.AppendLine("        #define TZ_SEC_RIM_U4_OFF " + u4Off + "u");
                 defines.AppendLine("        #define TZ_SEC_RIM_W " + payload.RimColorTex.Width + "u");
@@ -614,7 +700,7 @@ namespace KitWorks.TexZero.Core
             }
             else if (payload.RimColorMask != null)
             {
-                var (wOff, _) = appendAligned(payload.RimColorMask.PackedWords);
+                var (wOff, _) = appendSecAligned(payload.RimColorMask.PackedWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_RIM_COLOR");
                 defines.AppendLine("        #define TZ_SEC_RIM_WORD_OFF " + wOff + "u");
                 defines.AppendLine("        #define TZ_SEC_RIM_W " + payload.RimColorMask.Width + "u");
@@ -624,7 +710,7 @@ namespace KitWorks.TexZero.Core
 
             if (payload.MatCapBlendMask != null)
             {
-                var (wOff, _) = appendAligned(payload.MatCapBlendMask.PackedWords);
+                var (wOff, _) = appendSecAligned(payload.MatCapBlendMask.PackedWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_MATCAP_MASK");
                 defines.AppendLine("        #define TZ_SEC_MATCAP_WORD_OFF " + wOff + "u");
                 defines.AppendLine("        #define TZ_SEC_MATCAP_W " + payload.MatCapBlendMask.Width + "u");
@@ -634,7 +720,7 @@ namespace KitWorks.TexZero.Core
 
             if (payload.BacklightColorTex != null)
             {
-                var (_, u4Off) = appendAligned(payload.BacklightColorTex.BlockWords);
+                var (_, u4Off) = appendSecAligned(payload.BacklightColorTex.BlockWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_BACKLIGHT_COLOR_BC1");
                 defines.AppendLine("        #define TZ_SEC_BACKLIGHT_U4_OFF " + u4Off + "u");
                 defines.AppendLine("        #define TZ_SEC_BACKLIGHT_W " + payload.BacklightColorTex.Width + "u");
@@ -644,7 +730,7 @@ namespace KitWorks.TexZero.Core
             }
             else if (payload.BacklightColorMask != null)
             {
-                var (wOff, _) = appendAligned(payload.BacklightColorMask.PackedWords);
+                var (wOff, _) = appendSecAligned(payload.BacklightColorMask.PackedWords);
                 defines.AppendLine("        #define TZ_HAS_SEC_BACKLIGHT_COLOR");
                 defines.AppendLine("        #define TZ_SEC_BACKLIGHT_WORD_OFF " + wOff + "u");
                 defines.AppendLine("        #define TZ_SEC_BACKLIGHT_W " + payload.BacklightColorMask.Width + "u");
@@ -652,11 +738,18 @@ namespace KitWorks.TexZero.Core
                 bakedSlots.Add("_BacklightColorTex(" + payload.BacklightColorMask.Width + "px)");
             }
 
-            // Ensure non-empty blob
+            // Ensure non-empty primary blob
             if (blobWords.Count == 0) { blobWords.Add(0u); blobWords.Add(0u); blobWords.Add(0u); blobWords.Add(0u); }
             while ((blobWords.Count & 3) != 0) blobWords.Add(0u);
+            while ((secBlobWords.Count & 3) != 0) secBlobWords.Add(0u);
+            while ((mainAlphaWords.Count & 3) != 0) mainAlphaWords.Add(0u);
 
-            int totalUint4s = blobWords.Count >> 2;
+            int primaryBlobU4s = blobWords.Count >> 2;
+            int splitExtraU4s = 0;
+            for (int i = 0; i < splitMainArrays.Count; i++) splitExtraU4s += splitMainArrays[i].words.Length >> 2;
+            int mainAlphaU4s = mainAlphaWords.Count >> 2;
+            int secBlobU4s = secBlobWords.Count >> 2;
+            int totalUint4s = primaryBlobU4s + splitExtraU4s + mainAlphaU4s + secBlobU4s;
             if (totalUint4s > HardMaxUint4s)
             {
                 throw new InvalidOperationException(
@@ -723,35 +816,34 @@ namespace KitWorks.TexZero.Core
                 clampedCrispThr));
             sb.AppendLine("    }");
             sb.AppendLine();
-            bool shadowNeedsBlob = lilRender > 0 || hasBakedOutlineWidth;
-            bool metaNeedsBlob = payload.MainKind != BakedMainEncodingKind.KeepTexture
-                              || payload.EmissionMap != null
-                              || payload.EmissionBlendMask != null;
-            string blobPassGuard;
-            if (shadowNeedsBlob && metaNeedsBlob)
-                blobPassGuard = "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_SHADOWCASTER) || defined(UNITY_PASS_META)";
-            else if (shadowNeedsBlob)
-                blobPassGuard = "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_SHADOWCASTER)";
-            else if (metaNeedsBlob)
-                blobPassGuard = "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_META)";
-            else
-                blobPassGuard = "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD)";
+            bool shadowNeedsMainRgb = useSplit
+                ? (lilRender > 0 && mainShadowNeedsRgbBlob)
+                : (lilRender > 0 || hasBakedOutlineWidth);
+            bool metaNeedsBlob = !payload.StripUnusedVariants &&
+                                 (payload.MainKind != BakedMainEncodingKind.KeepTexture
+                                  || payload.EmissionMap != null
+                                  || payload.EmissionBlendMask != null);
+            string mainBlobPassGuard = BuildPassGuard(shadowNeedsMainRgb, metaNeedsBlob);
+            bool shadowNeedsDefines = lilRender > 0 || hasBakedOutlineWidth || payload.AlphaMask != null;
+            string definesPassGuard = BuildPassGuard(shadowNeedsDefines, metaNeedsBlob);
 
             sb.AppendLine("    HLSLINCLUDE");
             sb.AppendLine("        #define LIL_RENDER " + lilRender);
-            sb.AppendLine("        #define TZ_BLOB_UINT4S " + totalUint4s);
-            sb.AppendLine("        #if " + blobPassGuard);
+            sb.AppendLine("        #define TZ_BLOB_UINT4S " + primaryBlobU4s);
+            sb.AppendLine("        #if " + definesPassGuard);
             sb.Append(defines.ToString());
-            sb.AppendLine("        static const uint4 _TZ_Blob[TZ_BLOB_UINT4S] = {");
-            for (int i = 0; i < totalUint4s; i++)
+            sb.AppendLine("        #endif");
+            sb.AppendLine("        #if " + mainBlobPassGuard);
+            sb.AppendLine("        #define TZ_MAIN_BLOB_DECLARED 1");
+            EmitUint4Array(sb, "_TZ_Blob", "TZ_BLOB_UINT4S", blobWords);
+            if (useSplit)
             {
-                int w = i * 4;
-                sb.Append("            uint4(0x").Append(blobWords[w].ToString("X8")).Append("u, 0x")
-                  .Append(blobWords[w + 1].ToString("X8")).Append("u, 0x")
-                  .Append(blobWords[w + 2].ToString("X8")).Append("u, 0x")
-                  .Append(blobWords[w + 3].ToString("X8")).Append(i + 1 < totalUint4s ? "u)," : "u)").AppendLine();
+                for (int i = 0; i < splitMainArrays.Count; i++)
+                {
+                    sb.AppendLine("        #define " + splitMainArrays[i].countMacro + " " + (splitMainArrays[i].words.Length >> 2));
+                    EmitUint4Array(sb, splitMainArrays[i].arrName, splitMainArrays[i].countMacro, splitMainArrays[i].words);
+                }
             }
-            sb.AppendLine("        };");
             if (srCnnActive)
             {
                 sb.AppendLine("        #if defined(UNITY_PASS_FORWARDBASE)");
@@ -788,6 +880,24 @@ namespace KitWorks.TexZero.Core
                 sb.AppendLine("        #endif");
             }
             sb.AppendLine("        #endif");
+            if (useSplit && mainAlphaU4s > 0)
+            {
+                string alphaGuard = BuildPassGuard(lilRender > 0, metaNeedsBlob);
+                sb.AppendLine("        #if " + alphaGuard);
+                sb.AppendLine("        #define TZ_MAIN_ALPHA_U4S " + mainAlphaU4s);
+                EmitUint4Array(sb, "_TZ_MainAlpha", "TZ_MAIN_ALPHA_U4S", mainAlphaWords);
+                sb.AppendLine("        #endif");
+            }
+            if (useSplit && secBlobU4s > 0)
+            {
+                bool shadowNeedsSec = (lilRender > 0 && payload.AlphaMask != null) || hasBakedOutlineWidth;
+                bool metaNeedsSec = !payload.StripUnusedVariants && (payload.EmissionMap != null || payload.EmissionBlendMask != null);
+                string secGuard = BuildPassGuard(shadowNeedsSec, metaNeedsSec);
+                sb.AppendLine("        #if " + secGuard);
+                sb.AppendLine("        #define TZ_SEC_BLOB_U4S " + secBlobU4s);
+                EmitUint4Array(sb, "_TZ_SecBlob", "TZ_SEC_BLOB_U4S", secBlobWords);
+                sb.AppendLine("        #endif");
+            }
             sb.AppendLine("    ENDHLSL");
             sb.AppendLine();
             sb.AppendLine("    SubShader");
@@ -802,7 +912,7 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine(BuildPrunedFeatureDefines(effectiveFeatures, hasBakedOutlineWidth, hasOutline));
             if (payload.StripUnusedVariants)
             {
-                string skipKws = "LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK FOG_LINEAR FOG_EXP FOG_EXP2 INSTANCING_ON PROCEDURAL_INSTANCING_ON EDITOR_VISUALIZATION";
+                string skipKws = "LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK FOG_LINEAR FOG_EXP FOG_EXP2 INSTANCING_ON PROCEDURAL_INSTANCING_ON EDITOR_VISUALIZATION UNITY_SINGLE_PASS_STEREO STEREO_MULTIVIEW_ON LOD_FADE_CROSSFADE";
                 if (payload.StripLowPriorityAddVariants)
                     skipKws += " POINT_COOKIE DIRECTIONAL_COOKIE";
                 sb.AppendLine("            #pragma skip_variants " + skipKws);
@@ -836,8 +946,9 @@ namespace KitWorks.TexZero.Core
                     addMultiCompile + "\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARDADD\n            #define LIL_OUTLINE",
                     "lil_pass_forward.hlsl", true, outlineNeedsBlob, outlineNeedsBlob ? extraPreInclude : ""));
             }
-            sb.AppendLine(BuildShadowCasterPass(false, lilRender > 0, extraPreInclude));
-            if (hasOutline) sb.AppendLine(BuildShadowCasterPass(true, lilRender > 0 || hasBakedOutlineWidth, extraPreInclude));
+            // Match official lilToon (lts_o.shader): emit ONLY SHADOW_CASTER_OUTLINE for outline variants, SHADOW_CASTER for non-outline!
+            bool shadowPassNeedsInclude = lilRender > 0 || (hasOutline && hasBakedOutlineWidth);
+            sb.AppendLine(BuildShadowCasterPass(hasOutline, shadowPassNeedsInclude, extraPreInclude, payload.StripUnusedVariants));
             if (!payload.StripUnusedVariants)
             {
                 sb.AppendLine(BuildMetaPass(metaNeedsBlob));
@@ -999,11 +1110,14 @@ namespace KitWorks.TexZero.Core
         }";
         }
 
-        private static string BuildShadowCasterPass(bool outline, bool needsBlob, string extraPreInclude)
+        private static string BuildShadowCasterPass(bool outline, bool needsBlob, string extraPreInclude, bool stripUnusedVariants)
         {
             string name = outline ? "SHADOW_CASTER_OUTLINE" : "SHADOW_CASTER";
             string olDef = outline ? "\n            #define LIL_OUTLINE" : "";
             string blobDef = needsBlob ? "\n            #define TZ_INCLUDE_BLOB" : "";
+            string stereoSkip = stripUnusedVariants
+                ? "\n            #pragma skip_variants STEREO_INSTANCING_ON UNITY_SINGLE_PASS_STEREO STEREO_MULTIVIEW_ON"
+                : "";
             string blockInclude = needsBlob
                 ? "\n            #include \"Packages/com.kitworks.texzero/Shaders/Includes/TexZeroBlockCommon.hlsl\""
                 : "";
@@ -1019,7 +1133,7 @@ namespace KitWorks.TexZero.Core
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_shadowcaster
-            #pragma multi_compile_instancing
+            #pragma multi_compile_instancing" + stereoSkip + @"
             #define LIL_PASS_SHADOWCASTER" + olDef + blobDef + @"
             " + preInc + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams; float _TZ_CrispEdgeStrength; float _TZ_CrispEdgeThreshold;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
@@ -1027,6 +1141,72 @@ namespace KitWorks.TexZero.Core
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_shadowcaster.hlsl""
             ENDHLSL
         }";
+        }
+
+        private static string BuildPassGuard(bool includeShadow, bool includeMeta)
+        {
+            if (includeShadow && includeMeta)
+                return "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_SHADOWCASTER) || defined(UNITY_PASS_META)";
+            if (includeShadow)
+                return "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_SHADOWCASTER)";
+            if (includeMeta)
+                return "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD) || defined(UNITY_PASS_META)";
+            return "defined(UNITY_PASS_FORWARDBASE) || defined(UNITY_PASS_FORWARDADD)";
+        }
+
+        private static uint[] PadToUint4Array(uint[] words)
+        {
+            int len = words != null ? words.Length : 0;
+            int padded = Math.Max(4, ((len + 3) >> 2) << 2);
+            var res = new uint[padded];
+            if (words != null && len > 0) Array.Copy(words, res, len);
+            return res;
+        }
+
+        private static void EmitUint4Array(StringBuilder sb, string arrName, string countMacro, IReadOnlyList<uint> words)
+        {
+            int u4Count = words.Count >> 2;
+            sb.Append("        static const uint4 ").Append(arrName).Append('[').Append(countMacro).AppendLine("] = {");
+            for (int i = 0; i < u4Count; i++)
+            {
+                int w = i * 4;
+                sb.Append("            uint4(0x").Append(words[w].ToString("X8")).Append("u, 0x")
+                  .Append(words[w + 1].ToString("X8")).Append("u, 0x")
+                  .Append(words[w + 2].ToString("X8")).Append("u, 0x")
+                  .Append(words[w + 3].ToString("X8")).Append(i + 1 < u4Count ? "u)," : "u)").AppendLine();
+            }
+            sb.AppendLine("        };");
+        }
+
+        private static bool HasBc1PunchthroughAlpha(uint[] bc1Words)
+        {
+            if (bc1Words == null || bc1Words.Length < 2) return false;
+            for (int i = 0; i + 1 < bc1Words.Length; i += 2)
+            {
+                uint c0 = bc1Words[i] & 0xFFFFu;
+                uint c1 = bc1Words[i] >> 16;
+                if (c0 <= c1)
+                {
+                    uint sel = bc1Words[i + 1];
+                    for (int p = 0; p < 16; p++)
+                    {
+                        if (((sel >> (p * 2)) & 3u) == 3u) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool HasAvqSolidAlphaLessThanOpaque(uint[] tileHeaders)
+        {
+            if (tileHeaders == null) return false;
+            for (int i = 0; i < tileHeaders.Length; i++)
+            {
+                uint hdr = tileHeaders[i];
+                if ((hdr >> 30) == 0u && ((hdr >> 24) & 0x3Fu) < 63u)
+                    return true;
+            }
+            return false;
         }
 
         private static string BuildMetaPass(bool needsBlob)

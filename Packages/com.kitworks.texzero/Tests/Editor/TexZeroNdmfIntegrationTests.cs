@@ -2279,6 +2279,165 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
+        [Test]
+        public void Phase12_SplitArrays_BitExactGpuParity_VariantReduction_AndFastFxcGuard()
+        {
+            // 1. Variant stripper policy verification (zero VRChat stereo/lighting degradation)
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "UNITY_SINGLE_PASS_STEREO" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "STEREO_MULTIVIEW_ON" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsTrue(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "STEREO_INSTANCING_ON" }, UnityEngine.Rendering.PassType.ShadowCaster));
+            Assert.IsFalse(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "DIRECTIONAL", "LIGHTPROBE_SH", "SHADOWS_SCREEN", "STEREO_INSTANCING_ON" }, UnityEngine.Rendering.PassType.ForwardBase));
+            Assert.IsFalse(TexZeroShaderVariantStripper.ShouldStripKeywordNames(new[] { "POINT", "STEREO_INSTANCING_ON" }, UnityEngine.Rendering.PassType.ForwardAdd, stripLowPriorityAdd: true));
+
+            RgbaImage plaid = ProceduralTextureFactory.CreatePlaidPattern(512);
+            RgbaImage normImg = CreateNormalImage(128);
+            YCoCgResidualResult res = YCoCgResidualEncoder.Encode(plaid, targetBaseRes: 80, maxConstantBytes: 42000, residualSoftShrink: 0.0055f, boundaryContinuityWeight: 0.45f);
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(plaid, maxDictSize: 1024, maxConstantBytes: 42000, useD4Symmetry: true, boundaryContinuityWeight: 0.45f);
+            EdgeSplitSmoothBakedResult es = EdgeSplitSmoothEncoder.EncodeBaked(plaid, targetBaseRes: 80, maxConstantBytes: 42000);
+            PackedNormalBc5Result bc5 = SecondarySlotEncoder.EncodeNormalBc5(normImg, targetResolution: 128, maxUint4Budget: 320);
+
+            if (!AssetDatabase.IsValidFolder(TempAssetDir))
+                AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+
+            Mesh quad = CreateUnityQuadMesh(4, "P12ParityQuad");
+
+            // 2. Bit-exact GPU Parity: Split Arrays (Phase 12) vs Legacy Unified _TZ_Blob (Phase 11) across YCoCgResidual, AVQ, EdgeSplit
+            var paritySpecs = new (string tag, BakedShaderPayload legacy, BakedShaderPayload split)[]
+            {
+                ("YCoCgRes",
+                    new BakedShaderPayload { CompositeKey = "p12_par_res_leg", Variant = LilToonRenderVariant.Opaque, MainKind = BakedMainEncodingKind.YCoCgResidual1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA, GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad, SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.45f, EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart, MainYCoCgResidual = res, UseSplitConstantArrays = false },
+                    new BakedShaderPayload { CompositeKey = "p12_par_res_spl", Variant = LilToonRenderVariant.Opaque, MainKind = BakedMainEncodingKind.YCoCgResidual1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA, GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad, SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.45f, EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart, MainYCoCgResidual = res, UseSplitConstantArrays = true }),
+                ("AVQ",
+                    new BakedShaderPayload { CompositeKey = "p12_par_avq_leg", Variant = LilToonRenderVariant.Opaque, MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA, GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad, SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.45f, EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart, MainAdaptiveVqBc1 = avq, UseSplitConstantArrays = false },
+                    new BakedShaderPayload { CompositeKey = "p12_par_avq_spl", Variant = LilToonRenderVariant.Opaque, MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA, GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad, SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.45f, EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart, MainAdaptiveVqBc1 = avq, UseSplitConstantArrays = true }),
+                ("EdgeSplit",
+                    new BakedShaderPayload { CompositeKey = "p12_par_es_leg", Variant = LilToonRenderVariant.Opaque, MainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA, GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad, SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.35f, EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart, MainEdgeSplitSmooth = es, UseSplitConstantArrays = false },
+                    new BakedShaderPayload { CompositeKey = "p12_par_es_spl", Variant = LilToonRenderVariant.Opaque, MainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA, GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad, SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.35f, EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart, MainEdgeSplitSmooth = es, UseSplitConstantArrays = true })
+            };
+
+            foreach (var sp in paritySpecs)
+            {
+                GeneratedBlobShaderInfo gLeg = TexZeroBakedShaderGenerator.Generate(sp.legacy);
+                GeneratedBlobShaderInfo gSpl = TexZeroBakedShaderGenerator.Generate(sp.split);
+                string pLeg = $"{TempAssetDir}/P12Par_{sp.tag}_Leg.shader";
+                string pSpl = $"{TempAssetDir}/P12Par_{sp.tag}_Spl.shader";
+                File.WriteAllText(pLeg, gLeg.ShaderSource, new System.Text.UTF8Encoding(false));
+                File.WriteAllText(pSpl, gSpl.ShaderSource, new System.Text.UTF8Encoding(false));
+                AssetDatabase.ImportAsset(pLeg, ImportAssetOptions.ForceUpdate);
+                AssetDatabase.ImportAsset(pSpl, ImportAssetOptions.ForceUpdate);
+
+                Shader sLeg = AssetDatabase.LoadAssetAtPath<Shader>(pLeg);
+                Shader sSpl = AssetDatabase.LoadAssetAtPath<Shader>(pSpl);
+                AssertZeroShaderErrorsAndWarnings(sLeg);
+                AssertZeroShaderErrorsAndWarnings(sSpl);
+
+                var mLeg = new Material(sLeg) { name = "P12Leg_" + sp.tag };
+                var mSpl = new Material(sSpl) { name = "P12Spl_" + sp.tag };
+                mLeg.SetFloat("_AsUnlit", 1f);
+                mSpl.SetFloat("_AsUnlit", 1f);
+                _createdObjects.Add(mLeg);
+                _createdObjects.Add(mSpl);
+
+                RgbaImage imgLeg = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, mLeg, 512);
+                RgbaImage imgSpl = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, mSpl, 512);
+                QualityMetrics diff = ImageMetrics.Compute(imgLeg, imgSpl);
+                Debug.Log($"[Phase12 SplitArray GPU Parity] {sp.tag}: PSNR={diff.PsnrRgbDb:F2} dB, MaxErr={diff.MaxAbsError:F6}");
+                Assert.GreaterOrEqual(diff.PsnrRgbDb, 99.98, $"SplitArray {sp.tag} must be bit-identical to legacy _TZ_Blob, got {diff.PsnrRgbDb:F2} dB (MaxErr={diff.MaxAbsError:F6})");
+            }
+
+            // 3. Worst-case TransparentOutline + BC5 BumpMap FXC compile-time & variant-count guard (< 45s, <= 68 variants!)
+            var fxcCases = new (string name, double maxSec, BakedShaderPayload payload)[]
+            {
+                ("p12_res_fast_trans", 45.0, new BakedShaderPayload
+                {
+                    CompositeKey = "p12_res_fast_guard", Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.YCoCgResidual1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                    EnableAntiMosaic = true, AntiMosaicStrength = 0.85f,
+                    SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.45f,
+                    MicroNormalStrength = 0.35f,
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.FabricWeave, ProceduralDetailStrength = 0.45f,
+                    ProceduralDetailFastApprox = true, GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                    EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                    CrispEdgeStrength = 0.85f, CrispEdgeThreshold = 0.12f,
+                    MicroDetailParams = new Float4(1f, 0f, 120f, 0.80f),
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainYCoCgResidual = res, BumpMapBc5 = bc5, UseSplitConstantArrays = true
+                }),
+                ("p12_avq_fast_trans", 35.0, new BakedShaderPayload
+                {
+                    CompositeKey = "p12_avq_fast_guard", Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                    EnableAntiMosaic = true, AntiMosaicStrength = 0.85f,
+                    SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.45f,
+                    MicroNormalStrength = 0.35f,
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.FabricWeave, ProceduralDetailStrength = 0.45f,
+                    ProceduralDetailFastApprox = true, GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                    EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                    CrispEdgeStrength = 0.85f, CrispEdgeThreshold = 0.12f,
+                    MicroDetailParams = new Float4(1f, 0f, 120f, 0.80f),
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainAdaptiveVqBc1 = avq, BumpMapBc5 = bc5, UseSplitConstantArrays = true
+                }),
+                ("p12_es_fast_trans", 35.0, new BakedShaderPayload
+                {
+                    CompositeKey = "p12_es_fast_guard", Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                    SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.40f,
+                    MicroNormalStrength = 0.35f,
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.FabricWeave, ProceduralDetailStrength = 0.45f,
+                    ProceduralDetailFastApprox = true, GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                    EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                    CrispEdgeStrength = 0.90f, CrispEdgeThreshold = 0.12f,
+                    MicroDetailParams = new Float4(1f, 0f, 120f, 0.80f),
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainEdgeSplitSmooth = es, BumpMapBc5 = bc5, UseSplitConstantArrays = true
+                })
+            };
+
+            string outDir = Path.Combine(Path.GetTempPath(), "TexZeroP12FastFxcGuard_" + Guid.NewGuid().ToString("N"));
+            bool prevStrip = TexZeroShaderVariantStripper.Enabled;
+            bool prevLow = TexZeroShaderVariantStripper.StripLowPriorityAddVariants;
+            try
+            {
+                Directory.CreateDirectory(outDir);
+                TexZeroShaderVariantStripper.Enabled = true;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = true;
+
+                foreach (var c in fxcCases)
+                {
+                    TexZeroShaderVariantStripper.ResetStats();
+                    GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(c.payload);
+                    string shaderPath = $"{TempAssetDir}/{c.name}.shader";
+                    File.WriteAllText(shaderPath, gen.ShaderSource, new System.Text.UTF8Encoding(false));
+                    AssetDatabase.ImportAsset(shaderPath, ImportAssetOptions.ForceUpdate);
+                    Shader sh = AssetDatabase.LoadAssetAtPath<Shader>(shaderPath);
+                    Assert.IsNotNull(sh);
+                    AssertZeroShaderErrorsAndWarnings(sh);
+
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var builds = new[] { new AssetBundleBuild { assetBundleName = c.name, assetNames = new[] { shaderPath } } };
+                    BuildPipeline.BuildAssetBundles(outDir, builds, BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle, BuildTarget.StandaloneWindows64);
+                    sw.Stop();
+
+                    double sec = sw.Elapsed.TotalSeconds;
+                    long abBytes = File.Exists(Path.Combine(outDir, c.name)) ? new FileInfo(Path.Combine(outDir, c.name)).Length : 0L;
+                    int remVars = TexZeroShaderVariantStripper.LastBuildRemainingVariants;
+                    Debug.Log($"[Phase12 FastFXC Guard] {c.name} TransparentOutline AB compiled in {sec:F2}s (Variants={remVars}, AB LZ4={abBytes / 1024.0:F1} KB, Blob={gen.TotalBytes / 1024.0:F1} KB)");
+                    Assert.LessOrEqual(remVars, 68, $"Expected <= 68 compiled variants after Phase 12 stripping, got {remVars}");
+                    Assert.Less(sec, c.maxSec, $"Phase 12 {c.name} TransparentOutline compile exceeded {c.maxSec}s ({sec:F1}s)!");
+                }
+            }
+            finally
+            {
+                TexZeroShaderVariantStripper.Enabled = prevStrip;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = prevLow;
+                if (Directory.Exists(outDir)) { try { Directory.Delete(outDir, true); } catch { } }
+            }
+        }
+
         private static RgbaImage CreateNormalImage(int size)
         {
             var img = new RgbaImage(size, size);

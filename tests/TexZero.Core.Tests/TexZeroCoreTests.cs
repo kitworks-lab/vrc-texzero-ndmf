@@ -1943,5 +1943,71 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.True(vram512 > vram256 && vram256 > 0);
             Assert.Equal(0L, vramZero);
         }
+
+        [Fact]
+        public void Phase12_SplitConstantArrays_AlphaOnlyShadowCaster_AndStereoSkip_GenerateCleanly()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(256);
+            YCoCgResidualResult res = YCoCgResidualEncoder.Encode(anime, targetBaseRes: 64, maxConstantBytes: 42000);
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(anime, maxDictSize: 512, maxConstantBytes: 42000);
+            EdgeSplitSmoothBakedResult es = EdgeSplitSmoothEncoder.EncodeBaked(anime, targetBaseRes: 64, maxConstantBytes: 42000);
+            var normImg = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    normImg.SetPixel(x, y, new Float4(0.5f, 0.5f, 1f, 1f));
+            PackedNormalBc5Result bc5 = SecondarySlotEncoder.EncodeNormalBc5(normImg, targetResolution: 64, maxUint4Budget: 256);
+
+            GeneratedBlobShaderInfo gRes = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p12_res_split",
+                Variant = LilToonRenderVariant.TransparentOutline,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = res,
+                BumpMapBc5 = bc5,
+                StripUnusedVariants = true,
+                StripLowPriorityAddVariants = true
+            });
+            Assert.True(gRes.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_SPLIT_ARRAYS 1", gRes.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_ResBase[TZ_RES_BASE_U4S]", gRes.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_ResHdr[TZ_RES_HDR_U4S]", gRes.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_ResShape[TZ_RES_SHAPE_U4S]", gRes.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_ResGain[TZ_RES_GAIN_U4S]", gRes.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_SecBlob[TZ_SEC_BLOB_U4S]", gRes.ShaderSource);
+            Assert.Contains("#define TZ_SHADOW_ALPHA_ONLY 1", gRes.ShaderSource);
+            Assert.Contains("UNITY_SINGLE_PASS_STEREO", gRes.ShaderSource);
+            Assert.Contains("STEREO_INSTANCING_ON", gRes.ShaderSource);
+            // Outline variant emits ONLY SHADOW_CASTER_OUTLINE (no redundant SHADOW_CASTER pass)
+            Assert.Contains("Name \"SHADOW_CASTER_OUTLINE\"", gRes.ShaderSource);
+            Assert.DoesNotContain("Name \"SHADOW_CASTER\"", gRes.ShaderSource);
+
+            GeneratedBlobShaderInfo gAvq = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p12_avq_split",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avq,
+                BumpMapBc5 = bc5,
+                StripUnusedVariants = true
+            });
+            Assert.True(gAvq.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
+            Assert.Contains("#define TZ_SPLIT_ARRAYS 1", gAvq.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_AvqHdr[TZ_AVQ_HDR_U4S]", gAvq.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_AvqDict[TZ_AVQ_DICT_U4S]", gAvq.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_SecBlob[TZ_SEC_BLOB_U4S]", gAvq.ShaderSource);
+
+            GeneratedBlobShaderInfo gEs = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p12_es_split",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked,
+                MainEdgeSplitSmooth = es
+            });
+            Assert.Contains("#define TZ_SPLIT_ARRAYS 1", gEs.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_P8Base[TZ_P8_BASE_U4S]", gEs.ShaderSource);
+            Assert.Contains("static const uint4 _TZ_P8Hdr[TZ_P8_HDR_U4S]", gEs.ShaderSource);
+            Assert.Contains("Name \"SHADOW_CASTER\"", gEs.ShaderSource);
+            Assert.DoesNotContain("Name \"SHADOW_CASTER_OUTLINE\"", gEs.ShaderSource);
+        }
     }
 }

@@ -32,7 +32,10 @@ namespace KitWorks.TexZero.Editor
             "FOG_EXP2",
             "INSTANCING_ON",
             "PROCEDURAL_INSTANCING_ON",
-            "EDITOR_VISUALIZATION"
+            "EDITOR_VISUALIZATION",
+            "UNITY_SINGLE_PASS_STEREO",
+            "STEREO_MULTIVIEW_ON",
+            "LOD_FADE_CROSSFADE"
         };
 
         // Low-priority ForwardAdd cookie variants (optional strip, default ON in Phase 6)
@@ -53,7 +56,8 @@ namespace KitWorks.TexZero.Editor
             "LIGHTPROBE_SH",
             "SHADOWS_DEPTH",
             "SHADOWS_CUBE",
-            "UNITY_HDR_ON"
+            "UNITY_HDR_ON",
+            "STEREO_INSTANCING_ON"
         };
 
         /// <summary>Global ON/OFF toggle (default ON), persisted via EditorPrefs.</summary>
@@ -76,6 +80,9 @@ namespace KitWorks.TexZero.Editor
         public static int LastBuildRemainingVariants { get; private set; }
         public static readonly Dictionary<string, (int input, int stripped, int remaining)> LastPerShaderStats =
             new Dictionary<string, (int, int, int)>(StringComparer.Ordinal);
+        public static readonly Dictionary<string, (int input, int stripped, int remaining)> LastPerPassStats =
+            new Dictionary<string, (int, int, int)>(StringComparer.Ordinal);
+        public static readonly List<string> LastRemainingVariantSignatures = new List<string>();
         public static readonly HashSet<string> LastSeenKeywords = new HashSet<string>(StringComparer.Ordinal);
 
         public static void ResetStats()
@@ -84,6 +91,8 @@ namespace KitWorks.TexZero.Editor
             LastBuildStrippedVariants = 0;
             LastBuildRemainingVariants = 0;
             LastPerShaderStats.Clear();
+            LastPerPassStats.Clear();
+            LastRemainingVariantSignatures.Clear();
             LastSeenKeywords.Clear();
         }
 
@@ -104,15 +113,16 @@ namespace KitWorks.TexZero.Editor
                 return true;
 
             bool stripLowAdd = StripLowPriorityAddVariants && passType == PassType.ForwardAdd;
+            bool isShadowCaster = passType == PassType.ShadowCaster;
             ShaderKeyword[] active = keywordSet.GetShaderKeywords();
             for (int i = 0; i < active.Length; i++)
             {
                 string kwName = active[i].name;
-                if (string.IsNullOrEmpty(kwName))
-                    kwName = ShaderKeyword.GetKeywordName(shader, active[i]);
                 if (!string.IsNullOrEmpty(kwName))
                 {
                     LastSeenKeywords.Add(kwName);
+                    if (isShadowCaster && string.Equals(kwName, "STEREO_INSTANCING_ON", StringComparison.Ordinal))
+                        return true;
                     if (ProtectedKeywordSet.Contains(kwName)) continue;
                     if (StripKeywordSet.Contains(kwName)) return true;
                     if (stripLowAdd && LowPriorityAddKeywordSet.Contains(kwName)) return true;
@@ -126,9 +136,13 @@ namespace KitWorks.TexZero.Editor
             if (passType == PassType.Meta) return true;
             if (activeKeywords == null) return false;
             bool checkLowAdd = stripLowPriorityAdd && passType == PassType.ForwardAdd;
+            bool isShadowCaster = passType == PassType.ShadowCaster;
             foreach (string kw in activeKeywords)
             {
-                if (string.IsNullOrEmpty(kw) || ProtectedKeywordSet.Contains(kw)) continue;
+                if (string.IsNullOrEmpty(kw)) continue;
+                if (isShadowCaster && string.Equals(kw, "STEREO_INSTANCING_ON", StringComparison.Ordinal))
+                    return true;
+                if (ProtectedKeywordSet.Contains(kw)) continue;
                 if (StripKeywordSet.Contains(kw)) return true;
                 if (checkLowAdd && LowPriorityAddKeywordSet.Contains(kw)) return true;
             }
@@ -158,6 +172,52 @@ namespace KitWorks.TexZero.Editor
             LastBuildInputVariants += inputCount;
             LastBuildStrippedVariants += strippedCount;
             LastBuildRemainingVariants += remainingCount;
+
+            string passKey = $"{snippet.passName}|{snippet.passType}|{snippet.shaderType}";
+            if (LastPerPassStats.TryGetValue(passKey, out var prevPass))
+            {
+                LastPerPassStats[passKey] = (
+                    prevPass.input + inputCount,
+                    prevPass.stripped + strippedCount,
+                    prevPass.remaining + remainingCount);
+            }
+            else
+            {
+                LastPerPassStats[passKey] = (inputCount, strippedCount, remainingCount);
+            }
+
+            if (LastRemainingVariantSignatures.Count < 512)
+            {
+                for (int i = 0; i < data.Count && LastRemainingVariantSignatures.Count < 512; i++)
+                {
+                    ShaderKeyword[] kws = data[i].shaderKeywordSet.GetShaderKeywords();
+                    var kwNames = new string[kws.Length];
+                    for (int k = 0; k < kws.Length; k++)
+                    {
+                        kwNames[k] = kws[k].name ?? string.Empty;
+                    }
+                    Array.Sort(kwNames, StringComparer.Ordinal);
+                    LastRemainingVariantSignatures.Add($"{shader.name} | {passKey} | [{string.Join(" ", kwNames)}]");
+                }
+            }
+
+            if (Environment.GetEnvironmentVariable("TEXZERO_DUMP_VARIANTS") == "1")
+            {
+                var sb = new System.Text.StringBuilder();
+                sb.AppendLine($"[TexZero VariantDump] {shader.name} | {passKey} | in={inputCount} stripped={strippedCount} rem={remainingCount}");
+                for (int i = 0; i < data.Count; i++)
+                {
+                    ShaderKeyword[] kws = data[i].shaderKeywordSet.GetShaderKeywords();
+                    var kwNames = new string[kws.Length];
+                    for (int k = 0; k < kws.Length; k++)
+                    {
+                        kwNames[k] = kws[k].name ?? string.Empty;
+                    }
+                    Array.Sort(kwNames, StringComparer.Ordinal);
+                    sb.AppendLine($"    [{i}] {string.Join(" ", kwNames)}");
+                }
+                Debug.Log(sb.ToString());
+            }
 
             if (LastPerShaderStats.TryGetValue(shader.name, out var prev))
             {
