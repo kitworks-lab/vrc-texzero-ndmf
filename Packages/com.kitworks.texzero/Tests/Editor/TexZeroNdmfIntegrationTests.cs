@@ -3957,5 +3957,645 @@ namespace KitWorks.TexZero.Tests
                 TexZeroPlugin.DiagnosticBuildTargetOverride = null;
             }
         }
+
+        [Test]
+        public void Phase15_AllTwelveFixedAndDataTexShaders_CompileZeroErrorsWarnings_AndExposeStencilAnd2ndSlots()
+        {
+            LilToonRenderVariant[] variants =
+            {
+                LilToonRenderVariant.Opaque,
+                LilToonRenderVariant.OpaqueOutline,
+                LilToonRenderVariant.Cutout,
+                LilToonRenderVariant.CutoutOutline,
+                LilToonRenderVariant.Transparent,
+                LilToonRenderVariant.TransparentOutline
+            };
+
+            string[] requiredProps =
+            {
+                "_StencilRef", "_StencilComp", "_StencilPass", "_StencilFail", "_StencilZFail",
+                "_StencilReadMask", "_StencilWriteMask",
+                "_SrcBlend", "_DstBlend", "_Cull", "_ZWrite", "_ZTest",
+                "_MainTex_ScrollRotate", "_EmissionMap_ScrollRotate", "_EmissionBlendMask_ScrollRotate",
+                "_UseBump2ndMap", "_Bump2ndMap", "_UseMatCap2nd", "_MatCap2ndTex", "_UseEmission2nd", "_Emission2ndMap"
+            };
+
+            foreach (LilToonRenderVariant v in variants)
+            {
+                Shader[] pair = { TexZeroShaderResolver.FindFixedShader(v), TexZeroShaderResolver.FindDataTexShader(v) };
+                foreach (Shader sh in pair)
+                {
+                    Assert.IsNotNull(sh);
+                    AssertZeroShaderErrorsAndWarnings(sh);
+                    var probeMat = new Material(sh);
+                    _createdObjects.Add(probeMat);
+                    foreach (string p in requiredProps)
+                    {
+                        Assert.IsTrue(probeMat.HasProperty(p), $"Shader '{sh.name}' is missing required property '{p}'");
+                    }
+                }
+            }
+        }
+
+        [Test]
+        public void Phase15_SpecialLilToonVariants_AutoSkippedWithReason_WhileStandardAndMultiOpaqueConvert()
+        {
+            Texture2D tex = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(128), "P15SpecTex");
+
+            var av = new GameObject("P15SpecialVariantsAvatar");
+            _createdObjects.Add(av);
+
+            // Standard lilToon -> MUST convert
+            Shader lilStd = Shader.Find("lilToon");
+            Assert.IsNotNull(lilStd);
+            Material matStd = CreateLilMaterial(lilStd, "Std_Opaque", tex);
+            Renderer rStd = AddQuadChild(av, "StdOpaque", CreateUnityQuadMesh(4, "QStd"), matStd);
+
+            // lilToonMulti in standard Opaque mode -> MUST convert
+            Shader lilMulti = Shader.Find("_lil/lilToonMulti");
+            Renderer rMultiStd = null;
+            Renderer rMultiFur = null;
+            Renderer rMultiRef = null;
+            Renderer rMultiGem = null;
+            Material matMultiFur = null, matMultiRef = null, matMultiGem = null;
+            if (lilMulti != null)
+            {
+                Material matMultiStd = CreateLilMaterial(lilMulti, "Multi_Opaque", tex);
+                matMultiStd.SetFloat("_TransparentMode", 0f);
+                matMultiStd.SetFloat("_UseOutline", 1f);
+                rMultiStd = AddQuadChild(av, "MultiOpaque", CreateUnityQuadMesh(4, "QMultiStd"), matMultiStd);
+
+                matMultiFur = CreateLilMaterial(lilMulti, "Multi_Fur", tex);
+                matMultiFur.SetFloat("_TransparentMode", 4f);
+                rMultiFur = AddQuadChild(av, "MultiFur", CreateUnityQuadMesh(4, "QMultiFur"), matMultiFur);
+
+                matMultiRef = CreateLilMaterial(lilMulti, "Multi_Refraction", tex);
+                matMultiRef.SetFloat("_TransparentMode", 3f);
+                rMultiRef = AddQuadChild(av, "MultiRef", CreateUnityQuadMesh(4, "QMultiRef"), matMultiRef);
+
+                matMultiGem = CreateLilMaterial(lilMulti, "Multi_Gem", tex);
+                matMultiGem.SetFloat("_TransparentMode", 6f);
+                rMultiGem = AddQuadChild(av, "MultiGem", CreateUnityQuadMesh(4, "QMultiGem"), matMultiGem);
+            }
+
+            // Special dedicated lilToon shaders -> ALL MUST BE AUTO-SKIPPED!
+            var specialShaderNames = new (string shaderName, string expectedCode)[]
+            {
+                ("Hidden/lilToonFur", "SkippedSpecialLilToon(Fur)"),
+                ("Hidden/lilToonFurCutout", "SkippedSpecialLilToon(Fur)"),
+                ("Hidden/lilToonFurTwoPass", "SkippedSpecialLilToon(Fur)"),
+                ("Hidden/lilToonMultiFur", "SkippedSpecialLilToon(Fur)"),
+                ("Hidden/lilToonRefraction", "SkippedSpecialLilToon(Refraction)"),
+                ("Hidden/lilToonRefractionBlur", "SkippedSpecialLilToon(Refraction)"),
+                ("Hidden/lilToonMultiRefraction", "SkippedSpecialLilToon(Refraction)"),
+                ("Hidden/lilToonGem", "SkippedSpecialLilToon(Gem)"),
+                ("_lil/[Optional] lilToonFakeShadow", "SkippedSpecialLilToon(FakeShadow)"),
+                ("_lil/[Optional] lilToonOverlay", "SkippedSpecialLilToon(Overlay)"),
+                ("Hidden/lilToonTwoPassTransparent", "SkippedSpecialLilToon(TwoPassTransparent)"),
+                ("Hidden/lilToonOnePassTransparent", "SkippedSpecialLilToon(OnePassTransparent)"),
+                ("Hidden/lilToonLite", "SkippedSpecialLilToon(Lite)")
+            };
+
+            var specialRenderers = new List<(Renderer rend, Material origMat, string expectedCode)>();
+            for (int i = 0; i < specialShaderNames.Length; i++)
+            {
+                Shader sh = Shader.Find(specialShaderNames[i].shaderName);
+                if (sh == null) continue;
+                Material m = CreateLilMaterial(sh, "Spec_" + i, tex);
+                Renderer r = AddQuadChild(av, "SpecObj_" + i, CreateUnityQuadMesh(4, "QSpec_" + i), m);
+                specialRenderers.Add((r, m, specialShaderNames[i].expectedCode));
+            }
+            Assert.GreaterOrEqual(specialRenderers.Count, 10, "Expected >= 10 real special lilToon shaders in project!");
+
+            var opt = av.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            opt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(av);
+
+            TexZeroBuildReport rep = TexZeroPlugin.LastBuildReport;
+            Assert.IsNotNull(rep);
+            Assert.AreEqual("TexZero/lilToonDataTex", rStd.sharedMaterial.shader.name);
+            Assert.IsNotNull(rStd.sharedMaterial.GetTexture("_TZ_DataTex"));
+
+            if (rMultiStd != null)
+            {
+                Assert.AreEqual("TexZero/lilToonDataTexOutline", rMultiStd.sharedMaterial.shader.name);
+                AssertUntouchedByTexZero(matMultiFur, rMultiFur.sharedMaterial);
+                AssertUntouchedByTexZero(matMultiRef, rMultiRef.sharedMaterial);
+                AssertUntouchedByTexZero(matMultiGem, rMultiGem.sharedMaterial);
+            }
+
+            foreach (var sp in specialRenderers)
+            {
+                AssertUntouchedByTexZero(sp.origMat, sp.rend.sharedMaterial);
+                bool foundInReport = rep.SkippedMaterials.Exists(
+                    x => x.Material == sp.origMat && x.SkipCode == sp.expectedCode);
+                Assert.IsTrue(foundInReport, $"Expected skip entry '{sp.expectedCode}' for '{sp.origMat.name}'");
+            }
+        }
+
+        [Test]
+        public void Phase15_BangsOverEyesStencil_AndCustomBlendCullZWrite_RenderParitiesIn3D()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Shader lilTrans = Shader.Find("Hidden/lilToonTransparent");
+            Assert.IsNotNull(lilOpaque);
+            Assert.IsNotNull(lilTrans);
+
+            // Vivid cyan iris eye texture + warm brown bangs texture + magenta additive aura
+            Texture2D eyeTex = CreateTexture(CreateSolidRgba(128, new Float4(0.10f, 0.85f, 0.95f, 1f)), "P15EyeTex");
+            Texture2D bangsTex = CreateTexture(CreateSolidRgba(128, new Float4(0.55f, 0.30f, 0.20f, 1f)), "P15BangsTex");
+            Texture2D auraTex = CreateTexture(CreateSolidRgba(128, new Float4(0.80f, 0.15f, 0.70f, 0.5f)), "P15AuraTex");
+
+            // Standard VRChat bangs-over-eye stencil setup:
+            //   1. Bangs (Queue 2000, z = -0.2, closer to camera) writes StencilRef = 17 (Comp Always=8, Pass Replace=2)
+            //   2. Eye (Queue 2050, z = 0.0, behind bangs) renders with ZTest Always(8), StencilComp Equal(3), Ref=17, semi-transparent alpha 0.55
+            //      so the eye visibly shines THROUGH the front bangs!
+            Material MakeBangsMat(string name)
+            {
+                Material m = CreateLilMaterial(lilOpaque, name, bangsTex);
+                m.SetFloat("_AsUnlit", 1f);
+                m.SetFloat("_StencilRef", 17f);
+                m.SetFloat("_StencilComp", (float)UnityEngine.Rendering.CompareFunction.Always);
+                m.SetFloat("_StencilPass", (float)UnityEngine.Rendering.StencilOp.Replace);
+                m.SetFloat("_StencilReadMask", 255f);
+                m.SetFloat("_StencilWriteMask", 255f);
+                m.renderQueue = 2000;
+                return m;
+            }
+
+            Material MakeEyeThroughBangsMat(string name)
+            {
+                Material m = CreateLilMaterial(lilTrans, name, eyeTex);
+                m.SetFloat("_AsUnlit", 1f);
+                m.SetColor("_Color", new Color(1f, 1f, 1f, 0.65f));
+                m.SetFloat("_ZTest", (float)UnityEngine.Rendering.CompareFunction.Always);
+                m.SetFloat("_ZWrite", 0f);
+                m.SetFloat("_StencilRef", 17f);
+                m.SetFloat("_StencilComp", (float)UnityEngine.Rendering.CompareFunction.Equal);
+                m.SetFloat("_StencilPass", (float)UnityEngine.Rendering.StencilOp.Keep);
+                m.SetFloat("_StencilReadMask", 255f);
+                m.SetFloat("_StencilWriteMask", 255f);
+                m.renderQueue = 2050;
+                return m;
+            }
+
+            Material MakeAdditiveAuraMat(string name)
+            {
+                Material m = CreateLilMaterial(lilTrans, name, auraTex);
+                m.SetFloat("_AsUnlit", 1f);
+                m.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                m.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.One);
+                m.SetFloat("_ZWrite", 0f);
+                m.SetFloat("_Cull", (float)UnityEngine.Rendering.CullMode.Off);
+                m.renderQueue = 3010;
+                return m;
+            }
+
+            Material refBangs = MakeBangsMat("P15RefBangs");
+            Material refEye = MakeEyeThroughBangsMat("P15RefEye");
+            Material refAura = MakeAdditiveAuraMat("P15RefAura");
+
+            var av = new GameObject("P15StencilAvatar");
+            _createdObjects.Add(av);
+            Mesh quad = CreateUnityQuadMesh(4, "P15StencilQuad");
+            Renderer rBangs = AddQuadChild(av, "Bangs", quad, MakeBangsMat("P15TzBangs"));
+            Renderer rEye = AddQuadChild(av, "Eye", quad, MakeEyeThroughBangsMat("P15TzEye"));
+            Renderer rAura = AddQuadChild(av, "Aura", quad, MakeAdditiveAuraMat("P15TzAura"));
+
+            var opt = av.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            opt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(av);
+
+            Material tzBangs = rBangs.sharedMaterial;
+            Material tzEye = rEye.sharedMaterial;
+            Material tzAura = rAura.sharedMaterial;
+
+            Assert.AreEqual("TexZero/lilToonDataTex", tzBangs.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexTransparent", tzEye.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexTransparent", tzAura.shader.name);
+
+            // Verify every Stencil, Blend, Cull, ZWrite, ZTest, and RenderQueue property is 100% preserved!
+            Assert.AreEqual(17, Mathf.RoundToInt(tzBangs.GetFloat("_StencilRef")));
+            Assert.AreEqual((int)UnityEngine.Rendering.StencilOp.Replace, Mathf.RoundToInt(tzBangs.GetFloat("_StencilPass")));
+            Assert.AreEqual(2000, tzBangs.renderQueue);
+
+            Assert.AreEqual(17, Mathf.RoundToInt(tzEye.GetFloat("_StencilRef")));
+            Assert.AreEqual((int)UnityEngine.Rendering.CompareFunction.Equal, Mathf.RoundToInt(tzEye.GetFloat("_StencilComp")));
+            Assert.AreEqual((int)UnityEngine.Rendering.CompareFunction.Always, Mathf.RoundToInt(tzEye.GetFloat("_ZTest")));
+            Assert.AreEqual(2050, tzEye.renderQueue);
+
+            Assert.AreEqual((int)UnityEngine.Rendering.BlendMode.SrcAlpha, Mathf.RoundToInt(tzAura.GetFloat("_SrcBlend")));
+            Assert.AreEqual((int)UnityEngine.Rendering.BlendMode.One, Mathf.RoundToInt(tzAura.GetFloat("_DstBlend")));
+            Assert.AreEqual((int)UnityEngine.Rendering.CullMode.Off, Mathf.RoundToInt(tzAura.GetFloat("_Cull")));
+            Assert.AreEqual(0, Mathf.RoundToInt(tzAura.GetFloat("_ZWrite")));
+            Assert.AreEqual(3010, tzAura.renderQueue);
+
+            // Actual 3D GPU render comparison of Stencil bangs-over-eye + Additive Aura!
+            RgbaImage refImg = RenderStencilAndAuraScene(quad, refBangs, refEye, refAura, 128);
+            RgbaImage tzImg = RenderStencilAndAuraScene(quad, tzBangs, tzEye, tzAura, 128);
+
+            // Center pixel (64,64) is where Eye punches through Bangs via Stencil (must have strong blue/cyan from Eye!)
+            Float4 refCenter = refImg.GetPixel(64, 64);
+            Float4 tzCenter = tzImg.GetPixel(64, 64);
+            Assert.Greater(refCenter.Z, 0.55f, $"Reference stencil eye-through-bangs should show cyan blue > 0.55, got {refCenter.Z:F3}");
+            Assert.Greater(tzCenter.Z, 0.55f, $"TexZero DataTex stencil eye-through-bangs MUST show cyan blue > 0.55, got {tzCenter.Z:F3}");
+
+            QualityMetrics qm = ImageMetrics.Compute(refImg, tzImg);
+            Debug.Log($"[Phase15 Stencil+Blend 3D Parity] Center Ref=({refCenter.X:F2},{refCenter.Y:F2},{refCenter.Z:F2}) TZ=({tzCenter.X:F2},{tzCenter.Y:F2},{tzCenter.Z:F2}) | PSNR={qm.PsnrRgbDb:F2} dB, SSIM={qm.Ssim:F4}");
+            Assert.Greater(qm.PsnrRgbDb, 34.0, $"Expected 3D Stencil+Blend parity PSNR > 34 dB, got {qm.PsnrRgbDb:F2} dB");
+        }
+
+        private RgbaImage RenderStencilAndAuraScene(Mesh quad, Material bangsMat, Material eyeMat, Material auraMat, int size)
+        {
+            const int layer = 29;
+            var root = new GameObject("P15StencilSceneRoot");
+            var camGo = new GameObject("P15StencilCam");
+            var rt = new RenderTexture(size, size, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+            rt.Create();
+            try
+            {
+                var bangsGo = new GameObject("Bangs") { layer = layer };
+                bangsGo.transform.SetParent(root.transform, false);
+                bangsGo.transform.position = new Vector3(0f, 0f, -0.2f);
+                bangsGo.transform.localScale = new Vector3(1.0f, 1.0f, 1f);
+                bangsGo.AddComponent<MeshFilter>().sharedMesh = quad;
+                bangsGo.AddComponent<MeshRenderer>().sharedMaterial = bangsMat;
+
+                var eyeGo = new GameObject("Eye") { layer = layer };
+                eyeGo.transform.SetParent(root.transform, false);
+                eyeGo.transform.position = new Vector3(0f, 0f, 0.2f);
+                eyeGo.transform.localScale = new Vector3(0.55f, 0.55f, 1f);
+                eyeGo.AddComponent<MeshFilter>().sharedMesh = quad;
+                eyeGo.AddComponent<MeshRenderer>().sharedMaterial = eyeMat;
+
+                var auraGo = new GameObject("Aura") { layer = layer };
+                auraGo.transform.SetParent(root.transform, false);
+                auraGo.transform.position = new Vector3(0.32f, 0.32f, -0.35f);
+                auraGo.transform.localScale = new Vector3(0.45f, 0.45f, 1f);
+                auraGo.AddComponent<MeshFilter>().sharedMesh = quad;
+                auraGo.AddComponent<MeshRenderer>().sharedMaterial = auraMat;
+
+                var cam = camGo.AddComponent<Camera>();
+                cam.orthographic = true;
+                cam.orthographicSize = 0.6f;
+                cam.nearClipPlane = 0.05f;
+                cam.farClipPlane = 5f;
+                cam.transform.position = new Vector3(0f, 0f, -2f);
+                cam.transform.rotation = Quaternion.identity;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = new Color(0.08f, 0.08f, 0.10f, 1f);
+                cam.cullingMask = 1 << layer;
+                cam.targetTexture = rt;
+                cam.Render();
+
+                RenderTexture prev = RenderTexture.active;
+                RenderTexture.active = rt;
+                var tex2d = new Texture2D(size, size, TextureFormat.RGBA32, false, false);
+                tex2d.ReadPixels(new Rect(0, 0, size, size), 0, 0);
+                tex2d.Apply();
+                RenderTexture.active = prev;
+
+                Color[] cols = tex2d.GetPixels();
+                var img = new RgbaImage(size, size);
+                for (int y = 0; y < size; y++)
+                    for (int x = 0; x < size; x++)
+                    {
+                        Color c = cols[y * size + x];
+                        img.SetPixel(x, y, new Float4(c.r, c.g, c.b, c.a));
+                    }
+                UnityEngine.Object.DestroyImmediate(tex2d);
+                return img;
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(camGo);
+                UnityEngine.Object.DestroyImmediate(root);
+                rt.Release();
+                UnityEngine.Object.DestroyImmediate(rt);
+            }
+        }
+
+        [Test]
+        public void Phase15_SpecialLilToonFeatures_AutoGuardUnsupported_AllowOverride_AndPreserveScrollUv3And2ndSlots()
+        {
+            Shader lilStd = Shader.Find("lilToon");
+            Assert.IsNotNull(lilStd);
+            Texture2D tex = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(256), "P15FeatTex");
+            Texture2D bump2 = CreateTexture(CreateNormalImage(64), "P15Bump2");
+            Texture2D emi2 = CreateTexture(CreateSolidRgba(64, new Float4(1f, 0.4f, 0.2f, 1f)), "P15Emi2");
+            Texture2D mc2 = CreateTexture(CreateSolidRgba(64, new Float4(0.9f, 0.9f, 1f, 1f)), "P15Mc2");
+
+            var av = new GameObject("P15FeaturesAvatar");
+            _createdObjects.Add(av);
+
+            // Unsupported features -> auto-protected by default
+            Material matAudio = CreateLilMaterial(lilStd, "Mat_AudioLink", tex);
+            matAudio.SetFloat("_UseAudioLink", 1f);
+            Renderer rAudio = AddQuadChild(av, "AudioObj", CreateUnityQuadMesh(4, "QA"), matAudio);
+
+            Material matDissolve = CreateLilMaterial(lilStd, "Mat_Dissolve", tex);
+            matDissolve.SetVector("_DissolveParams", new Vector4(1f, 0f, 0.5f, 0.1f));
+            Renderer rDissolve = AddQuadChild(av, "DissolveObj", CreateUnityQuadMesh(4, "QD"), matDissolve);
+
+            Material matGlitter = CreateLilMaterial(lilStd, "Mat_Glitter", tex);
+            matGlitter.SetFloat("_UseGlitter", 1f);
+            Renderer rGlitter = AddQuadChild(av, "GlitterObj", CreateUnityQuadMesh(4, "QG"), matGlitter);
+
+            Material matGlitterForce = CreateLilMaterial(lilStd, "Mat_GlitterForce", tex);
+            matGlitterForce.SetFloat("_UseGlitter", 1f);
+            Renderer rGlitterForce = AddQuadChild(av, "GlitterForceObj", CreateUnityQuadMesh(4, "QGF"), matGlitterForce);
+
+            Material matParallax = CreateLilMaterial(lilStd, "Mat_Parallax", tex);
+            matParallax.SetFloat("_UseParallax", 1f);
+            Renderer rParallax = AddQuadChild(av, "ParallaxObj", CreateUnityQuadMesh(4, "QP"), matParallax);
+
+            Material matAniso = CreateLilMaterial(lilStd, "Mat_Anisotropy", tex);
+            matAniso.SetFloat("_UseAnisotropy", 1f);
+            Renderer rAniso = AddQuadChild(av, "AnisoObj", CreateUnityQuadMesh(4, "QAn"), matAniso);
+
+            // Animator-animated Dissolve (default _DissolveParams.x == 0, animated to 1 by clip) -> MUST auto-protect!
+            Material matAnimDissolve = CreateLilMaterial(lilStd, "Mat_AnimDissolve", tex);
+            Renderer rAnimDissolve = AddQuadChild(av, "AnimDissolveObj", CreateUnityQuadMesh(4, "QAD"), matAnimDissolve);
+            var ac = new AnimatorController { name = "P15DissolveCtrl" };
+            ac.AddLayer("FX");
+            var clip = new AnimationClip { name = "DissolveToggle" };
+            clip.SetCurve("AnimDissolveObj", typeof(MeshRenderer), "material._DissolveParams.x", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            _createdObjects.Add(clip);
+            _createdObjects.Add(ac);
+            ac.layers[0].stateMachine.AddState("Dis").motion = clip;
+            av.AddComponent<Animator>().runtimeAnimatorController = ac;
+
+            // Supported features: MainTex UV Scroll -> converts cleanly with UV Repack disabled!
+            Material matScroll = CreateLilMaterial(lilStd, "Mat_UvScroll", tex);
+            matScroll.SetVector("_MainTex_ScrollRotate", new Vector4(0.5f, 0.25f, 0f, 0f));
+            Renderer rScroll = AddQuadChild(av, "ScrollObj", CreateUnityQuadMesh(4, "QScr"), matScroll);
+
+            // Supported features: Main2nd on UV3 -> converts cleanly without UV3 collision!
+            Material matUv3 = CreateLilMaterial(lilStd, "Mat_Main2ndUv3", tex);
+            matUv3.SetFloat("_UseMain2ndTex", 1f);
+            matUv3.SetTexture("_Main2ndTex", emi2);
+            matUv3.SetFloat("_Main2ndTex_UVMode", 3f);
+            Renderer rUv3 = AddQuadChild(av, "Uv3Obj", CreateUnityQuadMesh(4, "QUv3"), matUv3);
+
+            // Supported features: Normal2nd + Emission2nd + MatCap2nd + Emission ScrollRotate -> converts cleanly & preserves all!
+            Material mat2nd = CreateLilMaterial(lilStd, "Mat_Native2ndSlots", tex);
+            mat2nd.SetFloat("_UseBump2ndMap", 1f);
+            mat2nd.SetTexture("_Bump2ndMap", bump2);
+            mat2nd.SetFloat("_UseEmission2nd", 1f);
+            mat2nd.SetTexture("_Emission2ndMap", emi2);
+            mat2nd.SetVector("_Emission2ndMap_ScrollRotate", new Vector4(0.2f, 0.1f, 0f, 0f));
+            mat2nd.SetFloat("_UseMatCap2nd", 1f);
+            mat2nd.SetTexture("_MatCap2ndTex", mc2);
+            Renderer r2nd = AddQuadChild(av, "Native2ndObj", CreateUnityQuadMesh(4, "Q2nd"), mat2nd);
+
+            var opt = av.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.OptimizationProfile = TexZeroOptimizationProfile.Custom;
+            opt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            opt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+            opt.DefaultNormalPolicy = TexZeroNormalPolicy.KeepTexture;
+            opt.DefaultEmissionPolicy = TexZeroEmissionPolicy.KeepTexture;
+            opt.EnableImportanceUvRepack = true;
+            opt.ProtectUnsupportedLilToonFeatures = true;
+
+            // Explicit opt-in override for matGlitterForce only
+            TexZeroMaterialRule forceRule = opt.GetOrCreateRule(matGlitterForce);
+            forceRule.IgnoreUnsupportedFeatureGuard = true;
+
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(av);
+
+            TexZeroBuildReport rep = TexZeroPlugin.LastBuildReport;
+            Assert.IsNotNull(rep);
+
+            // Unsupported features untouched!
+            AssertUntouchedByTexZero(matAudio, rAudio.sharedMaterial);
+            AssertUntouchedByTexZero(matDissolve, rDissolve.sharedMaterial);
+            AssertUntouchedByTexZero(matGlitter, rGlitter.sharedMaterial);
+            AssertUntouchedByTexZero(matParallax, rParallax.sharedMaterial);
+            AssertUntouchedByTexZero(matAniso, rAniso.sharedMaterial);
+            AssertUntouchedByTexZero(matAnimDissolve, rAnimDissolve.sharedMaterial);
+
+            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matAudio && x.SkipCode == "SkippedUnsupportedLilFeature(AudioLink)"));
+            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matDissolve && x.SkipCode == "SkippedUnsupportedLilFeature(Dissolve)"));
+            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matGlitter && x.SkipCode == "SkippedUnsupportedLilFeature(Glitter)"));
+            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matAnimDissolve && x.SkipCode == "SkippedUnsupportedLilFeature(Dissolve)"));
+
+            // Opt-in override converted cleanly
+            Assert.AreEqual("TexZero/lilToonDataTex", rGlitterForce.sharedMaterial.shader.name);
+
+            // Supported UV Scroll converted WITHOUT UV Repack / Crop
+            Assert.AreEqual("TexZero/lilToonDataTex", rScroll.sharedMaterial.shader.name);
+            Assert.AreEqual(0.5f, rScroll.sharedMaterial.GetVector("_MainTex_ScrollRotate").x, 1e-4f);
+            TexZeroMaterialReportEntry scrollEntry = rep.Entries.Find(e => e.MaterialName.StartsWith("Mat_UvScroll", StringComparison.Ordinal));
+            Assert.IsNotNull(scrollEntry);
+            Assert.IsFalse(scrollEntry.UsedUvRepack, "UV Scroll material MUST NOT use UV Repack!");
+            Assert.IsFalse(scrollEntry.UsedActiveUvCrop, "UV Scroll material MUST NOT use Active-UV Crop!");
+
+            // Supported Main2nd UV3 converted WITHOUT UV3 collision
+            Assert.AreEqual("TexZero/lilToonDataTex", rUv3.sharedMaterial.shader.name);
+            TexZeroMaterialReportEntry uv3Entry = rep.Entries.Find(e => e.MaterialName.StartsWith("Mat_Main2ndUv3", StringComparison.Ordinal));
+            Assert.IsNotNull(uv3Entry);
+            Assert.IsFalse(uv3Entry.UsedUvRepack, "UV3-occupied material with active UV0 Main2nd MUST disable UV Repack!");
+
+            // Supported Normal2nd / Emission2nd / MatCap2nd preserved on DataTex!
+            Assert.AreEqual("TexZero/lilToonDataTex", r2nd.sharedMaterial.shader.name);
+            Assert.AreEqual(1f, r2nd.sharedMaterial.GetFloat("_UseBump2ndMap"), 1e-4f);
+            Assert.AreEqual(1f, r2nd.sharedMaterial.GetFloat("_UseEmission2nd"), 1e-4f);
+            Assert.AreEqual(1f, r2nd.sharedMaterial.GetFloat("_UseMatCap2nd"), 1e-4f);
+            Assert.AreEqual(0.2f, r2nd.sharedMaterial.GetVector("_Emission2ndMap_ScrollRotate").x, 1e-4f);
+        }
+
+        [Test]
+        public void Phase15_EffectRenderers_SharedMaterial_AndOutfitGimmicks_AreSafelyProtectedAndConverted()
+        {
+            Shader lilStd = Shader.Find("lilToon");
+            Assert.IsNotNull(lilStd);
+            Texture2D tex = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(256), "P15EffectTex");
+
+            Material matShared = CreateLilMaterial(lilStd, "Mat_SharedBodyAndParticle", tex);
+            Material matParticleOnly = CreateLilMaterial(lilStd, "Mat_ParticleOnly", tex);
+            Material matTrail = CreateLilMaterial(lilStd, "Mat_TrailOnly", tex);
+            Material matLine = CreateLilMaterial(lilStd, "Mat_LineOnly", tex);
+            Material matProp = CreateLilMaterial(lilStd, "Mat_HandheldProp", tex);
+            Material matInactiveOutfit = CreateLilMaterial(lilStd, "Mat_InactiveOutfit", tex);
+            Material matSwapped = CreateLilMaterial(lilStd, "Mat_AnimatorSwapped", tex);
+            Material matSwapTarget = CreateLilMaterial(lilStd, "Mat_SwapTarget", tex);
+
+            var av = new GameObject("P15EffectAndOutfitAvatar");
+            _createdObjects.Add(av);
+
+            // 1. SkinnedMeshRenderer sharing matShared with a ParticleSystemRenderer!
+            var bodyGo = new GameObject("BodySmr");
+            bodyGo.transform.SetParent(av.transform, false);
+            var bodySmr = bodyGo.AddComponent<SkinnedMeshRenderer>();
+            bodySmr.sharedMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P15BodyMesh");
+            bodySmr.sharedMaterial = matShared;
+
+            var psSharedGo = new GameObject("SharedSparkles");
+            psSharedGo.transform.SetParent(av.transform, false);
+            psSharedGo.AddComponent<ParticleSystem>();
+            var psSharedRend = psSharedGo.GetComponent<ParticleSystemRenderer>();
+            psSharedRend.sharedMaterial = matShared;
+
+            // 2. Standalone ParticleSystemRenderer, TrailRenderer, LineRenderer
+            var psOnlyGo = new GameObject("OnlyParticles");
+            psOnlyGo.transform.SetParent(av.transform, false);
+            psOnlyGo.AddComponent<ParticleSystem>();
+            var psOnlyRend = psOnlyGo.GetComponent<ParticleSystemRenderer>();
+            psOnlyRend.sharedMaterial = matParticleOnly;
+
+            var trailGo = new GameObject("RibbonTrail");
+            trailGo.transform.SetParent(av.transform, false);
+            var trailRend = trailGo.AddComponent<TrailRenderer>();
+            trailRend.sharedMaterial = matTrail;
+
+            var lineGo = new GameObject("LaserLine");
+            lineGo.transform.SetParent(av.transform, false);
+            var lineRend = lineGo.AddComponent<LineRenderer>();
+            lineRend.sharedMaterial = matLine;
+
+            // 3. Handheld MeshRenderer prop
+            Renderer rProp = AddQuadChild(av, "PropWand", CreateUnityQuadMesh(4, "QProp"), matProp);
+
+            // 4. Inactive alternate outfit toggle
+            var altOutfitGo = new GameObject("AltOutfit");
+            altOutfitGo.transform.SetParent(av.transform, false);
+            var altSmr = altOutfitGo.AddComponent<SkinnedMeshRenderer>();
+            altSmr.sharedMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P15AltMesh");
+            altSmr.sharedMaterial = matInactiveOutfit;
+            altOutfitGo.SetActive(false);
+
+            // 5. Animator material swap gimmick
+            Renderer rSwapped = AddQuadChild(av, "SwappedShirt", CreateUnityQuadMesh(4, "QSwap"), matSwapped);
+            var ac = new AnimatorController { name = "P15OutfitCtrl" };
+            ac.AddLayer("Outfit");
+            var clip = new AnimationClip { name = "SwapShirtClip" };
+            var binding = EditorCurveBinding.PPtrCurve("SwappedShirt", typeof(MeshRenderer), "m_Materials.Array.data[0]");
+            AnimationUtility.SetObjectReferenceCurve(clip, binding, new[]
+            {
+                new ObjectReferenceKeyframe { time = 0f, value = matSwapped },
+                new ObjectReferenceKeyframe { time = 1f, value = matSwapTarget }
+            });
+            _createdObjects.Add(clip);
+            _createdObjects.Add(ac);
+            ac.layers[0].stateMachine.AddState("Swap").motion = clip;
+            av.AddComponent<Animator>().runtimeAnimatorController = ac;
+
+            var opt = av.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            opt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+            opt.EnableImportanceUvRepack = true;
+
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(av);
+
+            TexZeroBuildReport rep = TexZeroPlugin.LastBuildReport;
+            Assert.IsNotNull(rep);
+
+            // Effect renderers MUST ALL keep their exact original shader & non-TexZero material untouched (even the shared one!)
+            AssertUntouchedByTexZero(matShared, psSharedRend.sharedMaterial);
+            AssertUntouchedByTexZero(matParticleOnly, psOnlyRend.sharedMaterial);
+            AssertUntouchedByTexZero(matTrail, trailRend.sharedMaterial);
+            AssertUntouchedByTexZero(matLine, lineRend.sharedMaterial);
+            Assert.IsNotNull(psSharedRend.sharedMaterial.GetTexture("_MainTex"), "Shared ParticleSystemRenderer MUST preserve its _MainTex!");
+
+            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.SkipCode == "SkippedEffectRenderer(ParticleSystemRenderer)"));
+            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.SkipCode == "SkippedEffectRenderer(TrailRenderer)"));
+            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.SkipCode == "SkippedEffectRenderer(LineRenderer)"));
+
+            // Eligible mesh renderers (including Body that shared matShared, handheld prop, and inactive alt outfit) MUST convert!
+            Assert.AreEqual("TexZero/lilToonDataTex", bodySmr.sharedMaterial.shader.name);
+            Assert.AreNotSame(psSharedRend.sharedMaterial, bodySmr.sharedMaterial);
+            Assert.AreEqual("TexZero/lilToonDataTex", rProp.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTex", altSmr.sharedMaterial.shader.name);
+            Assert.IsFalse(altOutfitGo.activeSelf, "Inactive outfit active state must remain preserved!");
+
+            // Animator material-swapped shirt MUST remain protected!
+            AssertUntouchedByTexZero(matSwapped, rSwapped.sharedMaterial);
+        }
+
+        [Test]
+        public void Phase15_PastelPorcelainFace_AutoRoutesToYCoCgResidualDataTex_InFullNdmfBuild()
+        {
+            Shader lilStd = Shader.Find("lilToon");
+            Assert.IsNotNull(lilStd);
+
+            // Build pastel porcelain anime face atlas (pale pink cheek gradient + crisp high-contrast eye cluster)
+            var pastelFaceImg = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+            {
+                float v = y / 255f;
+                for (int x = 0; x < 256; x++)
+                {
+                    float u = x / 255f;
+                    if (y < 118)
+                    {
+                        float cx = (u - 0.5f) * 2.0f;
+                        float cy = (v - 0.25f) * 4.0f;
+                        float blush = (float)Math.Exp(-(cx * cx + cy * cy) * 1.8);
+                        pastelFaceImg.SetPixel(x, y, new Float4(0.97f - 0.03f * v, 0.91f - 0.07f * blush, 0.92f - 0.04f * blush, 1f));
+                    }
+                    else
+                    {
+                        float stripe = (((x / 3) + (y / 4)) & 1) == 0 ? 0.14f : 0.88f;
+                        pastelFaceImg.SetPixel(x, y, new Float4(stripe * 0.85f, stripe * 0.55f, stripe * 0.65f, 1f));
+                    }
+                }
+            }
+
+            Texture2D faceTex = CreateTexture(pastelFaceImg, "P15AnonTex01");
+            Material faceMat = CreateLilMaterial(lilStd, "AnonMat01", faceTex);
+
+            var av = new GameObject("P15PastelFaceAvatar");
+            _createdObjects.Add(av);
+            Renderer rFace = AddQuadChild(av, "Mesh01", CreateUnityQuadMesh(4, "QPastel"), faceMat);
+
+            var opt = av.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            opt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(av);
+
+            TexZeroBuildReport rep = TexZeroPlugin.LastBuildReport;
+            Assert.IsNotNull(rep);
+            Assert.AreEqual(1, rep.Entries.Count);
+            Assert.AreEqual(TexZeroMode.YCoCgResidualDataTex, rep.Entries[0].AppliedMode,
+                $"Expected pastel porcelain face to route to YCoCgResidualDataTex, got {rep.Entries[0].AppliedMode} ({rep.Entries[0].Note})");
+            Assert.AreEqual("TexZero/lilToonDataTex", rFace.sharedMaterial.shader.name);
+        }
+
+        private static void AssertUntouchedByTexZero(Material original, Material actual)
+        {
+            Assert.IsNotNull(actual, $"Expected untouched material '{original.name}', got null");
+            Assert.AreEqual(original.name, actual.name,
+                $"Material '{original.name}' must not be renamed/converted by TexZero, got '{actual.name}'");
+            Assert.AreEqual(original.shader.name, actual.shader.name,
+                $"Material '{original.name}' must keep shader '{original.shader.name}', got '{actual.shader.name}'");
+            Assert.IsFalse(actual.shader.name.StartsWith("TexZero/", StringComparison.Ordinal),
+                $"Material '{original.name}' must not use a TexZero shader!");
+            if (actual.HasProperty("_TZ_DataTex"))
+                Assert.IsNull(actual.GetTexture("_TZ_DataTex"), $"Material '{original.name}' must not carry _TZ_DataTex!");
+        }
+
+        private static RgbaImage CreateSolidRgba(int size, Float4 color)
+        {
+            var img = new RgbaImage(size, size);
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                    img.SetPixel(x, y, color);
+            return img;
+        }
     }
 }

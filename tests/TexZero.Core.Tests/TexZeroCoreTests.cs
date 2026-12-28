@@ -2523,5 +2523,298 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.True(tiledMask[10 * 32 + 31], "Right border tile (tx=31) must be active!");
             Assert.True(tiledMask[10 * 32 + 0], "Wrapped left border tile (tx=0) must be active!");
         }
+
+        [Fact]
+        public void Phase15_LilToonPolicy_WhitelistAndSpecialVariants_SkipsAllSpecialAndAllowsStandard()
+        {
+            // 1. Standard lilToon whitelist -> eligible with exact RenderVariant
+            var standardCases = new (string name, LilToonRenderVariant expected)[]
+            {
+                ("lilToon", LilToonRenderVariant.Opaque),
+                ("Hidden/lilToonOutline", LilToonRenderVariant.OpaqueOutline),
+                ("Hidden/lilToonCutout", LilToonRenderVariant.Cutout),
+                ("Hidden/lilToonCutoutOutline", LilToonRenderVariant.CutoutOutline),
+                ("Hidden/lilToonTransparent", LilToonRenderVariant.Transparent),
+                ("Hidden/lilToonTransparentOutline", LilToonRenderVariant.TransparentOutline),
+                ("TexZero/lilToonDataTexOutline", LilToonRenderVariant.OpaqueOutline),
+                ("Hidden/TexZero/Baked_abcd1234_TransparentOutline", LilToonRenderVariant.TransparentOutline)
+            };
+            foreach (var c in standardCases)
+            {
+                TexZeroShaderEligibilityResult r = TexZeroLilToonPolicy.EvaluateShaderEligibility(c.name);
+                Assert.True(r.IsEligible, $"Expected '{c.name}' to be eligible, got {r.SkipCode}");
+                Assert.Equal(TexZeroSkipCategory.None, r.SkipCategory);
+                Assert.Equal(c.expected, r.RenderVariant);
+            }
+
+            // 2. All special lilToon shaders -> strictly auto-skipped with diagnostic SkipCode
+            var specialCases = new (string name, string expectedCode)[]
+            {
+                ("Hidden/lilToonFur", "SkippedSpecialLilToon(Fur)"),
+                ("Hidden/lilToonFurCutout", "SkippedSpecialLilToon(Fur)"),
+                ("Hidden/lilToonFurTwoPass", "SkippedSpecialLilToon(Fur)"),
+                ("Hidden/lilToonMultiFur", "SkippedSpecialLilToon(Fur)"),
+                ("_lil/[Optional] lilToonFurOnlyTransparent", "SkippedSpecialLilToon(Fur)"),
+                ("Hidden/lilToonRefraction", "SkippedSpecialLilToon(Refraction)"),
+                ("Hidden/lilToonRefractionBlur", "SkippedSpecialLilToon(Refraction)"),
+                ("Hidden/lilToonMultiRefraction", "SkippedSpecialLilToon(Refraction)"),
+                ("Hidden/lilToonGem", "SkippedSpecialLilToon(Gem)"),
+                ("Hidden/lilToonMultiGem", "SkippedSpecialLilToon(Gem)"),
+                ("_lil/[Optional] lilToonFakeShadow", "SkippedSpecialLilToon(FakeShadow)"),
+                ("_lil/[Optional] lilToonOverlay", "SkippedSpecialLilToon(Overlay)"),
+                ("_lil/[Optional] lilToonOverlayOnePass", "SkippedSpecialLilToon(Overlay)"),
+                ("_lil/[Optional] lilToonBackface", "SkippedSpecialLilToon(Backface)"),
+                ("_lil/[Optional] lilToonOutlineOnly", "SkippedSpecialLilToon(OutlineOnly)"),
+                ("Hidden/lilToonTessellation", "SkippedSpecialLilToon(Tessellation)"),
+                ("Hidden/lilToonTwoPassTransparent", "SkippedSpecialLilToon(TwoPassTransparent)"),
+                ("Hidden/lilToonTwoPassTransparentOutline", "SkippedSpecialLilToon(TwoPassTransparent)"),
+                ("Hidden/lilToonOnePassTransparent", "SkippedSpecialLilToon(OnePassTransparent)"),
+                ("Hidden/lilToonOnePassTransparentOutline", "SkippedSpecialLilToon(OnePassTransparent)"),
+                ("Hidden/lilToonLite", "SkippedSpecialLilToon(Lite)"),
+                ("Hidden/lilToonLiteOutline", "SkippedSpecialLilToon(Lite)"),
+                ("Hidden/ltspass_opaque", "SkippedSpecialLilToon(InternalPass)"),
+                ("_lil/SomeFutureSpecialShader", "SkippedSpecialLilToon(Unknown:_lil/SomeFutureSpecialShader)")
+            };
+            foreach (var c in specialCases)
+            {
+                TexZeroShaderEligibilityResult r = TexZeroLilToonPolicy.EvaluateShaderEligibility(c.name);
+                Assert.False(r.IsEligible, $"Expected special lilToon '{c.name}' to be skipped!");
+                Assert.Equal(TexZeroSkipCategory.SpecialLilToonVariant, r.SkipCategory);
+                Assert.Equal(c.expectedCode, r.SkipCode);
+                Assert.False(string.IsNullOrEmpty(r.Reason));
+            }
+
+            // 3. lilToonMulti dynamic modes: 0/1/2 eligible, 3/4/5/6 & Overlay & ClippingCanceller skipped
+            TexZeroShaderEligibilityResult mOpaque = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti", new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 0, UseOutline = true });
+            Assert.True(mOpaque.IsEligible);
+            Assert.Equal(LilToonRenderVariant.OpaqueOutline, mOpaque.RenderVariant);
+
+            TexZeroShaderEligibilityResult mCutout = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti", new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 1, UseOutline = false });
+            Assert.True(mCutout.IsEligible);
+            Assert.Equal(LilToonRenderVariant.Cutout, mCutout.RenderVariant);
+
+            TexZeroShaderEligibilityResult mRef = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti", new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 3 });
+            Assert.False(mRef.IsEligible);
+            Assert.Equal("SkippedSpecialLilToon(Multi:Refraction)", mRef.SkipCode);
+
+            TexZeroShaderEligibilityResult mFur = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti", new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 4 });
+            Assert.False(mFur.IsEligible);
+            Assert.Equal("SkippedSpecialLilToon(Multi:Fur)", mFur.SkipCode);
+
+            TexZeroShaderEligibilityResult mGem = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti", new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 6 });
+            Assert.False(mGem.IsEligible);
+            Assert.Equal("SkippedSpecialLilToon(Multi:Gem)", mGem.SkipCode);
+
+            TexZeroShaderEligibilityResult mOverlay = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti", new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 0, AsOverlay = true });
+            Assert.False(mOverlay.IsEligible);
+            Assert.Equal("SkippedSpecialLilToon(Multi:Overlay)", mOverlay.SkipCode);
+
+            // 4. Non-lilToon shaders
+            TexZeroShaderEligibilityResult std = TexZeroLilToonPolicy.EvaluateShaderEligibility("Standard");
+            Assert.False(std.IsEligible);
+            Assert.Equal(TexZeroSkipCategory.NonLilToonShader, std.SkipCategory);
+            Assert.Equal("SkippedNonLilToon(Standard)", std.SkipCode);
+        }
+
+        [Fact]
+        public void Phase15_LilToonPolicy_FeatureCompatibilityGuard_DetectsAllUnsupportedAndAllowsNative()
+        {
+            // Clean snapshot with all natively supported Phase 15 features enabled -> 100% supported
+            var supported = new TexZeroLilToonFeatureSnapshot
+            {
+                UseBump2ndMap = true,
+                UseEmission2nd = true,
+                UseMatCap2nd = true,
+                HasMainTexScrollRotate = true,
+                HasEmissionScrollRotate = true,
+                HasEmissionMaskScrollRotate = true,
+                HasOutlineScrollRotate = true,
+                UsesUv3Channel = true,
+                HasCustomStencil = true,
+                HasCustomBlendOrCull = true
+            };
+            TexZeroFeatureCompatibilityResult ok = TexZeroLilToonPolicy.EvaluateFeatureCompatibility(supported);
+            Assert.True(ok.IsFullySupported);
+            Assert.Empty(ok.UnsupportedFeatures);
+
+            // Each unsupported feature individually triggers exact skip code
+            var singleChecks = new (Action<TexZeroLilToonFeatureSnapshot> mutate, string tag)[]
+            {
+                (s => s.UseAudioLink = true, "AudioLink"),
+                (s => s.AudioLinkAnimated = true, "AudioLink"),
+                (s => s.UseDissolve = true, "Dissolve"),
+                (s => s.UseMain2ndDissolve = true, "Dissolve"),
+                (s => s.DissolveAnimated = true, "Dissolve"),
+                (s => s.UseGlitter = true, "Glitter"),
+                (s => s.UseParallax = true, "Parallax"),
+                (s => s.UseAnisotropy = true, "Anisotropy"),
+                (s => s.UseMatCapCustomNormal = true, "MatCapCustomNormal"),
+                (s => s.UseEmissionGradation = true, "EmissionGradation"),
+                (s => s.UseShadowLut = true, "ShadowLUT"),
+                (s => s.UseDither = true, "Dither"),
+                (s => s.UseDistanceFade = true, "DistanceFade"),
+                (s => s.UseIdMask = true, "IDMask"),
+                (s => s.UseUdimDiscard = true, "UDIMDiscard")
+            };
+            foreach (var chk in singleChecks)
+            {
+                var snap = new TexZeroLilToonFeatureSnapshot();
+                chk.mutate(snap);
+                TexZeroFeatureCompatibilityResult res = TexZeroLilToonPolicy.EvaluateFeatureCompatibility(snap);
+                Assert.False(res.IsFullySupported);
+                Assert.Contains(chk.tag, res.UnsupportedFeatures);
+                Assert.Equal($"SkippedUnsupportedLilFeature({chk.tag})", res.SkipCode);
+            }
+
+            // Combined AudioLink + Dissolve + Glitter
+            var combo = new TexZeroLilToonFeatureSnapshot { UseAudioLink = true, UseDissolve = true, UseGlitter = true };
+            TexZeroFeatureCompatibilityResult comboRes = TexZeroLilToonPolicy.EvaluateFeatureCompatibility(combo);
+            Assert.False(comboRes.IsFullySupported);
+            Assert.Equal("SkippedUnsupportedLilFeature(AudioLink+Dissolve+Glitter)", comboRes.SkipCode);
+
+            // Effect renderer classifier
+            Assert.True(TexZeroLilToonPolicy.IsEligibleMeshRendererTypeName("SkinnedMeshRenderer"));
+            Assert.True(TexZeroLilToonPolicy.IsEligibleMeshRendererTypeName("MeshRenderer"));
+            Assert.False(TexZeroLilToonPolicy.IsEligibleMeshRendererTypeName("ParticleSystemRenderer"));
+            Assert.False(TexZeroLilToonPolicy.IsEligibleMeshRendererTypeName("TrailRenderer"));
+            Assert.False(TexZeroLilToonPolicy.IsEligibleMeshRendererTypeName("LineRenderer"));
+            Assert.False(TexZeroLilToonPolicy.IsEligibleMeshRendererTypeName("SpriteRenderer"));
+            Assert.Equal("SkippedEffectRenderer(ParticleSystemRenderer)", TexZeroLilToonPolicy.BuildEffectRendererSkipCode("ParticleSystemRenderer"));
+        }
+
+        [Fact]
+        public void Phase15_GuardPolicyAndBakedShaderGenerator_SupportPhase15FeaturesAndAnimatedBindings()
+        {
+            var g = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(g, "DissolveClip", "material._DissolveParams.z", false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(g, "AudioClip", "material._UseAudioLink", false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(g, "GlitterClip", "material._UseGlitter", false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(g, "ScrollClip", "material._EmissionMap_ScrollRotate.x", false);
+            Assert.True(g.IsPropertyAnimated("_DissolveParams"));
+            Assert.True(g.IsPropertyAnimated("_UseAudioLink"));
+            Assert.True(g.IsPropertyAnimated("_UseGlitter"));
+            Assert.True(g.HasEmissionUvAnimation);
+
+            // Verify BakedShaderGenerator emits Phase 15 64-bit feature flags (Normal2nd / MatCap2nd / Emission2nd / Emission UV scroll)
+            RgbaImage img = ProceduralTextureFactory.CreateSmoothGradient(128);
+            YCoCgResidualResult yres = YCoCgResidualEncoder.Encode(img, 64, 64, 32, 32768);
+            GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p15_feat_test",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = yres,
+                ActiveFeatures = BakedLilFeatureMask.Shadow |
+                                 BakedLilFeatureMask.Emission1st | BakedLilFeatureMask.EmissionMap | BakedLilFeatureMask.AnimateEmissionUv |
+                                 BakedLilFeatureMask.Emission2nd | BakedLilFeatureMask.Emission2ndMap |
+                                 BakedLilFeatureMask.Normal2nd | BakedLilFeatureMask.Bump2ndMap |
+                                 BakedLilFeatureMask.MatCap2nd | BakedLilFeatureMask.MatCap2ndTex |
+                                 BakedLilFeatureMask.AnimateOutlineUv
+            });
+            Assert.Contains("#define LIL_FEATURE_ANIMATE_EMISSION_UV", gen.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_ANIMATE_OUTLINE_UV", gen.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_NORMAL_2ND", gen.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_MATCAP_2ND", gen.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_EMISSION_2ND", gen.ShaderSource);
+            Assert.Contains("_UseBump2ndMap", gen.ShaderSource);
+            Assert.Contains("_UseMatCap2nd", gen.ShaderSource);
+            Assert.Contains("_UseEmission2nd", gen.ShaderSource);
+            Assert.Contains("Ref [_StencilRef]", gen.ShaderSource);
+            Assert.Contains("Comp [_StencilComp]", gen.ShaderSource);
+            Assert.Contains("Pass [_StencilPass]", gen.ShaderSource);
+        }
+
+        [Fact]
+        public void Phase15_HybridMaterialClassifier_PastelPorcelainFaceRoutesToYCoCg_WithoutDegradingPlaidHairCostume()
+        {
+            // Reproduce Chocolat_Face_kaihen / pale porcelain anime face geometry:
+            // ~42% ultra-smooth pale porcelain/pastel pink cheek blush + ~55% high-contrast detailed iris/eyelashes/hairpin/UV islands
+            var pastelFace = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+            {
+                float v = y / 255f;
+                for (int x = 0; x < 256; x++)
+                {
+                    float u = x / 255f;
+                    if (y < 118)
+                    {
+                        // Smooth pastel porcelain skin + rosy pink cheek gradient
+                        float cx = (u - 0.5f) * 2.0f;
+                        float cy = (v - 0.25f) * 4.0f;
+                        float blush = (float)Math.Exp(-(cx * cx + cy * cy) * 1.8);
+                        float r = 0.97f - 0.03f * v;
+                        float g = 0.91f - 0.07f * blush - 0.02f * v;
+                        float b = 0.92f - 0.04f * blush - 0.02f * v; // cool pastel pink where b >= g
+                        pastelFace.SetPixel(x, y, new Float4(r, g, b, 1f));
+                    }
+                    else
+                    {
+                        // High-contrast anime eyes, eyelashes, mouth, and crisp accessory islands
+                        float stripe = (((x / 3) + (y / 4)) & 1) == 0 ? 0.14f : 0.88f;
+                        float eyeDist = (float)Math.Sqrt((u - 0.35f) * (u - 0.35f) + (v - 0.72f) * (v - 0.72f));
+                        if (eyeDist < 0.15f)
+                        {
+                            float ring = (float)Math.Sin(eyeDist * 140f) * 0.35f;
+                            pastelFace.SetPixel(x, y, new Float4(0.18f + ring * 0.2f, 0.25f + ring * 0.3f, 0.52f + ring * 0.3f, 1f));
+                        }
+                        else
+                        {
+                            pastelFace.SetPixel(x, y, new Float4(stripe * 0.85f, stripe * 0.55f, stripe * 0.65f, 1f));
+                        }
+                    }
+                }
+            }
+
+            HybridClassificationResult clsPastel = HybridMaterialClassifier.ClassifyZeroTex(pastelFace);
+            _output.WriteLine($"[Phase15 PastelFace] {clsPastel.BuildSummary()} | Reason={clsPastel.Reason}");
+            Assert.True(clsPastel.SmoothPastelGradientFraction >= 0.28f,
+                $"Expected SmoothPastelGradientFraction >= 0.28, got {clsPastel.SmoothPastelGradientFraction:F2}");
+            Assert.Equal(TexZeroMode.YCoCgResidual1024, clsPastel.RecommendedZeroTexMode);
+
+            // Must NOT misclassify high-frequency plaid / hair / sharp logo / dense costume
+            Assert.Equal(TexZeroMode.AdaptiveVqBc1_1024, HybridMaterialClassifier.ClassifyZeroTex(ProceduralTextureFactory.CreatePlaidPattern(256)).RecommendedZeroTexMode);
+            Assert.Equal(TexZeroMode.AdaptiveVqBc1_1024, HybridMaterialClassifier.ClassifyZeroTex(ProceduralTextureFactory.CreateHairStrandsPattern(256)).RecommendedZeroTexMode);
+            Assert.Equal(TexZeroMode.AdaptiveVqBc1_1024, HybridMaterialClassifier.ClassifyZeroTex(ProceduralTextureFactory.CreateSharpLogoAndStripes(256)).RecommendedZeroTexMode);
+
+            // Focal face selection picks pastelFace over plaid/hair/logo even with anonymous names and 0 BlendShapes
+            int focalIdx = HybridMaterialClassifier.SelectFocalFaceMaterialIndex(new[]
+            {
+                new HybridFocalCandidate("Mat0", "", ProceduralTextureFactory.CreatePlaidPattern(256), 0),
+                new HybridFocalCandidate("Mat1", "", pastelFace, 0),
+                new HybridFocalCandidate("Mat2", "", ProceduralTextureFactory.CreateHairStrandsPattern(256), 0)
+            });
+            Assert.Equal(1, focalIdx);
+        }
+
+        [Fact]
+        public void Phase15_UniformNonOpaqueAlpha_IsPreservedByYCoCgResidualAndAdaptiveVqBc1()
+        {
+            var aura = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    aura.SetPixel(x, y, new Float4(0.80f, 0.15f, 0.70f, 0.50f));
+
+            ImageAnalysisMetrics m = ImageAnalyzer.Analyze(aura);
+            Assert.False(m.HasVaryingAlpha);
+            Assert.True(m.HasNonOpaqueAlpha);
+
+            YCoCgResidualResult yres = YCoCgResidualEncoder.Encode(aura, maxConstantBytes: 32768);
+            Assert.True(yres.HasVaryingAlpha);
+            Assert.Equal(4, yres.AlphaWidth);
+            Float4 yEval = YCoCgResidualEncoder.Evaluate(yres, 0.5f, 0.5f, bilinear: true);
+            Assert.InRange(yEval.W, 0.45f, 0.55f);
+
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(aura, maxDictSize: 256, maxConstantBytes: 32768);
+            Assert.True(avq.HasSmoothAlpha);
+            Assert.Equal(4, avq.AlphaWidth);
+            Float4 aEval = AdaptiveVqBc1Encoder.Evaluate(avq, 0.5f, 0.5f, bilinear: true);
+            Assert.InRange(aEval.W, 0.45f, 0.55f);
+        }
     }
 }
