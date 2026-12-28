@@ -823,6 +823,74 @@ namespace KitWorks.TexZero.Core
         [lilToggle] _OutlineAlphaToMask (""sAlphaToMask"", Int) = 0";
         }
 
+        public static string GetGlitterPropertiesBlock()
+        {
+            return
+@"        // Glitter
+        [lilToggleLeft] _UseGlitter (""sGlitter"", Int) = 0
+        [lilEnum] _GlitterUVMode (""UV Mode|UV0|UV1"", Int) = 0
+        [lilHDR] _GlitterColor (""sColor"", Color) = (1,1,1,1)
+        _GlitterColorTex (""Texture"", 2D) = ""white"" {}
+        [lilEnum] _GlitterColorTex_UVMode (""UV Mode|UV0|UV1|UV2|UV3"", Int) = 0
+        _GlitterMainStrength (""sMainColorPower"", Range(0, 1)) = 0
+        _GlitterNormalStrength (""sNormalStrength"", Range(0, 1)) = 1.0
+        _GlitterScaleRandomize (""sRandomize+ (Size)"", Range(0, 1)) = 0
+        [lilToggle] _GlitterApplyShape (""Shape"", Int) = 0
+        _GlitterShapeTex (""Texture"", 2D) = ""white"" {}
+        [lilVec2] _GlitterAtras (""Atras"", Vector) = (1,1,0,0)
+        [lilToggle] _GlitterAngleRandomize (""sRandomize+ (+sAngle+)"", Int) = 0
+        [lilGlitParam1] _GlitterParams1 (""Tiling|Particle Size|Contrast"", Vector) = (256,256,0.16,50)
+        [lilGlitParam2] _GlitterParams2 (""sGlitterParams2"", Vector) = (0.25,0,0,0)
+        _GlitterPostContrast (""sPostContrast"", Float) = 1
+        _GlitterSensitivity (""Sensitivity"", Float) = 0.25
+        _GlitterEnableLighting (""sEnableLighting"", Range(0, 1)) = 1
+        _GlitterShadowMask (""sShadowMask"", Range(0, 1)) = 0
+        [lilToggle] _GlitterBackfaceMask (""sBackfaceMask"", Int) = 0
+        [lilToggle] _GlitterApplyTransparency (""sApplyTransparency"", Int) = 1
+        _GlitterVRParallaxStrength (""sVRParallaxStrength"", Range(0, 1)) = 0";
+        }
+
+        public static string GetAudioLinkPropertiesBlock()
+        {
+            return
+@"        // AudioLink
+        [lilToggleLeft] _UseAudioLink (""sAudioLink"", Int) = 0
+        [lilFRFR] _AudioLinkDefaultValue (""Strength|Blink Strength|Blink Speed|Blink Threshold"", Vector) = (0.0,0.0,2.0,0.75)
+        [lilEnum] _AudioLinkUVMode (""sAudioLinkUVModes"", Int) = 1
+        [lilALUVParams] _AudioLinkUVParams (""Scale|Offset|sAngle|Band|Bass|Low Mid|High Mid|Treble"", Vector) = (0.25,0,0,0.125)
+        [lilVec3] _AudioLinkStart (""sAudioLinkStartPosition"", Vector) = (0.0,0.0,0.0,0.0)
+        _AudioLinkMask (""Mask"", 2D) = ""blue"" {}
+        [lilUVAnim] _AudioLinkMask_ScrollRotate (""sScrollRotates"", Vector) = (0,0,0,0)
+        [lilEnum] _AudioLinkMask_UVMode (""UV Mode|UV0|UV1|UV2|UV3"", Int) = 0
+        [lilToggle] _AudioLink2Main2nd (""sMainColor2nd"", Int) = 0
+        [lilToggle] _AudioLink2Main3rd (""sMainColor3rd"", Int) = 0
+        [lilToggle] _AudioLink2Emission (""sEmission"", Int) = 0
+        [lilToggle] _AudioLink2EmissionGrad (""sEmission+sGradation"", Int) = 0
+        [lilToggle] _AudioLink2Emission2nd (""sEmission2nd"", Int) = 0
+        [lilToggle] _AudioLink2Emission2ndGrad (""sEmission2nd+sGradation"", Int) = 0
+        [lilToggle] _AudioLink2Vertex (""sVertex"", Int) = 0
+        [lilEnum] _AudioLinkVertexUVMode (""sAudioLinkVertexUVModes"", Int) = 1
+        [lilALUVParams] _AudioLinkVertexUVParams (""Scale|Offset|sAngle|Band|Bass|Low Mid|High Mid|Treble"", Vector) = (0.25,0,0,0.125)
+        [lilVec3] _AudioLinkVertexStart (""sAudioLinkStartPosition"", Vector) = (0.0,0.0,0.0,0.0)
+        [lilVec3Float] _AudioLinkVertexStrength (""sAudioLinkVertexStrengths"", Vector) = (0.0,0.0,0.0,1.0)
+        [lilToggle] _AudioLinkAsLocal (""sAudioLinkAsLocal"", Int) = 0
+        [NoScaleOffset] _AudioLinkLocalMap (""Local Map"", 2D) = ""black"" {}
+        [lilALLocal] _AudioLinkLocalMapParams (""sAudioLinkLocalMapParams"", Vector) = (120,1,0,0)";
+        }
+
+        public static string GetDissolvePropertiesBlock()
+        {
+            return
+@"        // Dissolve
+        _DissolveMask (""Dissolve Mask"", 2D) = ""white"" {}
+        _DissolveNoiseMask (""Dissolve Noise Mask"", 2D) = ""gray"" {}
+        [lilUVAnim] _DissolveNoiseMask_ScrollRotate (""Scroll"", Vector) = (0,0,0,0)
+        _DissolveNoiseStrength (""Dissolve Noise Strength"", Float) = 0.1
+        [lilHDR] _DissolveColor (""sColor"", Color) = (1,1,1,1)
+        [lilDissolve] _DissolveParams (""sDissolveParamsModes"", Vector) = (0,0,0.5,0.1)
+        [lilDissolveP] _DissolvePos (""Dissolve Position"", Vector) = (0,0,0,0)";
+        }
+
         private static uint[] QuantizeKMeans(byte[] r, byte[] g, byte[] b, byte[] a, int k, int[] indices)
         {
             int n = r.Length;
