@@ -159,9 +159,10 @@ namespace KitWorks.TexZero.Editor
 
                 Action<UnityEngine.Object, UnityEngine.Object> onReplaced = (oldObj, newObj) =>
                 {
-                    if (oldObj != null && newObj != null)
+                    if (newObj != null)
                     {
-                        ObjectRegistry.RegisterReplacedObject(oldObj, newObj);
+                        if (oldObj != null)
+                            ObjectRegistry.RegisterReplacedObject(oldObj, newObj);
                         if (context.AssetSaver != null)
                         {
                             context.AssetSaver.SaveAsset(newObj);

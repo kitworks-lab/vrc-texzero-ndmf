@@ -12,6 +12,10 @@ namespace KitWorks.TexZero.Editor
         private static readonly TexZeroMode[] AllModeValues =
         {
             TexZeroMode.Auto,
+            TexZeroMode.AutoHybridDataTex,
+            TexZeroMode.HybridFaceTex2D_DataTexRest,
+            TexZeroMode.YCoCgResidualDataTex,
+            TexZeroMode.AdaptiveVqBc1DataTex,
             TexZeroMode.AutoHybridZeroTex,
             TexZeroMode.HybridFaceTex2D_ZeroRest,
             TexZeroMode.KeepTexture,
@@ -37,6 +41,10 @@ namespace KitWorks.TexZero.Editor
         private static readonly string[] AllModeLabels =
         {
             "Auto (自動最適)",
+            "AutoHybridDataTex [0-Bake・極小DataTex共有シェーダー・FXC数秒]",
+            "HybridFaceTex2D_DataTexRest [0-Bake完結・顔Tex2D + 他DataTex]",
+            "YCoCgResidualDataTex [0-Bake・極小DataTex 2階層残差]",
+            "AdaptiveVqBc1DataTex [0-Bake・極小DataTex D4 AVQ]",
             "AutoHybridZeroTex [0.00MB・肌=YCoCgRes / 高周波=AVQ 自動選択]",
             "HybridFaceTex2D_ZeroRest [顔のみTex2D CrispEdge + 他0MB ZeroTex]",
             "KeepTexture (元テクスチャ維持)",
@@ -95,9 +103,11 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 12 — 高速FXC(品質ゼロ劣化) + 部位別最適ハイブリッド + Tex2D CrispEdge v2", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 14 — 極小 DataTexture (0-Bake・FXC数秒・60/128/256KB) + 0.00MB ZeroTex", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
+            EditorGUILayout.Space(4);
+            DrawPhase14DataTexBar(optimizer);
             EditorGUILayout.Space(4);
             DrawPhase12HybridBar(optimizer);
             EditorGUILayout.Space(4);
@@ -154,6 +164,10 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.LabelField("Phase 12: 部位別最適ハイブリッド自動選択 (画像統計量ベース + 手動上書き可)", EditorStyles.boldLabel);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DMaterial)), new GUIContent("Focal Face Material (空=自動判定)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DResolution)), new GUIContent("Focal Face Target Res (512 / 1024)"));
+
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField("Phase 14: 極小 DataTexture モード (事前ベイク不要・共有固定シェーダー)", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DataTexBudget)), new GUIContent("DataTexture Budget (60KB / 128KB / 256KB)"));
 
             EditorGUILayout.Space(4);
             EditorGUILayout.LabelField("Phase 13: Quest / Android & iOS モバイル安全ポリシー", EditorStyles.boldLabel);
@@ -283,6 +297,54 @@ namespace KitWorks.TexZero.Editor
                 SceneView.RepaintAll();
             }
             EditorGUILayout.EndHorizontal();
+        }
+
+        private void DrawPhase14DataTexBar(TexZeroAvatarOptimizer optimizer)
+        {
+            EditorGUILayout.BeginVertical("box");
+            EditorGUILayout.LabelField("Phase 14 極小 DataTexture プリセット (事前ベイク不要・固定シェーダー共有・FXC数秒)", EditorStyles.miniBoldLabel);
+            EditorGUILayout.BeginHorizontal();
+            if (DrawPresetButton("DataTex 60KB (~0.25MB)", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridDataTex && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget60KB))
+                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.AutoHybridDataTex, TexZeroDataTexBudget.Budget60KB);
+            if (DrawPresetButton("DataTex 128KB (~0.50MB)", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridDataTex && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget128KB))
+                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.AutoHybridDataTex, TexZeroDataTexBudget.Budget128KB);
+            if (DrawPresetButton("DataTex 256KB (~1.00MB)", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridDataTex && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget256KB))
+                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.AutoHybridDataTex, TexZeroDataTexBudget.Budget256KB);
+            if (DrawPresetButton("Face512 + DataTex128 (0-Bake)", optimizer.DefaultMainTexMode == TexZeroMode.HybridFaceTex2D_DataTexRest && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget128KB))
+                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.HybridFaceTex2D_DataTexRest, TexZeroDataTexBudget.Budget128KB);
+            EditorGUILayout.EndHorizontal();
+            EditorGUILayout.EndVertical();
+        }
+
+        private void ApplyPhase14DataTexPreset(TexZeroAvatarOptimizer optimizer, TexZeroMode mode, TexZeroDataTexBudget budget)
+        {
+            Undo.RecordObject(optimizer, "Apply Phase 14 DataTexture Preset");
+            optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optimizer.DefaultMainTexMode = mode;
+            optimizer.DataTexBudget = budget;
+            optimizer.HybridFocalTex2DResolution = TexZeroTex2DTargetResolution.Max512;
+            optimizer.DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
+            optimizer.EnableImportanceUvRepack = true;
+            optimizer.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+            optimizer.GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
+            optimizer.EnableCrispColorBoundary = true;
+            optimizer.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+            optimizer.CrispEdgeStrength = 0.85f;
+            optimizer.CrispEdgeThreshold = 0.12f;
+            optimizer.ProceduralDetailFastApprox = true;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                TexZeroMaterialRule rule = optimizer.GetOrCreateRule(_rows[i].Material);
+                rule.MainTexMode = mode;
+                rule.OverrideDataTexBudget = false;
+                rule.DataTexBudget = budget;
+                rule.OverrideGpuPerfTier = false;
+                rule.OverrideCrispColorBoundary = false;
+                rule.OverrideTex2DTargetResolution = false;
+            }
+            EditorUtility.SetDirty(optimizer);
+            ScanAvatar(optimizer);
+            SceneView.RepaintAll();
         }
 
         private void DrawPhase12HybridBar(TexZeroAvatarOptimizer optimizer)
@@ -894,18 +956,29 @@ namespace KitWorks.TexZero.Editor
                 effectiveMode == TexZeroMode.BlockDctShader ||
                 effectiveMode == TexZeroMode.EdgeSplitSmoothBaked ||
                 effectiveMode == TexZeroMode.TiledGaussian2DBaked ||
-                effectiveMode == TexZeroMode.DiffusionCurvesBaked;
+                effectiveMode == TexZeroMode.DiffusionCurvesBaked ||
+                effectiveMode == TexZeroMode.YCoCgResidualDataTex ||
+                effectiveMode == TexZeroMode.AdaptiveVqBc1DataTex ||
+                effectiveMode == TexZeroMode.AutoHybridDataTex ||
+                effectiveMode == TexZeroMode.HybridFaceTex2D_DataTexRest;
 
             if (supportsBlockFilterAndRepack)
             {
                 TexZeroBlockFilter curFilter = optimizer.ResolveBlockFilter(rule);
                 bool curRepack = optimizer.ResolveUvRepack(rule);
+                bool isDataTex = VramEstimator.IsDataTextureMode(effectiveMode);
+                TexZeroDataTexBudget curDtBudget = optimizer.ResolveDataTexBudget(rule);
 
                 EditorGUILayout.BeginHorizontal();
                 GUILayout.Space(14);
                 EditorGUI.BeginChangeCheck();
-                var nextFilter = (TexZeroBlockFilter)EditorGUILayout.EnumPopup("AA Filter", curFilter, GUILayout.MinWidth(200));
-                bool nextRepack = EditorGUILayout.ToggleLeft("UV Repack", curRepack, GUILayout.Width(86));
+                var nextFilter = (TexZeroBlockFilter)EditorGUILayout.EnumPopup("AA Filter", curFilter, GUILayout.MinWidth(170));
+                bool nextRepack = EditorGUILayout.ToggleLeft("UV Repack", curRepack, GUILayout.Width(82));
+                TexZeroDataTexBudget nextDtBudget = curDtBudget;
+                if (isDataTex)
+                {
+                    nextDtBudget = (TexZeroDataTexBudget)EditorGUILayout.EnumPopup(curDtBudget, GUILayout.Width(104));
+                }
                 TexZeroDctPreset curDct = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
                 TexZeroDctPreset nextDct = curDct;
                 if (effectiveMode == TexZeroMode.BlockDctShader)
@@ -918,6 +991,7 @@ namespace KitWorks.TexZero.Editor
                     TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
                     if (nextFilter != curFilter) { mutable.OverrideBlockFilter = true; mutable.BlockFilter = nextFilter; }
                     if (nextRepack != curRepack) { mutable.OverrideUvRepack = true; mutable.EnableUvRepack = nextRepack; }
+                    if (isDataTex && nextDtBudget != curDtBudget) { mutable.OverrideDataTexBudget = true; mutable.DataTexBudget = nextDtBudget; }
                     mutable.DctPreset = nextDct;
                     EditorUtility.SetDirty(optimizer);
                     ScanAvatar(optimizer);
@@ -948,6 +1022,11 @@ namespace KitWorks.TexZero.Editor
         private static double EstimatePlanBlobKb(TexZeroMaterialBakePlan plan, TexZeroQualityPreset quality)
         {
             TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(quality);
+            if (plan.UsesDataTexture)
+            {
+                TexZeroDataTexBudgetProfile prof = TexZeroDataTexBudgetProfile.Resolve(plan.DataTexBudget, preset);
+                return prof.TotalBudgetBytes / 1024.0;
+            }
             double kb = 0.0;
             switch (plan.BakedMainKind)
             {
@@ -1009,6 +1088,14 @@ namespace KitWorks.TexZero.Editor
                 case TexZeroMode.VqBc1Shader: return "[512px高精細・衣装/髪]";
                 case TexZeroMode.AdaptiveVqBc1_1024: return "[適応1024px D4 VQ-BC1・60KB高精細]";
                 case TexZeroMode.YCoCgResidual1024: return "[2階層RGB888+1024px残差・滑らか美肌+高精細]";
+                case TexZeroMode.YCoCgResidualDataTex:
+                    return plan != null ? $"[0-Bake DataTex({plan.DataTexBudget})・2階層RGB888+1024px残差]" : "[0-Bake DataTex・2階層残差]";
+                case TexZeroMode.AdaptiveVqBc1DataTex:
+                    return plan != null ? $"[0-Bake DataTex({plan.DataTexBudget})・適応1024px D4 AVQ]" : "[0-Bake DataTex・D4 AVQ]";
+                case TexZeroMode.AutoHybridDataTex:
+                    return plan != null ? $"[0-Bake DataTex({plan.DataTexBudget})・部位自動ハイブリッド]" : "[0-Bake DataTex・自動ハイブリッド]";
+                case TexZeroMode.HybridFaceTex2D_DataTexRest:
+                    return plan != null ? $"[0-Bake完結・顔Tex2D + 他DataTex({plan.DataTexBudget})]" : "[0-Bake完結・顔Tex2D + 他DataTex]";
                 case TexZeroMode.AdaptiveDct_1024: return "[適応1024px GPU-JPEG・美肌+細部]";
                 case TexZeroMode.BlockDctShader:
                     return plan != null && plan.DctPreset == TexZeroDctPreset.Dct512_1bpp
@@ -1137,17 +1224,30 @@ namespace KitWorks.TexZero.Editor
                     break;
                 }
                 case TexZeroMode.AdaptiveVqBc1_1024:
+                case TexZeroMode.AdaptiveVqBc1DataTex:
                 {
-                    AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(img, preset.AdaptiveVqDictSize, preset.ShaderMaxConstantBytes);
+                    TexZeroDataTexBudgetProfile prof = plan != null && plan.UsesDataTexture
+                        ? TexZeroDataTexBudgetProfile.Resolve(plan.DataTexBudget, preset)
+                        : null;
+                    int dictSz = prof != null ? prof.AdaptiveVqDictSize : preset.AdaptiveVqDictSize;
+                    int budgetB = prof != null ? prof.TotalBudgetBytes : preset.ShaderMaxConstantBytes;
+                    AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(img, dictSz, budgetB, allowExtendedBudget: prof != null);
                     decoded = AdaptiveVqBc1Encoder.Decode(avq, img.Width, img.Height, plan == null || plan.BlockFilter != TexZeroBlockFilter.Point1Sample);
                     encodeMs = avq.EncodeTimeMs;
                     extra = " | " + avq.BuildLevelSummary();
                     break;
                 }
                 case TexZeroMode.YCoCgResidual1024:
+                case TexZeroMode.YCoCgResidualDataTex:
                 {
-                    YCoCgResidualResult res = YCoCgResidualEncoder.Encode(
-                        img, preset.ResidualBaseResolution, preset.ResidualShapeDictSize, preset.ResidualGainDictSize, preset.ShaderMaxConstantBytes);
+                    TexZeroDataTexBudgetProfile prof = plan != null && plan.UsesDataTexture
+                        ? TexZeroDataTexBudgetProfile.Resolve(plan.DataTexBudget, preset)
+                        : null;
+                    int bRes = prof != null ? prof.ResidualBaseResolution : preset.ResidualBaseResolution;
+                    int sDict = prof != null ? prof.ResidualShapeDictSize : preset.ResidualShapeDictSize;
+                    int gDict = prof != null ? prof.ResidualGainDictSize : preset.ResidualGainDictSize;
+                    int budgetB = prof != null ? prof.TotalBudgetBytes : preset.ShaderMaxConstantBytes;
+                    YCoCgResidualResult res = YCoCgResidualEncoder.Encode(img, bRes, sDict, gDict, budgetB, allowExtendedBudget: prof != null);
                     decoded = YCoCgResidualEncoder.Decode(res, img.Width, img.Height, plan == null || plan.BlockFilter != TexZeroBlockFilter.Point1Sample);
                     encodeMs = res.EncodeTimeMs;
                     extra = " | " + res.BuildLevelSummary();

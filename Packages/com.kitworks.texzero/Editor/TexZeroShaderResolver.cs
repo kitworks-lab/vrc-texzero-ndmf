@@ -69,6 +69,25 @@ namespace KitWorks.TexZero.Editor
             return Shader.Find(GetFixedShaderName(variant));
         }
 
+        public static string GetDataTexShaderName(LilToonRenderVariant variant)
+        {
+            switch (variant)
+            {
+                case LilToonRenderVariant.OpaqueOutline: return "TexZero/lilToonDataTexOutline";
+                case LilToonRenderVariant.Cutout: return "TexZero/lilToonDataTexCutout";
+                case LilToonRenderVariant.CutoutOutline: return "TexZero/lilToonDataTexCutoutOutline";
+                case LilToonRenderVariant.Transparent: return "TexZero/lilToonDataTexTransparent";
+                case LilToonRenderVariant.TransparentOutline: return "TexZero/lilToonDataTexTransparentOutline";
+                case LilToonRenderVariant.Opaque:
+                default: return "TexZero/lilToonDataTex";
+            }
+        }
+
+        public static Shader FindDataTexShader(LilToonRenderVariant variant)
+        {
+            return Shader.Find(GetDataTexShaderName(variant));
+        }
+
         /// <summary>
         /// Flattens a Unity 2022+ Material Variant in-place by snapshotting every effective
         /// (inherited + overridden) shader property, keyword, renderQueue, and tag BEFORE detaching

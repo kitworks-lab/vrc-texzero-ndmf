@@ -384,6 +384,25 @@ namespace KitWorks.TexZero.Editor
         }
 
         /// <summary>
+        /// Phase 14: Creates a bit-exact linear uncompressed RGBA32 DataTexture (mipChain: false, linear: true,
+        /// FilterMode.Point, TextureWrapMode.Clamp, anisoLevel = 0) via LoadRawTextureData for zero sRGB conversion
+        /// and 100% bit-exact uint32 word reads via HLSL Load(int3(wordIdx &amp; 255, wordIdx &gt;&gt; 8, 0)).
+        /// </summary>
+        public static Texture2D CreateDataTexture2D(TexZeroDataTextureBlob blob, string name = "TexZeroDataTex")
+        {
+            if (blob == null || blob.Rgba32Bytes == null || blob.Width <= 0 || blob.Height <= 0)
+                return null;
+            var tex = new Texture2D(blob.Width, blob.Height, TextureFormat.RGBA32, mipChain: false, linear: true);
+            tex.name = string.IsNullOrEmpty(name) ? "TexZeroDataTex" : name;
+            tex.filterMode = FilterMode.Point;
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.anisoLevel = 0;
+            tex.LoadRawTextureData(blob.Rgba32Bytes);
+            tex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+            return tex;
+        }
+
+        /// <summary>
         /// Phase 11: Non-destructively creates an aspect-preserving, mipmapped, GPU-compressed downscaled Texture2D
         /// for zero-bake Tex2DCrispEdge mode (512px / 256px). Never mutates the source Texture2D asset.
         /// </summary>

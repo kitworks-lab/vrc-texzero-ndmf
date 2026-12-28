@@ -115,12 +115,14 @@ namespace KitWorks.TexZero.Editor
         public string AutoReason;
         public HybridClassificationResult HybridClassification;
         public bool IsHybridFocalFace;
+        public bool UsesDataTexture;
+        public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
         public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
         public readonly List<TexZeroSecondarySlotPlan> BakedSecondarySlots = new List<TexZeroSecondarySlotPlan>();
         public string CompositeBakeHash;
 
         public bool NeedsBakedBlobShader =>
-            BakedMainKind != BakedMainEncodingKind.KeepTexture || BakedSecondarySlots.Count > 0;
+            !UsesDataTexture && (BakedMainKind != BakedMainEncodingKind.KeepTexture || BakedSecondarySlots.Count > 0);
     }
 
     /// <summary>
@@ -134,6 +136,17 @@ namespace KitWorks.TexZero.Editor
         private static readonly Dictionary<string, EdgeSplitSmoothFixedResult> EdgeSplitFixedCache = new Dictionary<string, EdgeSplitSmoothFixedResult>();
         private static readonly Dictionary<string, DiffusionCurvesFixedResult> DiffusionFixedCache = new Dictionary<string, DiffusionCurvesFixedResult>();
         private static readonly Dictionary<string, UvRepackLayout> RepackLayoutCache = new Dictionary<string, UvRepackLayout>();
+        private static readonly Dictionary<string, TexZeroDataTextureBlob> DataTexCache = new Dictionary<string, TexZeroDataTextureBlob>();
+
+        public static TexZeroDataTextureBlob GetOrEncodeDataTex(string key, Func<TexZeroDataTextureBlob> encodeFn)
+        {
+            if (!string.IsNullOrEmpty(key) && DataTexCache.TryGetValue(key, out TexZeroDataTextureBlob cached))
+                return cached;
+            TexZeroDataTextureBlob blob = encodeFn();
+            if (!string.IsNullOrEmpty(key) && blob != null)
+                DataTexCache[key] = blob;
+            return blob;
+        }
 
         public static Gaussian2DResult GetOrEncodeGaussian2D(string hash, RgbaImage img, int count, int refineSteps)
         {
@@ -191,6 +204,7 @@ namespace KitWorks.TexZero.Editor
             EdgeSplitFixedCache.Clear();
             DiffusionFixedCache.Clear();
             RepackLayoutCache.Clear();
+            DataTexCache.Clear();
             TinyNeuralMlpEncoder.ClearCache();
         }
     }
@@ -422,6 +436,7 @@ namespace KitWorks.TexZero.Editor
             plan.EnableCrispColorBoundary = optimizer.ResolveCrispColorBoundary(rule, out plan.CrispEdgeStrength, out plan.CrispEdgeThreshold);
             plan.CrispBoundaryVersion = optimizer.ResolveCrispBoundaryVersion(rule);
             plan.Tex2DTargetResolution = optimizer.ResolveTex2DTargetResolution(rule);
+            plan.DataTexBudget = optimizer.ResolveDataTexBudget(rule);
             plan.DctPreset = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
 
             Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
@@ -476,6 +491,43 @@ namespace KitWorks.TexZero.Editor
                         effectiveMain = plan.HybridClassification.RecommendedZeroTexMode;
                         plan.AutoReason = "AutoHybridZeroTex -> " + effectiveMain + " [" + plan.HybridClassification.BuildSummary() + "]";
                     }
+                    else if (effectiveMain == TexZeroMode.AutoHybridDataTex)
+                    {
+                        plan.HybridClassification = HybridMaterialClassifier.ClassifyZeroTex(analysisImg);
+                        effectiveMain = plan.HybridClassification.RecommendedZeroTexMode == TexZeroMode.AdaptiveVqBc1_1024
+                            ? TexZeroMode.AdaptiveVqBc1DataTex
+                            : TexZeroMode.YCoCgResidualDataTex;
+                        plan.AutoReason = $"AutoHybridDataTex({plan.DataTexBudget}) -> {effectiveMain} [{plan.HybridClassification.BuildSummary()}]";
+                    }
+                    else if (effectiveMain == TexZeroMode.HybridFaceTex2D_DataTexRest)
+                    {
+                        plan.HybridClassification = HybridMaterialClassifier.ClassifyZeroTex(analysisImg);
+                        Material focalMat = resolvedFocalFaceMat != null
+                            ? resolvedFocalFaceMat
+                            : ResolveAvatarFocalFaceMaterial(optimizer);
+                        Material identityMat = sourceMaterialIdentity != null ? sourceMaterialIdentity : srcMat;
+                        if (MatchesFocalMaterial(identityMat, focalMat))
+                        {
+                            plan.IsHybridFocalFace = true;
+                            effectiveMain = TexZeroMode.Tex2DCrispEdge;
+                            plan.Tex2DTargetResolution = optimizer.ResolveHybridFocalTex2DResolution(rule);
+                            if (rule == null || !rule.OverrideCrispColorBoundary)
+                            {
+                                plan.EnableCrispColorBoundary = true;
+                                plan.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+                                if (plan.CrispEdgeStrength <= 0.001f)
+                                    plan.CrispEdgeStrength = optimizer.CrispEdgeStrength > 0.001f ? optimizer.CrispEdgeStrength : 0.85f;
+                            }
+                            plan.AutoReason = $"HybridFocalFace -> Tex2DCrispEdge({plan.Tex2DTargetResolution}) [{plan.HybridClassification.BuildSummary()}]";
+                        }
+                        else
+                        {
+                            effectiveMain = plan.HybridClassification.RecommendedZeroTexMode == TexZeroMode.AdaptiveVqBc1_1024
+                                ? TexZeroMode.AdaptiveVqBc1DataTex
+                                : TexZeroMode.YCoCgResidualDataTex;
+                            plan.AutoReason = $"HybridDataTexRest({plan.DataTexBudget}) -> {effectiveMain} [{plan.HybridClassification.BuildSummary()}]";
+                        }
+                    }
                     else if (effectiveMain == TexZeroMode.HybridFaceTex2D_ZeroRest)
                     {
                         plan.HybridClassification = HybridMaterialClassifier.ClassifyZeroTex(analysisImg);
@@ -519,6 +571,16 @@ namespace KitWorks.TexZero.Editor
             else if (effectiveMain == TexZeroMode.AdaptiveVqBc1_1024) plan.BakedMainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024;
             else if (effectiveMain == TexZeroMode.AdaptiveDct_1024) plan.BakedMainKind = BakedMainEncodingKind.AdaptiveDct_1024;
             else if (effectiveMain == TexZeroMode.YCoCgResidual1024) plan.BakedMainKind = BakedMainEncodingKind.YCoCgResidual1024;
+            else if (effectiveMain == TexZeroMode.YCoCgResidualDataTex)
+            {
+                plan.UsesDataTexture = true;
+                plan.BakedMainKind = BakedMainEncodingKind.YCoCgResidual1024;
+            }
+            else if (effectiveMain == TexZeroMode.AdaptiveVqBc1DataTex)
+            {
+                plan.UsesDataTexture = true;
+                plan.BakedMainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024;
+            }
             else if (effectiveMain == TexZeroMode.EdgeSplitSmoothBaked) plan.BakedMainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked;
             else if (effectiveMain == TexZeroMode.TiledGaussian2DBaked) plan.BakedMainKind = BakedMainEncodingKind.TiledGaussian2DBaked;
             else if (effectiveMain == TexZeroMode.DiffusionCurvesBaked) plan.BakedMainKind = BakedMainEncodingKind.DiffusionCurvesBaked;
@@ -933,6 +995,8 @@ namespace KitWorks.TexZero.Editor
                         fb == TexZeroMode.YCoCgResidual1024 || fb == TexZeroMode.EdgeSplitSmoothBaked ||
                         fb == TexZeroMode.TiledGaussian2DBaked || fb == TexZeroMode.DiffusionCurvesBaked ||
                         fb == TexZeroMode.AutoHybridZeroTex || fb == TexZeroMode.HybridFaceTex2D_ZeroRest ||
+                        fb == TexZeroMode.AutoHybridDataTex || fb == TexZeroMode.YCoCgResidualDataTex ||
+                        fb == TexZeroMode.AdaptiveVqBc1DataTex || fb == TexZeroMode.HybridFaceTex2D_DataTexRest ||
                         fb == TexZeroMode.Auto)
                     {
                         fb = TexZeroMode.Parametric2DGS;
@@ -947,6 +1011,117 @@ namespace KitWorks.TexZero.Editor
                     notes.Add($"Missing pre-bake ({plan.EffectiveMainMode}) -> fallback {fb}");
                     if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture)
                         plan.EffectiveMainMode = fb;
+                }
+            }
+            else if (plan.UsesDataTexture)
+            {
+                // Phase 14: Zero-Bake DataTexture path (on-the-fly RGBA32 DataTexture + shared fixed shader!)
+                Shader dataTexShader = TexZeroShaderResolver.FindDataTexShader(plan.RenderVariant);
+                if (dataTexShader != null)
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    TexZeroDataTextureBlob blob = TexZeroEncodingCache.GetOrEncodeDataTex(
+                        plan.CompositeBakeHash,
+                        () => EncodeDataTextureBlob(plan, optimizer, users));
+                    sw.Stop();
+
+                    if (blob != null)
+                    {
+                        usedBakedBlobShader = true;
+                        Texture2D mainTex = plan.MainTex;
+                        bool detachMain = plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && mainTex != null;
+                        if (detachMain)
+                            DetachMainTexAndDuplicates(clonedMat, mainTex, plan.OutlineSharesMain);
+
+                        TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, dataTexShader);
+
+                        Texture2D dataTex = TexZeroTextureReader.CreateDataTexture2D(blob, clonedMat.name + "_TZDataTex");
+                        clonedMat.SetTexture("_TZ_DataTex", dataTex);
+                        onAssetReplaced?.Invoke(mainTex, dataTex);
+
+                        clonedMat.SetVector("_TZ_DT_Cfg0", ToVec4(blob.Cfg0));
+                        clonedMat.SetVector("_TZ_DT_UvCrop", ToVec4(blob.UvCrop));
+                        clonedMat.SetVector("_TZ_DT_Main0", ToVec4(blob.Main0));
+                        clonedMat.SetVector("_TZ_DT_Main1", ToVec4(blob.Main1));
+                        clonedMat.SetVector("_TZ_DT_Main2", ToVec4(blob.Main2));
+                        clonedMat.SetVector("_TZ_DT_MainAlpha", ToVec4(blob.MainAlpha));
+                        clonedMat.SetVector("_TZ_DT_SecAlpha", ToVec4(blob.SecAlpha));
+                        clonedMat.SetVector("_TZ_DT_SecBump0", ToVec4(blob.SecBump0));
+                        clonedMat.SetVector("_TZ_DT_SecBump1", ToVec4(blob.SecBump1));
+                        clonedMat.SetVector("_TZ_DT_SecEmi", ToVec4(blob.SecEmi));
+                        clonedMat.SetVector("_TZ_DT_SecEmiMask", ToVec4(blob.SecEmiMask));
+                        clonedMat.SetVector("_TZ_DT_SecShadStr", ToVec4(blob.SecShadStr));
+                        clonedMat.SetVector("_TZ_DT_SecShadCol", ToVec4(blob.SecShadCol));
+                        clonedMat.SetVector("_TZ_DT_SecOlw", ToVec4(blob.SecOlw));
+                        clonedMat.SetVector("_TZ_DT_SecRim", ToVec4(blob.SecRim));
+                        clonedMat.SetVector("_TZ_DT_SecMatCap", ToVec4(blob.SecMatCap));
+                        clonedMat.SetVector("_TZ_DT_SecBacklight", ToVec4(blob.SecBacklight));
+
+                        int effSrMode = (plan.SuperResMode == TexZeroSuperResMode.RcasOnly || plan.SuperResMode == TexZeroSuperResMode.Anime4kEdgeAndRcas)
+                            ? (int)plan.SuperResMode : 0;
+                        int effPdMode = (plan.ProceduralDetailMode == TexZeroProceduralDetailMode.Off ||
+                                         plan.ProceduralDetailMode == TexZeroProceduralDetailMode.AutoByMaterial)
+                            ? 0 : (int)plan.ProceduralDetailMode;
+
+                        clonedMat.SetFloat("_TZ_AntiMosaicStrength", plan.EnableAntiMosaic ? Mathf.Clamp01(plan.AntiMosaicStrength) : 0f);
+                        clonedMat.SetFloat("_TZ_SuperResMode", effSrMode);
+                        clonedMat.SetFloat("_TZ_SuperResStrength", effSrMode > 0 ? Mathf.Clamp01(plan.SuperResStrength) : 0f);
+                        clonedMat.SetFloat("_TZ_MicroNormalStrength", Mathf.Clamp01(plan.MicroNormalStrength));
+                        clonedMat.SetFloat("_TZ_ProcDetailMode", effPdMode);
+                        clonedMat.SetFloat("_TZ_ProcDetailStrength", effPdMode >= 2 ? Mathf.Clamp01(plan.ProceduralDetailStrength) : 0f);
+                        if (effPdMode >= 2)
+                            clonedMat.SetVector("_TZ_MicroDetailParams", ToVec4(blob.MicroDetailParams));
+                        clonedMat.SetFloat("_TZ_CrispVersion", (float)plan.CrispBoundaryVersion);
+                        clonedMat.SetFloat("_TZ_CrispEdgeStrength", plan.EnableCrispColorBoundary ? Mathf.Clamp01(plan.CrispEdgeStrength) : 0f);
+                        clonedMat.SetFloat("_TZ_CrispEdgeThreshold", Mathf.Clamp(plan.CrispEdgeThreshold, 0.02f, 0.50f));
+
+                        if (detachMain)
+                            PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
+
+                        if (plan.UseRepackedUv && plan.RepackLayout != null && !plan.RepackLayout.WasSkipped && users != null)
+                        {
+                            ApplyRepackedUvToMeshes(plan, users, meshReplacements, rendererMeshClones, onAssetReplaced);
+                            entry.UsedUvRepack = true;
+                            entry.UsedUv0Overwrite = plan.UseUv0Overwrite;
+                            entry.UvRepackAvgDensity = plan.RepackLayout.AverageDensityMultiplier;
+                            entry.UvRepackMaxDensity = plan.RepackLayout.MaxImportantIslandDensityMultiplier;
+                            notes.Add($"UvRepack({(plan.UseUv0Overwrite ? "UV0" : "UV3")}) avg={plan.RepackLayout.AverageDensityMultiplier:F2}x max={plan.RepackLayout.MaxImportantIslandDensityMultiplier:F2}x");
+                        }
+
+                        // Detach secondary textures that were actually packed into the DataTexture
+                        for (int s = 0; s < plan.BakedSecondarySlots.Count; s++)
+                        {
+                            TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[s];
+                            if (!IsSecondarySlotPackedInBlob(blob, sp.PropertyName)) continue;
+                            if (clonedMat.HasProperty(sp.PropertyName))
+                            {
+                                Texture2D secTex = clonedMat.GetTexture(sp.PropertyName) as Texture2D;
+                                clonedMat.SetTexture(sp.PropertyName, null);
+                                if (secTex != null) PurgeSavedTextureReference(clonedMat, sp.PropertyName, secTex);
+                                bakedSecondaryProps.Add(sp.PropertyName);
+                                entry.BakedSecondarySlots++;
+                                if (sp.PropertyName == "_OutlineWidthMask" && clonedMat.HasProperty("_OutlineVertexR2Width"))
+                                    clonedMat.SetFloat("_OutlineVertexR2Width", 1f);
+                            }
+                        }
+
+                        entry.AppliedMode = plan.EffectiveMainMode;
+                        entry.ResultShaderName = dataTexShader.name;
+                        entry.EncodeTimeMs = sw.Elapsed.TotalMilliseconds;
+                        entry.AdaptiveTileSummary = blob.TileStatsSummary;
+                        notes.Add($"DataTex({blob.Width}x{blob.Height} {blob.TextureBytes / 1024.0:F1}KB, 0-bake)");
+                        if (plan.MainUvCrop.IsCropped)
+                            notes.Add($"ActiveUV {plan.MainUvCrop.AreaFraction * 100f:F0}%");
+                        if (entry.BakedSecondarySlots > 0)
+                            notes.Add($"Packed {entry.BakedSecondarySlots} sec slot(s)");
+                    }
+                }
+                else
+                {
+                    Debug.LogError($"[TexZero] Fixed DataTex shader '{TexZeroShaderResolver.GetDataTexShaderName(plan.RenderVariant)}' not found!");
+                    entry.UsedFallback = true;
+                    notes.Add("DataTex shader missing");
+                    plan.EffectiveMainMode = TexZeroMode.KeepTexture;
                 }
             }
 
@@ -974,6 +1149,220 @@ namespace KitWorks.TexZero.Editor
             entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
             entry.Note = string.Join(" | ", notes);
             return entry;
+        }
+
+        private static bool IsSecondarySlotPackedInBlob(TexZeroDataTextureBlob blob, string propName)
+        {
+            switch (propName)
+            {
+                case "_AlphaMask": return blob.SecAlpha.Y > 0.5f;
+                case "_BumpMap": return blob.SecBump0.W > 0.5f;
+                case "_EmissionMap": return blob.SecEmi.Y > 0.5f;
+                case "_EmissionBlendMask": return blob.SecEmiMask.Y > 0.5f;
+                case "_ShadowStrengthMask": return blob.SecShadStr.Y > 0.5f;
+                case "_ShadowColorTex": return blob.SecShadCol.Y > 0.5f;
+                case "_OutlineWidthMask": return blob.SecOlw.Y > 0.5f;
+                case "_RimColorTex": return blob.SecRim.Y > 0.5f;
+                case "_MatCapBlendMask": return blob.SecMatCap.Y > 0.5f;
+                case "_BacklightColorTex": return blob.SecBacklight.Y > 0.5f;
+                default: return false;
+            }
+        }
+
+        /// <summary>
+        /// Phase 14 zero-bake on-the-fly DataTexture encoder (100% single-threaded &amp; deterministic).
+        /// For Budget60KB, uses the EXACT same budget arithmetic and encoding parameters as TexZeroPackedShaderBaker
+        /// so DataTex-60KB achieves bit-exact 0-Diff parity with Baked-60KB.
+        /// For Budget128KB / Budget256KB, unlocks extended RGB888 Base, dictionaries, L2 1024px tiles, and high-res secondaries!
+        /// </summary>
+        public static TexZeroDataTextureBlob EncodeDataTextureBlob(
+            TexZeroMaterialBakePlan plan,
+            TexZeroAvatarOptimizer optimizer,
+            List<(Renderer renderer, int submeshIndex)> users)
+        {
+            TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(optimizer.QualityPreset);
+            TexZeroDataTexBudgetProfile prof = TexZeroDataTexBudgetProfile.Resolve(plan.DataTexBudget, preset);
+            int hardMaxU4 = prof.TotalBudgetUint4s;
+
+            int reservedSecU4 = 0;
+            for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
+            {
+                TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
+                if (sp.IsNormalMap) reservedSecU4 += prof.ReservedSecNormalU4;
+                else if (sp.IsColorBc1) reservedSecU4 += prof.ReservedSecColorU4;
+                else reservedSecU4 += prof.ReservedSecMaskU4;
+            }
+            if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && hardMaxU4 - reservedSecU4 < prof.MinMainBudgetU4)
+            {
+                reservedSecU4 = Math.Max(0, hardMaxU4 - prof.MinMainBudgetU4);
+            }
+
+            int mainBudgetU4 = Math.Max(512, hardMaxU4 - reservedSecU4);
+            bool useRepack = plan.UseRepackedUv && plan.RepackLayout != null && !plan.RepackLayout.WasSkipped;
+            var payload = new BakedShaderPayload
+            {
+                CompositeKey = plan.CompositeBakeHash,
+                Variant = plan.RenderVariant,
+                MainKind = plan.BakedMainKind,
+                BilinearFilter = plan.PaletteBilinear,
+                BlockFilter = plan.BlockFilter,
+                UseRepackedUv = useRepack,
+                RepackedUvOnUv0 = useRepack && plan.UseUv0Overwrite,
+                OutlineUsesMain = plan.OutlineSharesMain && plan.BakedMainKind != BakedMainEncodingKind.KeepTexture,
+                FastForwardAdd = optimizer.FastForwardAdd,
+                EnableAntiMosaic = plan.EnableAntiMosaic,
+                AntiMosaicStrength = plan.AntiMosaicStrength,
+                SuperResMode = plan.SuperResMode,
+                SuperResStrength = plan.SuperResStrength,
+                MicroNormalStrength = plan.MicroNormalStrength,
+                ProceduralDetailMode = plan.ProceduralDetailMode,
+                ProceduralDetailStrength = plan.ProceduralDetailStrength,
+                MicroDetailParams = plan.MicroDetailParams,
+                GpuPerfTier = plan.GpuPerfTier,
+                ProceduralDetailFastApprox = plan.ProceduralDetailFastApprox,
+                EnableCrispColorBoundary = plan.EnableCrispColorBoundary,
+                CrispBoundaryVersion = plan.CrispBoundaryVersion,
+                CrispEdgeStrength = plan.CrispEdgeStrength,
+                CrispEdgeThreshold = plan.CrispEdgeThreshold,
+                ActiveFeatures = plan.ActiveFeatures,
+                MainUvCrop = useRepack ? UvCropRect.Full : plan.MainUvCrop
+            };
+
+            int usedU4 = 0;
+            if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
+            {
+                int readRes = payload.UseRepackedUv ? 2048 : 1024;
+                RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
+                if (mainImg == null) return null;
+
+                UvCropRect effectiveCrop = plan.MainUvCrop;
+                bool[] activeTileMask = null;
+
+                if (payload.UseRepackedUv && plan.RepackLayout != null && plan.RepackSubmeshInputs != null)
+                {
+                    mainImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg);
+                    effectiveCrop = UvCropRect.Full;
+                    activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(
+                        plan.RepackLayout.RepackedTriangleUvs, UvCropRect.Full);
+                }
+                else if (users != null && users.Count > 0)
+                {
+                    List<Float2> triUvs = TexZeroTextureReader.ExtractActiveSubmeshTriangleUvs(users);
+                    activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(triUvs, effectiveCrop);
+                }
+
+                if (plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
+                {
+                    RgbaImage detailSource = (!payload.UseRepackedUv && effectiveCrop.IsCropped)
+                        ? mainImg.CropAndResizeBilinear(effectiveCrop, 256, 256)
+                        : mainImg;
+                    ProceduralMicroDetailAnalysis md = ProceduralMicroDetailAnalyzer.Analyze(
+                        detailSource, plan.ProceduralDetailMode, plan.ProceduralDetailReason);
+                    payload.MicroDetailParams = md.ToShaderParamsVector();
+                }
+
+                if (plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024)
+                {
+                    YCoCgResidualResult res = YCoCgResidualEncoder.Encode(
+                        mainImg,
+                        prof.ResidualBaseResolution,
+                        prof.ResidualShapeDictSize,
+                        prof.ResidualGainDictSize,
+                        mainBudgetU4 * 16,
+                        effectiveCrop,
+                        activeTileMask,
+                        residualSoftShrink: plan.EnableAntiMosaic ? 0.0055f : 0f,
+                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
+                        adaptiveHighContrastPrecision: !TexZeroPackedShaderBaker.DiagnosticDisableAdaptiveYCoCg,
+                        allowExtendedBudget: true);
+                    payload.MainYCoCgResidual = res;
+                    usedU4 += res.TotalUint4s;
+                }
+                else if (plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024)
+                {
+                    AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(
+                        mainImg,
+                        prof.AdaptiveVqDictSize,
+                        mainBudgetU4 * 16,
+                        effectiveCrop,
+                        activeTileMask,
+                        useD4Symmetry: true,
+                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
+                        allowExtendedBudget: true);
+                    payload.MainAdaptiveVqBc1 = avq;
+                    usedU4 += avq.TotalUint4s;
+                }
+            }
+
+            // Encode secondary slots into remaining DataTexture budget
+            bool resampleSecWithRepack = payload.RepackedUvOnUv0 && plan.RepackLayout != null && plan.RepackSubmeshInputs != null;
+            int remainingSlots = plan.BakedSecondarySlots.Count;
+            for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
+            {
+                TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
+                int availU4 = Math.Max(0, hardMaxU4 - usedU4 - 16);
+                int slotBudgetU4 = Math.Max(64, availU4 / Math.Max(1, remainingSlots));
+                remainingSlots--;
+                if (availU4 < 64) break;
+
+                if (sp.IsNormalMap && sp.PropertyName == "_BumpMap")
+                {
+                    int nReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
+                    RgbaImage nImg = TexZeroTextureReader.ReadNormalImage(sp.Texture, nReadRes);
+                    if (nImg != null)
+                    {
+                        if (resampleSecWithRepack)
+                            nImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, nImg);
+                        PackedNormalBc5Result normBc5 = SecondarySlotEncoder.EncodeNormalBc5(
+                            nImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4));
+                        payload.BumpMapBc5 = normBc5;
+                        usedU4 += normBc5.TotalUint4s + 2;
+                    }
+                }
+                else if (sp.IsColorBc1)
+                {
+                    int cReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
+                    RgbaImage cImg = TexZeroTextureReader.ReadRgbaImage(sp.Texture, cReadRes);
+                    if (cImg != null)
+                    {
+                        if (resampleSecWithRepack)
+                            cImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, cImg);
+                        BlockBC1Result bc1Col = BlockBC1Encoder.Encode(cImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16);
+                        switch (sp.PropertyName)
+                        {
+                            case "_EmissionMap": payload.EmissionMap = bc1Col; break;
+                            case "_ShadowColorTex": payload.ShadowColorTex = bc1Col; break;
+                            case "_RimColorTex": payload.RimColorTex = bc1Col; break;
+                            case "_BacklightColorTex": payload.BacklightColorTex = bc1Col; break;
+                        }
+                        usedU4 += bc1Col.TotalUint4s + 1;
+                    }
+                }
+                else if (sp.IsMask4Bit)
+                {
+                    int mReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
+                    RgbaImage mImg = TexZeroTextureReader.ReadLinearMaskImage(sp.Texture, mReadRes);
+                    if (mImg != null)
+                    {
+                        if (resampleSecWithRepack)
+                            mImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mImg);
+                        PackedMask4BitResult mask = SecondarySlotEncoder.EncodeMask4Bit(sp.PropertyName, mImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4));
+                        switch (sp.PropertyName)
+                        {
+                            case "_AlphaMask": payload.AlphaMask = mask; break;
+                            case "_EmissionBlendMask": payload.EmissionBlendMask = mask; break;
+                            case "_ShadowStrengthMask": payload.ShadowStrengthMask = mask; break;
+                            case "_OutlineWidthMask": payload.OutlineWidthMask = mask; break;
+                            case "_RimColorTex": payload.RimColorMask = mask; break;
+                            case "_MatCapBlendMask": payload.MatCapBlendMask = mask; break;
+                            case "_BacklightColorTex": payload.BacklightColorMask = mask; break;
+                        }
+                        usedU4 += mask.TotalUint4s + 1;
+                    }
+                }
+            }
+
+            return TexZeroDataTexturePacker.Pack(payload);
         }
 
         private static Shader FindPreBakedShader(TexZeroAvatarOptimizer optimizer, TexZeroMaterialBakePlan plan)
@@ -1403,7 +1792,14 @@ namespace KitWorks.TexZero.Editor
             TexZeroPresetSettings preset,
             float constantTol)
         {
-            // 1. Normal map (_BumpMap) -> Phase 6 4x4 BC5 / VQ-BC5 (128..192px in 4-8 KB!)
+            TexZeroDataTexBudgetProfile dtProf = plan.UsesDataTexture
+                ? TexZeroDataTexBudgetProfile.Resolve(plan.DataTexBudget, preset)
+                : null;
+            int secNormalRes = dtProf != null ? dtProf.SecondaryNormalBc5Resolution : preset.SecondaryNormalBc5Resolution;
+            int secEmiRes = dtProf != null ? dtProf.SecondaryEmissionResolution : preset.SecondaryEmissionResolution;
+            int secMaskRes = dtProf != null ? dtProf.SecondaryMaskResolution : preset.SecondaryMaskResolution;
+
+            // 1. Normal map (_BumpMap) -> Phase 6/14 4x4 BC5 / VQ-BC5 (128..256px!)
             if (plan.NormalPolicy == TexZeroNormalPolicy.BakeToPackedNormal &&
                 TexZeroGuardPolicy.CanBakeSecondarySlot(plan.Guard, plan.RespectGuard, "_BumpMap") &&
                 IsFeatureActive(mat, "_UseBumpMap") &&
@@ -1419,7 +1815,7 @@ namespace KitWorks.TexZero.Editor
                         Texture = bumpTex,
                         ContentHash = nImg.ComputeContentHashHex(),
                         IsNormalMap = true,
-                        TargetResolution = preset.SecondaryNormalBc5Resolution
+                        TargetResolution = secNormalRes
                     });
                 }
             }
@@ -1444,7 +1840,7 @@ namespace KitWorks.TexZero.Editor
                             ContentHash = eImg.ComputeContentHashHex(),
                             IsEmission = true,
                             IsColorBc1 = true,
-                            TargetResolution = preset.SecondaryEmissionResolution
+                            TargetResolution = secEmiRes
                         });
                     }
                 }
@@ -1490,8 +1886,8 @@ namespace KitWorks.TexZero.Editor
                         IsColorBc1 = spec.IsColor,
                         IsMask4Bit = !spec.IsColor,
                         TargetResolution = spec.IsAlphaMask
-                            ? Math.Max(96, preset.SecondaryMaskResolution)
-                            : preset.SecondaryMaskResolution
+                            ? Math.Max(96, secMaskRes)
+                            : secMaskRes
                     });
                 }
             }
@@ -1954,6 +2350,7 @@ namespace KitWorks.TexZero.Editor
                   ? ((plan.UseUv0Overwrite ? "UVR0:" : "UVR3:") + plan.RepackLayout.LayoutHash)
                   : "UV0")
               .Append('|').Append(((uint)plan.ActiveFeatures).ToString("X8"))
+              .Append(plan.UsesDataTexture ? ("|DT" + (int)plan.DataTexBudget) : "")
               .Append('|').Append(plan.MainUvCrop.ToHashTag());
             for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
             {

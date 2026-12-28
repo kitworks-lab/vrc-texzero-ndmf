@@ -63,6 +63,10 @@ namespace KitWorks.TexZero
         public bool OverrideTex2DTargetResolution = false;
         public TexZeroTex2DTargetResolution Tex2DTargetResolution = TexZeroTex2DTargetResolution.Max512;
 
+        // Phase 14: Per-material DataTexture budget override (60KB / 128KB / 256KB)
+        public bool OverrideDataTexBudget = false;
+        public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+
         public List<TexZeroSlotRule> ExtraSlotOverrides = new List<TexZeroSlotRule>();
     }
 
@@ -141,6 +145,10 @@ namespace KitWorks.TexZero
         public TexZeroMobileBuildPolicy MobileBuildPolicy = TexZeroMobileBuildPolicy.SkipOnMobile;
         [Tooltip("Target maximum texture dimension when MobileBuildPolicy is DownscaleTexturesOnlyOnMobile (256 / 512 / 1024).")]
         public TexZeroMobileTextureMaxSize MobileDownscaleMaxSize = TexZeroMobileTextureMaxSize.Max512;
+
+        [Header("Phase 14: Ultra-Compact DataTexture Mode (0-Bake, Shared Fixed Shaders)")]
+        [Tooltip("Per-material RGBA32 DataTexture budget: 60KB (~0.25 MB, bit-exact 0-Diff parity with Baked 60KB), 128KB (~0.50 MB, unlocked), or 256KB (~1.00 MB, high-fidelity unlocked).")]
+        public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
 
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
@@ -263,6 +271,13 @@ namespace KitWorks.TexZero
             if (rule != null && rule.OverrideTex2DTargetResolution)
                 return rule.Tex2DTargetResolution;
             return HybridFocalTex2DResolution;
+        }
+
+        public TexZeroDataTexBudget ResolveDataTexBudget(TexZeroMaterialRule rule)
+        {
+            if (rule != null && rule.OverrideDataTexBudget)
+                return rule.DataTexBudget;
+            return DataTexBudget;
         }
 
         public TexZeroProceduralDetailMode ResolveProceduralDetail(
@@ -409,7 +424,9 @@ namespace KitWorks.TexZero
                 CrispEdgeStrength = CrispEdgeStrength,
                 CrispEdgeThreshold = CrispEdgeThreshold,
                 OverrideTex2DTargetResolution = false,
-                Tex2DTargetResolution = DefaultTex2DCrispTargetRes
+                Tex2DTargetResolution = DefaultTex2DCrispTargetRes,
+                OverrideDataTexBudget = false,
+                DataTexBudget = DataTexBudget
             };
             MaterialRules.Add(created);
             return created;
