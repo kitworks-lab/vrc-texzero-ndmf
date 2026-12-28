@@ -243,6 +243,11 @@ namespace KitWorks.TexZero.Editor
               .Append(Mathf.RoundToInt(opt.MicroNormalStrength * 100f)).Append('|')
               .Append((int)opt.ProceduralDetailMode).Append('|')
               .Append(Mathf.RoundToInt(opt.ProceduralDetailStrength * 100f)).Append('|')
+              .Append((int)opt.GpuPerfTier).Append('|')
+              .Append(opt.ProceduralDetailFastApprox).Append('|')
+              .Append(opt.EnableCrispColorBoundary).Append('|')
+              .Append(Mathf.RoundToInt(opt.CrispEdgeStrength * 100f)).Append('|')
+              .Append(Mathf.RoundToInt(opt.CrispEdgeThreshold * 100f)).Append('|')
               .Append((int)opt.DefaultSecondaryMaskPolicy).Append('|')
               .Append((int)opt.DefaultEmissionPolicy).Append('|')
               .Append((int)opt.DefaultNormalPolicy).Append('|')
@@ -275,6 +280,9 @@ namespace KitWorks.TexZero.Editor
                       .Append(':').Append(r.OverrideSuperRes).Append(':').Append((int)r.SuperResMode).Append(':').Append(Mathf.RoundToInt(r.SuperResStrength * 100f))
                       .Append(':').Append(r.OverrideMicroNormal).Append(':').Append(Mathf.RoundToInt(r.MicroNormalStrength * 100f))
                       .Append(':').Append(r.OverrideProceduralDetail).Append(':').Append((int)r.ProceduralDetailMode).Append(':').Append(Mathf.RoundToInt(r.ProceduralDetailStrength * 100f))
+                      .Append(':').Append(r.OverrideGpuPerfTier).Append(':').Append((int)r.GpuPerfTier)
+                      .Append(':').Append(r.OverrideProceduralDetailFastApprox).Append(':').Append(r.ProceduralDetailFastApprox)
+                      .Append(':').Append(r.OverrideCrispColorBoundary).Append(':').Append(r.EnableCrispColorBoundary).Append(':').Append(Mathf.RoundToInt(r.CrispEdgeStrength * 100f)).Append(':').Append(Mathf.RoundToInt(r.CrispEdgeThreshold * 100f))
                       .Append(':').Append(r.IgnoreAnimatorGuard);
                 }
             }

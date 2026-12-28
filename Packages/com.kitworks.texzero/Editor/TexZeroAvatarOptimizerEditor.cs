@@ -89,11 +89,13 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 9 — 高解像度表現 (Anime4K+RCAS / Micro-Normal / 微細質感 / Tiny SR-CNN) + 0 MB VRAM", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 10 — GPU高速化ティア (QualityFull / BalancedFast5 / UltraFastQuad) + 色境界クッキリ + 0 MB VRAM", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
             EditorGUILayout.Space(4);
             DrawPhase9HighResBar(optimizer);
+            EditorGUILayout.Space(4);
+            DrawPhase10GpuPerfBar(optimizer);
             EditorGUILayout.Space(4);
             DrawBulkModeSwitchToolbar(optimizer);
             EditorGUILayout.Space(4);
@@ -125,6 +127,17 @@ namespace KitWorks.TexZero.Editor
             if (optimizer.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
             {
                 EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailStrength)), new GUIContent("  Procedural Detail Strength (0.0 - 1.0)"));
+            }
+
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField("Phase 10: GPU 高速化近似 ＆ 明確な色の境界クッキリ化 (+0.00 MB VRAM)", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.GpuPerfTier)), new GUIContent("GPU Perf Tier (QualityFull / Fast5 / UltraQuad)"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailFastApprox)), new GUIContent("④ Parabolic Wave Fast Approx (0 sin/cos)"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableCrispColorBoundary)), new GUIContent("⑥ CrispColorBoundary (色境界クッキリ・0追加フェッチ)"));
+            if (optimizer.EnableCrispColorBoundary)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeStrength)), new GUIContent("  Crisp Boundary Strength (0.0 - 1.0)"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeThreshold)), new GUIContent("  Crisp Color-Diff Threshold (肌保護: 0.02 - 0.50)"));
             }
             EditorGUILayout.Space(2);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableImportanceUvRepack)), new GUIContent("Importance UV Repack (0 GPU Cost)"));
@@ -293,6 +306,45 @@ namespace KitWorks.TexZero.Editor
                     r.OverrideSuperRes = false;
                     r.OverrideMicroNormal = false;
                     r.OverrideProceduralDetail = false;
+                }
+            }
+            EditorUtility.SetDirty(optimizer);
+            ScanAvatar(optimizer);
+            SceneView.RepaintAll();
+        }
+
+        private void DrawPhase10GpuPerfBar(TexZeroAvatarOptimizer optimizer)
+        {
+            EditorGUILayout.BeginVertical("box");
+            EditorGUILayout.LabelField("Phase 10 GPU 高速化ティア ＆ ⑥色境界クッキリ ワンクリック切替 (事前ベイク後に即時比較)", EditorStyles.miniBoldLabel);
+            EditorGUILayout.BeginHorizontal();
+            if (DrawPresetButton("QualityFull (12-16tap)", optimizer.GpuPerfTier == TexZeroGpuPerfTier.QualityFull))
+                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.QualityFull, optimizer.EnableCrispColorBoundary);
+            if (DrawPresetButton("BalancedFast5 (5-tap+1L SR)", optimizer.GpuPerfTier == TexZeroGpuPerfTier.BalancedFast5))
+                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.BalancedFast5, optimizer.EnableCrispColorBoundary);
+            if (DrawPresetButton("UltraFastQuad (4-tap最速)", optimizer.GpuPerfTier == TexZeroGpuPerfTier.UltraFastQuad && !optimizer.EnableCrispColorBoundary))
+                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.UltraFastQuad, false);
+            if (DrawPresetButton(optimizer.EnableCrispColorBoundary ? "⑥ Crisp Boundary: ON" : "⑥ Crisp Boundary: OFF", optimizer.EnableCrispColorBoundary))
+                ApplyPhase10GpuTier(optimizer, optimizer.GpuPerfTier, !optimizer.EnableCrispColorBoundary);
+            if (DrawPresetButton("UltraQuad + Crisp (最速+クッキリ)", optimizer.GpuPerfTier == TexZeroGpuPerfTier.UltraFastQuad && optimizer.EnableCrispColorBoundary))
+                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.UltraFastQuad, true);
+            EditorGUILayout.EndHorizontal();
+            EditorGUILayout.EndVertical();
+        }
+
+        private void ApplyPhase10GpuTier(TexZeroAvatarOptimizer optimizer, TexZeroGpuPerfTier tier, bool enableCrisp)
+        {
+            Undo.RecordObject(optimizer, "Apply Phase 10 GPU Perf Tier");
+            optimizer.GpuPerfTier = tier;
+            optimizer.ProceduralDetailFastApprox = true;
+            optimizer.EnableCrispColorBoundary = enableCrisp;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                TexZeroMaterialRule r = optimizer.FindRuleForMaterial(_rows[i].Material);
+                if (r != null)
+                {
+                    r.OverrideGpuPerfTier = false;
+                    r.OverrideCrispColorBoundary = false;
                 }
             }
             EditorUtility.SetDirty(optimizer);
@@ -554,8 +606,8 @@ namespace KitWorks.TexZero.Editor
                 {
                     string status = (cacheEntry != null && cacheEntry.BakedShader != null) ? "Pre-Baked: READY (Live Preview OK)" : "Pre-Baked: MISSING";
                     string uvTag = plan.UseRepackedUv ? (plan.UseUv0Overwrite ? " | UV0 Repack (+0B)" : " | UV3 Repack") : (plan.MainUvCrop.IsCropped ? $" | ActiveUV {plan.MainUvCrop.AreaFraction * 100f:F0}%" : "");
-                    string p9Tag = (plan.SuperResMode != TexZeroSuperResMode.Off || plan.MicroNormalStrength > 0.001f || plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
-                        ? $" | P9: SR={plan.SuperResMode} MN={plan.MicroNormalStrength:F2} PD={plan.ProceduralDetailMode}({plan.ProceduralDetailReason})"
+                    string p9Tag = (plan.SuperResMode != TexZeroSuperResMode.Off || plan.MicroNormalStrength > 0.001f || plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off || plan.GpuPerfTier != TexZeroGpuPerfTier.QualityFull || plan.EnableCrispColorBoundary)
+                        ? $" | P9/10: Tier={plan.GpuPerfTier} SR={plan.SuperResMode} MN={plan.MicroNormalStrength:F2} PD={plan.ProceduralDetailMode}({(plan.ProceduralDetailFastApprox ? "FastWave" : "Trig")}) Crisp={(plan.EnableCrispColorBoundary ? $"ON({plan.CrispEdgeStrength:F2}/{plan.CrispEdgeThreshold:F2})" : "OFF")}"
                         : "";
                     if (cacheEntry != null && cacheEntry.SrCnnValPsnrGainDb > 0.0)
                         p9Tag += $" [SR-CNN +{cacheEntry.SrCnnValPsnrGainDb:F2}dB]";
@@ -564,17 +616,20 @@ namespace KitWorks.TexZero.Editor
                         EditorStyles.miniLabel);
                 }
 
-                // Phase 9 per-material override foldout
-                bool curP9Override = rule != null && (rule.OverrideSuperRes || rule.OverrideMicroNormal || rule.OverrideProceduralDetail);
+                // Phase 9/10 per-material override foldout
+                bool curP9Override = rule != null && (rule.OverrideSuperRes || rule.OverrideMicroNormal || rule.OverrideProceduralDetail || rule.OverrideGpuPerfTier || rule.OverrideCrispColorBoundary);
                 EditorGUI.BeginChangeCheck();
-                bool nextP9Override = EditorGUILayout.ToggleLeft("  Override Phase 9 High-Res (SuperRes / MicroNormal / MicroDetail)", curP9Override, EditorStyles.miniLabel);
+                bool nextP9Override = EditorGUILayout.ToggleLeft("  Override Phase 9/10 High-Res & GPU Speedup (Tier / SuperRes / CrispBoundary)", curP9Override, EditorStyles.miniLabel);
                 if (EditorGUI.EndChangeCheck())
                 {
-                    Undo.RecordObject(optimizer, "Toggle Phase 9 Per-Material Override");
+                    Undo.RecordObject(optimizer, "Toggle Phase 9/10 Per-Material Override");
                     TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
                     mutable.OverrideSuperRes = nextP9Override;
                     mutable.OverrideMicroNormal = nextP9Override;
                     mutable.OverrideProceduralDetail = nextP9Override;
+                    mutable.OverrideGpuPerfTier = nextP9Override;
+                    mutable.OverrideProceduralDetailFastApprox = nextP9Override;
+                    mutable.OverrideCrispColorBoundary = nextP9Override;
                     if (nextP9Override)
                     {
                         mutable.SuperResMode = optimizer.SuperResMode;
@@ -582,6 +637,11 @@ namespace KitWorks.TexZero.Editor
                         mutable.MicroNormalStrength = optimizer.MicroNormalStrength > 0.001f ? optimizer.MicroNormalStrength : 0.35f;
                         mutable.ProceduralDetailMode = optimizer.ProceduralDetailMode;
                         mutable.ProceduralDetailStrength = optimizer.ProceduralDetailStrength;
+                        mutable.GpuPerfTier = optimizer.GpuPerfTier;
+                        mutable.ProceduralDetailFastApprox = optimizer.ProceduralDetailFastApprox;
+                        mutable.EnableCrispColorBoundary = optimizer.EnableCrispColorBoundary;
+                        mutable.CrispEdgeStrength = optimizer.CrispEdgeStrength;
+                        mutable.CrispEdgeThreshold = optimizer.CrispEdgeThreshold;
                     }
                     EditorUtility.SetDirty(optimizer);
                     ScanAvatar(optimizer);
@@ -590,19 +650,34 @@ namespace KitWorks.TexZero.Editor
                 if (nextP9Override && rule != null)
                 {
                     EditorGUI.BeginChangeCheck();
+                    var gTier = (TexZeroGpuPerfTier)EditorGUILayout.EnumPopup("    GPU Perf Tier", rule.GpuPerfTier);
                     var srM = (TexZeroSuperResMode)EditorGUILayout.EnumPopup("    Super-Res Mode", rule.SuperResMode);
                     float srS = EditorGUILayout.Slider("    Super-Res Strength", rule.SuperResStrength, 0f, 1f);
                     float mnS = EditorGUILayout.Slider("    Micro-Normal Strength", rule.MicroNormalStrength, 0f, 1f);
                     var pdM = (TexZeroProceduralDetailMode)EditorGUILayout.EnumPopup("    Procedural Detail", rule.ProceduralDetailMode);
                     float pdS = EditorGUILayout.Slider("    Procedural Strength", rule.ProceduralDetailStrength, 0f, 1f);
+                    bool pdFast = EditorGUILayout.Toggle("    Parabolic Fast Wave", rule.ProceduralDetailFastApprox);
+                    bool cbOn = EditorGUILayout.Toggle("    CrispColorBoundary", rule.EnableCrispColorBoundary);
+                    float cbStr = rule.CrispEdgeStrength;
+                    float cbThr = rule.CrispEdgeThreshold;
+                    if (cbOn)
+                    {
+                        cbStr = EditorGUILayout.Slider("      Crisp Strength", rule.CrispEdgeStrength, 0f, 1f);
+                        cbThr = EditorGUILayout.Slider("      Crisp Threshold", rule.CrispEdgeThreshold, 0.02f, 0.50f);
+                    }
                     if (EditorGUI.EndChangeCheck())
                     {
-                        Undo.RecordObject(optimizer, "Change Per-Material Phase 9 Options");
+                        Undo.RecordObject(optimizer, "Change Per-Material Phase 9/10 Options");
+                        rule.GpuPerfTier = gTier;
                         rule.SuperResMode = srM;
                         rule.SuperResStrength = srS;
                         rule.MicroNormalStrength = mnS;
                         rule.ProceduralDetailMode = pdM;
                         rule.ProceduralDetailStrength = pdS;
+                        rule.ProceduralDetailFastApprox = pdFast;
+                        rule.EnableCrispColorBoundary = cbOn;
+                        rule.CrispEdgeStrength = cbStr;
+                        rule.CrispEdgeThreshold = cbThr;
                         EditorUtility.SetDirty(optimizer);
                         ScanAvatar(optimizer);
                         SceneView.RepaintAll();

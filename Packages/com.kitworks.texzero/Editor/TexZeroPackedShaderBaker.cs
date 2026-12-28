@@ -149,6 +149,11 @@ namespace KitWorks.TexZero.Editor
                 ProceduralDetailMode = plan.ProceduralDetailMode,
                 ProceduralDetailStrength = plan.ProceduralDetailStrength,
                 MicroDetailParams = plan.MicroDetailParams,
+                GpuPerfTier = plan.GpuPerfTier,
+                ProceduralDetailFastApprox = plan.ProceduralDetailFastApprox,
+                EnableCrispColorBoundary = plan.EnableCrispColorBoundary,
+                CrispEdgeStrength = plan.CrispEdgeStrength,
+                CrispEdgeThreshold = plan.CrispEdgeThreshold,
                 ActiveFeatures = plan.ActiveFeatures,
                 MainUvCrop = useRepack ? UvCropRect.Full : plan.MainUvCrop
             };
@@ -415,26 +420,37 @@ namespace KitWorks.TexZero.Editor
                     encKind = "DiffusionCurvesBaked";
                 }
 
-                // 1b. Phase 9 ⑤: Train per-material Tiny SR-CNN (496 B) against original full-res teacher (single-threaded deterministic)
+                // 1b. Phase 9/10 ⑤: Train per-material Tiny SR-CNN (496 B 2-layer for QualityFull, or 96 B 1-layer Fast5 for BalancedFast5/UltraFastQuad)
                 if (plan.SuperResMode == TexZeroSuperResMode.TinySrCnn && srTeacherImg != null)
                 {
                     RgbaImage decodedStudent = DecodeMainPayloadForSrTraining(payload);
                     if (decodedStudent != null)
                     {
-                        TinySrCnnResult srModel = TinySrCnnTrainer.Train(
-                            srTeacherImg,
-                            decodedStudent,
-                            totalPatches: 6144,
-                            epochs: 120,
-                            simulateAntiMosaicOnStudent: plan.EnableAntiMosaic,
-                            antiMosaicStrength: plan.AntiMosaicStrength,
-                            activeTileMask: activeTileMask);
+                        bool useFast5Sr = plan.GpuPerfTier != TexZeroGpuPerfTier.QualityFull;
+                        TinySrCnnResult srModel = useFast5Sr
+                            ? TinySrCnnTrainer.TrainFast5(
+                                srTeacherImg,
+                                decodedStudent,
+                                totalPatches: 6144,
+                                epochs: 120,
+                                simulateAntiMosaicOnStudent: plan.EnableAntiMosaic && plan.GpuPerfTier != TexZeroGpuPerfTier.UltraFastQuad,
+                                antiMosaicStrength: plan.AntiMosaicStrength,
+                                activeTileMask: activeTileMask)
+                            : TinySrCnnTrainer.Train(
+                                srTeacherImg,
+                                decodedStudent,
+                                totalPatches: 6144,
+                                epochs: 120,
+                                simulateAntiMosaicOnStudent: plan.EnableAntiMosaic,
+                                antiMosaicStrength: plan.AntiMosaicStrength,
+                                activeTileMask: activeTileMask);
                         payload.TinySrCnn = srModel;
                         srCnnGainDb = srModel.ValPsnrGainDb;
+                        string srTag = useFast5Sr ? "SR-CNN-Fast5(96B)" : "SR-CNN(496B)";
                         p9Parts.Add(srModel.FallbackTriggered
-                            ? $"SR-CNN(Fallback {srModel.ValPsnrBeforeDb:F2}dB)"
-                            : $"SR-CNN(+{srModel.ValPsnrGainDb:F2}dB,{srModel.TrainTimeMs:F0}ms)");
-                        Debug.Log($"[TexZero Phase 9 SR-CNN] '{plan.SourceMaterial?.name}' teacher={srTeacherImg.Width}px -> val PSNR {srModel.ValPsnrBeforeDb:F2}->{srModel.ValPsnrAfterDb:F2} dB ({(srModel.FallbackTriggered ? "FALLBACK" : $"+{srModel.ValPsnrGainDb:F2} dB")}) in {srModel.TrainTimeMs:F0}ms");
+                            ? $"{srTag}(Fallback {srModel.ValPsnrBeforeDb:F2}dB)"
+                            : $"{srTag}(+{srModel.ValPsnrGainDb:F2}dB,{srModel.TrainTimeMs:F0}ms)");
+                        Debug.Log($"[TexZero Phase 10 {srTag}] '{plan.SourceMaterial?.name}' teacher={srTeacherImg.Width}px -> val PSNR {srModel.ValPsnrBeforeDb:F2}->{srModel.ValPsnrAfterDb:F2} dB ({(srModel.FallbackTriggered ? "FALLBACK" : $"+{srModel.ValPsnrGainDb:F2} dB")}) in {srModel.TrainTimeMs:F0}ms");
                     }
                 }
                 else if (plan.SuperResMode != TexZeroSuperResMode.Off)
@@ -444,6 +460,18 @@ namespace KitWorks.TexZero.Editor
                 if (plan.MicroNormalStrength > 0.001f)
                 {
                     p9Parts.Add($"MN:{plan.MicroNormalStrength:F2}");
+                }
+                if (plan.EnableCrispColorBoundary && plan.CrispEdgeStrength > 0.001f)
+                {
+                    p9Parts.Add($"Crisp(s={plan.CrispEdgeStrength:F2},t={plan.CrispEdgeThreshold:F2})");
+                }
+                if (plan.GpuPerfTier != TexZeroGpuPerfTier.QualityFull)
+                {
+                    p9Parts.Add("Tier:" + plan.GpuPerfTier);
+                }
+                if (plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
+                {
+                    p9Parts.Add(plan.ProceduralDetailFastApprox ? "Wave:FastParabolic" : "Wave:ExactTrig");
                 }
             }
 

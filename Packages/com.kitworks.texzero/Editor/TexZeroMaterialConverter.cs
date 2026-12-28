@@ -85,6 +85,11 @@ namespace KitWorks.TexZero.Editor
         public float ProceduralDetailStrength = 0.45f;
         public string ProceduralDetailReason;
         public Float4 MicroDetailParams = new Float4(0f, 1f, 96f, 0.7f);
+        public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
+        public bool ProceduralDetailFastApprox = true;
+        public bool EnableCrispColorBoundary = false;
+        public float CrispEdgeStrength = 0.85f;
+        public float CrispEdgeThreshold = 0.12f;
         public TexZeroDctPreset DctPreset;
         public bool OutlineSharesMain;
         public UvCropRect MainUvCrop;
@@ -262,6 +267,9 @@ namespace KitWorks.TexZero.Editor
             plan.EnableAntiMosaic = optimizer.ResolveAntiMosaic(rule, out plan.AntiMosaicStrength);
             plan.SuperResMode = optimizer.ResolveSuperRes(rule, out plan.SuperResStrength);
             plan.MicroNormalStrength = optimizer.ResolveMicroNormalStrength(rule);
+            plan.GpuPerfTier = optimizer.ResolveGpuPerfTier(rule);
+            plan.ProceduralDetailFastApprox = optimizer.ResolveProceduralDetailFastApprox(rule);
+            plan.EnableCrispColorBoundary = optimizer.ResolveCrispColorBoundary(rule, out plan.CrispEdgeStrength, out plan.CrispEdgeThreshold);
             plan.DctPreset = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
 
             Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
@@ -648,6 +656,10 @@ namespace KitWorks.TexZero.Editor
                         clonedMat.SetFloat("_TZ_ProcDetailStrength", plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off ? Mathf.Clamp01(plan.ProceduralDetailStrength) : 0f);
                     if (clonedMat.HasProperty("_TZ_MicroDetailParams") && plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off && !plan.UseRepackedUv)
                         clonedMat.SetVector("_TZ_MicroDetailParams", ToVec4(plan.MicroDetailParams));
+                    if (clonedMat.HasProperty("_TZ_CrispEdgeStrength"))
+                        clonedMat.SetFloat("_TZ_CrispEdgeStrength", plan.EnableCrispColorBoundary ? Mathf.Clamp01(plan.CrispEdgeStrength) : 0f);
+                    if (clonedMat.HasProperty("_TZ_CrispEdgeThreshold"))
+                        clonedMat.SetFloat("_TZ_CrispEdgeThreshold", Mathf.Clamp(plan.CrispEdgeThreshold, 0.02f, 0.50f));
 
                     if (detachMain)
                         PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
@@ -1524,7 +1536,7 @@ namespace KitWorks.TexZero.Editor
         private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroAvatarOptimizer optimizer)
         {
             var sb = new StringBuilder(256);
-            sb.Append("v9a|").Append((int)plan.BakedMainKind)
+            sb.Append("v10a|").Append((int)plan.BakedMainKind)
               .Append('|').Append(plan.MainTexHash ?? "none")
               .Append('|').Append((int)optimizer.QualityPreset)
               .Append('|').Append(plan.PaletteBilinear ? "B" : "N")
@@ -1533,6 +1545,9 @@ namespace KitWorks.TexZero.Editor
               .Append("|SR").Append((int)plan.SuperResMode)
               .Append("|MN").Append(plan.MicroNormalStrength > 0.001f ? "1" : "0")
               .Append("|PD").Append((int)plan.ProceduralDetailMode)
+              .Append("|PDA").Append(plan.ProceduralDetailFastApprox ? "1" : "0")
+              .Append("|GPT").Append((int)plan.GpuPerfTier)
+              .Append("|CB").Append(plan.EnableCrispColorBoundary ? "1" : "0")
               .Append('|').Append(optimizer.StripUnusedShaderVariantsOnBuild ? "S1" : "S0")
               .Append('|').Append(optimizer.StripLowPriorityAddVariants ? "LA1" : "LA0")
               .Append('|').Append(optimizer.FastForwardAdd ? "FFA1" : "FFA0")

@@ -50,6 +50,16 @@ namespace KitWorks.TexZero
         public TexZeroProceduralDetailMode ProceduralDetailMode = TexZeroProceduralDetailMode.AutoByMaterial;
         [Range(0f, 1f)] public float ProceduralDetailStrength = 0.45f;
 
+        // Phase 10: Per-material GPU Perf Tier, Parabolic Wave Approx & CrispColorBoundary overrides
+        public bool OverrideGpuPerfTier = false;
+        public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
+        public bool OverrideProceduralDetailFastApprox = false;
+        public bool ProceduralDetailFastApprox = true;
+        public bool OverrideCrispColorBoundary = false;
+        public bool EnableCrispColorBoundary = false;
+        [Range(0f, 1f)] public float CrispEdgeStrength = 0.85f;
+        [Range(0.02f, 0.50f)] public float CrispEdgeThreshold = 0.12f;
+
         public List<TexZeroSlotRule> ExtraSlotOverrides = new List<TexZeroSlotRule>();
     }
 
@@ -98,6 +108,20 @@ namespace KitWorks.TexZero
         [Range(0f, 1f)]
         [Tooltip("Procedural micro-detail intensity (auto-faded at distance via fwidth to prevent moire).")]
         public float ProceduralDetailStrength = 0.45f;
+
+        [Header("Phase 10: GPU Speedup Tiers & Crisp Color Boundary (+0.00 MB VRAM)")]
+        [Tooltip("QualityFull (12-16 tap full quality), BalancedFast5 (12-tap 5-tap cross Anime4K & 1-layer 96B SR-CNN), or UltraFastQuad (4-tap quad-only ultra-fast path).")]
+        public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
+        [Tooltip("Use zero-trig parabolic wave approximation for Procedural Micro-Detail (0 sin/cos calls vs 8 ExactTrig calls).")]
+        public bool ProceduralDetailFastApprox = true;
+        [Tooltip("Phase 10 #6: Color-diff gated continuous xBRZ-style fwidth edge snap (0 extra fetches; keeps skin/cheeks smooth while making sharp color boundaries razor-crisp).")]
+        public bool EnableCrispColorBoundary = false;
+        [Range(0f, 1f)]
+        [Tooltip("CrispColorBoundary snap strength (0.0 - 1.0).")]
+        public float CrispEdgeStrength = 0.85f;
+        [Range(0.02f, 0.50f)]
+        [Tooltip("Minimum RGB color difference required to trigger CrispColorBoundary (protects smooth skin/cheeks below threshold).")]
+        public float CrispEdgeThreshold = 0.12f;
 
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
@@ -172,6 +196,33 @@ namespace KitWorks.TexZero
             if (rule != null && rule.OverrideMicroNormal)
                 return Mathf.Clamp01(rule.MicroNormalStrength);
             return Mathf.Clamp01(MicroNormalStrength);
+        }
+
+        public TexZeroGpuPerfTier ResolveGpuPerfTier(TexZeroMaterialRule rule)
+        {
+            if (rule != null && rule.OverrideGpuPerfTier)
+                return rule.GpuPerfTier;
+            return GpuPerfTier;
+        }
+
+        public bool ResolveProceduralDetailFastApprox(TexZeroMaterialRule rule)
+        {
+            if (rule != null && rule.OverrideProceduralDetailFastApprox)
+                return rule.ProceduralDetailFastApprox;
+            return ProceduralDetailFastApprox;
+        }
+
+        public bool ResolveCrispColorBoundary(TexZeroMaterialRule rule, out float strength, out float threshold)
+        {
+            if (rule != null && rule.OverrideCrispColorBoundary)
+            {
+                strength = rule.EnableCrispColorBoundary ? Mathf.Clamp01(rule.CrispEdgeStrength) : 0f;
+                threshold = Mathf.Clamp(rule.CrispEdgeThreshold, 0.02f, 0.50f);
+                return rule.EnableCrispColorBoundary;
+            }
+            strength = EnableCrispColorBoundary ? Mathf.Clamp01(CrispEdgeStrength) : 0f;
+            threshold = Mathf.Clamp(CrispEdgeThreshold, 0.02f, 0.50f);
+            return EnableCrispColorBoundary;
         }
 
         public TexZeroProceduralDetailMode ResolveProceduralDetail(
@@ -307,7 +358,15 @@ namespace KitWorks.TexZero
                 MicroNormalStrength = MicroNormalStrength > 0.001f ? MicroNormalStrength : 0.35f,
                 OverrideProceduralDetail = false,
                 ProceduralDetailMode = ProceduralDetailMode,
-                ProceduralDetailStrength = ProceduralDetailStrength
+                ProceduralDetailStrength = ProceduralDetailStrength,
+                OverrideGpuPerfTier = false,
+                GpuPerfTier = GpuPerfTier,
+                OverrideProceduralDetailFastApprox = false,
+                ProceduralDetailFastApprox = ProceduralDetailFastApprox,
+                OverrideCrispColorBoundary = false,
+                EnableCrispColorBoundary = EnableCrispColorBoundary,
+                CrispEdgeStrength = CrispEdgeStrength,
+                CrispEdgeThreshold = CrispEdgeThreshold
             };
             MaterialRules.Add(created);
             return created;
