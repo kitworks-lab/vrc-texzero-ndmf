@@ -139,17 +139,17 @@ namespace KitWorks.TexZero.Core
             bool isExtended = allowExtendedBudget && budgetBytes > HardMaxConstantBytes;
 
             ImageAnalysisMetrics metrics = ImageAnalyzer.Analyze(image);
-            bool hasAlpha = metrics.HasVaryingAlpha;
+            bool hasAlpha = metrics.HasVaryingAlpha || metrics.HasNonOpaqueAlpha;
 
             RgbaImage img1024 = image.CropAndResizeBilinear(crop, NativeResolution, NativeResolution);
 
             // Check if near-solid across all active pixels -> tiny 4x4 RGB888 base, 0 residual tiles -> 54+ dB in ~2.2 KB!
             bool allSolid = CheckAllActiveSolid(img1024, activeTileMask, out Float4 globalMean);
 
-            int alphaW = hasAlpha ? (isExtended ? (budgetBytes >= 200000 ? 256 : 192) : 128) : 0;
+            int alphaW = !hasAlpha ? 0 : (!metrics.HasVaryingAlpha ? 4 : (isExtended ? (budgetBytes >= 200000 ? 256 : 192) : 128));
             int alphaH = alphaW;
             int alphaU4 = hasAlpha ? (((alphaW * alphaH + 7) / 8 + 3) / 4) : 0;
-            if (hasAlpha && alphaU4 + 1200 > budgetUint4s)
+            if (hasAlpha && alphaW > 64 && alphaU4 + 1200 > budgetUint4s)
             {
                 alphaW = 64;
                 alphaH = 64;

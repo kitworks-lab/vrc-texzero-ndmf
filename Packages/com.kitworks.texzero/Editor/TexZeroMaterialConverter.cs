@@ -2249,17 +2249,7 @@ namespace KitWorks.TexZero.Editor
 
         private static void CleanupInactiveTextureSlots(Material mat, TexZeroMaterialBakePlan plan, TexZeroMaterialReportEntry entry)
         {
-            if (plan.UnsupportedFeatureBlocked && plan.FeatureCompatibility != null)
-            {
-                entry.GuardTriggered = true;
-                entry.GuardSummary = plan.FeatureCompatibility.SkipCode;
-                entry.AppliedMode = TexZeroMode.KeepTexture;
-                entry.ResultShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>";
-                entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
-                entry.Note = plan.FeatureCompatibility.Reason;
-                return entry;
-            }
-
+            if (plan.UnsupportedFeatureBlocked) return;
             if (plan.RespectGuard && plan.Guard != null && plan.Guard.HasMaterialSwap) return;
             string[] props = mat.GetTexturePropertyNames();
             for (int i = 0; i < props.Length; i++)

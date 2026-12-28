@@ -231,7 +231,8 @@ namespace KitWorks.TexZero.Core
             bool isExtended = allowExtendedBudget && budgetBytes > HardMaxConstantBytes;
 
             ImageAnalysisMetrics metrics = ImageAnalyzer.Analyze(image);
-            bool hasSmoothAlpha = metrics.HasVaryingAlpha && !metrics.IsBinaryAlpha;
+            bool hasSmoothAlpha = (metrics.HasVaryingAlpha && !metrics.IsBinaryAlpha)
+                               || (!metrics.HasVaryingAlpha && metrics.HasNonOpaqueAlpha);
             bool hasPunchthrough = metrics.HasVaryingAlpha && metrics.IsBinaryAlpha;
 
             RgbaImage img1024 = image.CropAndResizeBilinear(crop, NativeResolution, NativeResolution);
@@ -332,10 +333,10 @@ namespace KitWorks.TexZero.Core
 
             // Step 2: Determine exact uint4 budget for headers, optional smooth alpha, dictionary, and block index stream
             const int headerU4 = TileCount / 4; // 256 uint4 = 4096 B
-            int alphaW = hasSmoothAlpha ? (isExtended ? (budgetBytes >= 200000 ? 256 : 192) : 128) : 0;
+            int alphaW = !hasSmoothAlpha ? 0 : (!metrics.HasVaryingAlpha ? 4 : (isExtended ? (budgetBytes >= 200000 ? 256 : 192) : 128));
             int alphaH = alphaW;
             int alphaU4 = hasSmoothAlpha ? (((alphaW * alphaH + 7) / 8 + 3) / 4) : 0;
-            if (hasSmoothAlpha && headerU4 + alphaU4 + 320 > budgetUint4s)
+            if (hasSmoothAlpha && alphaW > 64 && headerU4 + alphaU4 + 320 > budgetUint4s)
             {
                 alphaW = 64;
                 alphaH = 64;

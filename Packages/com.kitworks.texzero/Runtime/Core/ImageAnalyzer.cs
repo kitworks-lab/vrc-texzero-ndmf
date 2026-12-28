@@ -12,6 +12,7 @@ namespace KitWorks.TexZero.Core
         public float StdDevAlpha;
         public float MaxAbsColorDeviation;
         public bool HasVaryingAlpha;
+        public bool HasNonOpaqueAlpha;
         public bool IsBinaryAlpha;
         public int QuantizedUniqueColors;
         public float HighFrequencyEnergy;
@@ -129,6 +130,7 @@ namespace KitWorks.TexZero.Core
                 StdDevAlpha = (float)Math.Sqrt(varA / n),
                 MaxAbsColorDeviation = maxDev,
                 HasVaryingAlpha = (maxA - minA) > 0.02f,
+                HasNonOpaqueAlpha = minA < 0.985f,
                 IsBinaryAlpha = (maxA - minA) > 0.02f && !hasMidAlpha,
                 QuantizedUniqueColors = uniqueColors.Count,
                 HighFrequencyEnergy = gradCount > 0 ? (float)(gradSum / gradCount) : 0f,
