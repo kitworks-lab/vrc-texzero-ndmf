@@ -1784,5 +1784,164 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Contains("#define TZ_DISABLE_TILE_HDR_CACHE 1", gUltraQuad.ShaderSource);
             Assert.Contains("#define TZ_CRISP_BOUNDARY_ENABLED 0", gUltraQuad.ShaderSource);
         }
+
+        [Fact]
+        public void Phase11_CrispColorBoundaryV2_PreservesSmoothSkin_EliminatesObliqueJaggies_AndGuardsThinLineart()
+        {
+            // 1. Smooth skin / cheek gradient (maxDiff ~ 0.05 < threshold 0.12) -> MUST stay 100% untouched (zero banding!)
+            var skin00 = new Float3(0.95f, 0.82f, 0.78f);
+            var skin10 = new Float3(0.97f, 0.80f, 0.76f);
+            var skin01 = new Float3(0.94f, 0.81f, 0.77f);
+            var skin11 = new Float3(0.96f, 0.79f, 0.75f);
+            var skinBilin = new Float3(0.955f, 0.805f, 0.765f);
+            Float3 skinOut = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundaryV2(
+                skinBilin, skin00, skin10, skin01, skin11, tx: 0.35f, ty: 0.40f, fp: 0.25f, strength: 1.0f, threshold: 0.12f);
+            Assert.Equal(skinBilin.X, skinOut.X, 6);
+            Assert.Equal(skinBilin.Y, skinOut.Y, 6);
+            Assert.Equal(skinBilin.Z, skinOut.Z, 6);
+
+            // 2. Sharp vertical boundary with smooth vertical shading along the edge:
+            //    Must snap horizontally while smoothly preserving the vertical shading gradient!
+            var darkTop = new Float3(0.10f, 0.10f, 0.12f);
+            var darkBot = new Float3(0.22f, 0.20f, 0.24f);
+            var brightTop = new Float3(0.92f, 0.90f, 0.88f);
+            var brightBot = new Float3(0.80f, 0.78f, 0.76f);
+            var vBilin = new Float3(0.35f, 0.34f, 0.35f);
+            Float3 vOut = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundaryV2(
+                vBilin, darkBot, brightBot, darkTop, brightTop, tx: 0.25f, ty: 0.50f, fp: 0.25f, strength: 1.0f, threshold: 0.12f);
+            Assert.True(vOut.X < 0.20f, $"Expected v2 vertical snap toward dark side (< 0.20), got {vOut.X:F3}");
+
+            // 3. Diagonal 1-texel dark lineart saddle (c01=c10=black eyelash/plaid, c00=c11=bright skin):
+            //    At the center of the diagonal (tx=0.5, ty=0.5), bilinear washes out to 0.50 gray,
+            //    while v2 dual-diagonal + lineart guard MUST preserve a crisp dark diagonal bridge!
+            var blk = new Float3(0.05f, 0.05f, 0.06f);
+            var wht = new Float3(0.95f, 0.94f, 0.92f);
+            var saddleBilin = new Float3(0.50f, 0.495f, 0.49f);
+            Float3 saddleOut = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundaryV2(
+                saddleBilin, wht, blk, blk, wht, tx: 0.50f, ty: 0.50f, fp: 0.25f, strength: 1.0f, threshold: 0.12f);
+            Assert.True(saddleOut.X < 0.15f, $"Expected v2 diagonal saddle bridge to stay crisp dark (< 0.15), got {saddleOut.X:F3}");
+
+            // 4. Isoluminant color edge (red vs cyan of near-equal luminance) must STILL snap crisply!
+            var red = new Float3(0.95f, 0.20f, 0.20f);
+            var cyan = new Float3(0.15f, 0.60f, 0.65f);
+            var isoBilin = new Float3(red.X * 0.75f + cyan.X * 0.25f, red.Y * 0.75f + cyan.Y * 0.25f, red.Z * 0.75f + cyan.Z * 0.25f);
+            Float3 isoOut = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundaryV2(
+                isoBilin, red, cyan, red, cyan, tx: 0.25f, ty: 0.50f, fp: 0.25f, strength: 1.0f, threshold: 0.12f);
+            Assert.True(isoOut.X > 0.88f && isoOut.Y < 0.26f, $"Expected v2 isoluminant snap toward red, got ({isoOut.X:F3},{isoOut.Y:F3},{isoOut.Z:F3})");
+
+            // 5. Thin dark lineart contrast guard: 1 dark corner (c11=blk) against 3 bright corners (wht)
+            //    Near the dark contour (tx=0.72, ty=0.72), v2 should preserve stronger dark contour than bilinear (0.48)!
+            var thinBilin = new Float3(0.48f, 0.48f, 0.48f);
+            Float3 thinV1 = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundary(
+                thinBilin, wht, wht, wht, blk, tx: 0.72f, ty: 0.72f, fp: 0.25f, strength: 1.0f, threshold: 0.12f);
+            Float3 thinV2 = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundaryV2(
+                thinBilin, wht, wht, wht, blk, tx: 0.72f, ty: 0.72f, fp: 0.25f, strength: 1.0f, threshold: 0.12f);
+            Assert.True(thinV2.X < thinBilin.X - 0.10f, $"Expected v2 lineart guard to keep dark contour crisp (< {thinBilin.X - 0.10f:F2}), got v2={thinV2.X:F3} (v1={thinV1.X:F3})");
+
+            // 6. Distant view (fp = 1.40 > 1.35) -> auto-reverts to bilinear (zero shimmer)
+            Float3 farOut = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundaryV2(
+                saddleBilin, wht, blk, blk, wht, tx: 0.50f, ty: 0.50f, fp: 1.40f, strength: 1.0f, threshold: 0.12f);
+            Assert.Equal(saddleBilin.X, farOut.X, 6);
+
+            // 7. New Phase 11 enum values exist and preserve backward compatibility
+            Assert.Equal(18, (int)TexZeroMode.Tex2DCrispEdge);
+            Assert.Equal(7, TexZeroShaderModeId.Tex2DCrispEdge);
+            Assert.Equal(0, (int)TexZeroCrispBoundaryVersion.V1_AxisDiag);
+            Assert.Equal(1, (int)TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
+            Assert.Equal(0, (int)TexZeroTex2DTargetResolution.KeepOriginal);
+            Assert.Equal(1, (int)TexZeroTex2DTargetResolution.Max512);
+            Assert.Equal(2, (int)TexZeroTex2DTargetResolution.Max256);
+        }
+
+        [Fact]
+        public void Phase11_BakedShaderGenerator_EmitsCrispVersionV2_AcrossAvq_YCoCgResidual_AdaptiveDct_AndEdgeSplit()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(256);
+            YCoCgResidualResult res = YCoCgResidualEncoder.Encode(anime, targetBaseRes: 64, maxConstantBytes: 36000);
+            AdaptiveDctResult adct = AdaptiveDctEncoder.Encode(anime, maxConstantBytes: 36000);
+            EdgeSplitSmoothBakedResult es = EdgeSplitSmoothEncoder.EncodeBaked(anime, targetBaseRes: 64, maxConstantBytes: 36000);
+
+            GeneratedBlobShaderInfo gRes = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p11_res_uq_v2",
+                Variant = LilToonRenderVariant.TransparentOutline,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = res,
+                GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                SuperResMode = TexZeroSuperResMode.RcasOnly,
+                SuperResStrength = 0.45f,
+                EnableCrispColorBoundary = true,
+                CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                CrispEdgeStrength = 0.85f,
+                CrispEdgeThreshold = 0.12f
+            });
+            Assert.Contains("#define TZ_MAIN_MODE_YCOCG_RESIDUAL", gRes.ShaderSource);
+            Assert.Contains("#define TZ_GPU_PERF_TIER 2", gRes.ShaderSource);
+            Assert.Contains("#define TZ_CRISP_BOUNDARY_ENABLED 1", gRes.ShaderSource);
+            Assert.Contains("#define TZ_CRISP_BOUNDARY_VERSION 1", gRes.ShaderSource);
+
+            GeneratedBlobShaderInfo gAdct = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p11_adct_uq_v2",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveDct_1024,
+                MainAdaptiveDct = adct,
+                GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                EnableCrispColorBoundary = true,
+                CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                MicroNormalStrength = 0.35f
+            });
+            Assert.Contains("#define TZ_MAIN_MODE_ADAPTIVE_DCT", gAdct.ShaderSource);
+            Assert.Contains("#define TZ_CRISP_BOUNDARY_ENABLED 1", gAdct.ShaderSource);
+            Assert.Contains("#define TZ_CRISP_BOUNDARY_VERSION 1", gAdct.ShaderSource);
+            Assert.Contains("#define TZ_MICRO_NORMAL_ENABLED 1", gAdct.ShaderSource);
+
+            GeneratedBlobShaderInfo gEs = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p11_es_v2",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked,
+                MainEdgeSplitSmooth = es,
+                GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                EnableCrispColorBoundary = true,
+                CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                CrispEdgeStrength = 0.90f,
+                CrispEdgeThreshold = 0.12f
+            });
+            Assert.Contains("#define TZ_MAIN_MODE_EDGE_SPLIT_SMOOTH", gEs.ShaderSource);
+            Assert.Contains("#define TZ_CRISP_BOUNDARY_ENABLED 1", gEs.ShaderSource);
+            Assert.Contains("#define TZ_CRISP_BOUNDARY_VERSION 1", gEs.ShaderSource);
+
+            // Backward compatibility: default CrispBoundaryVersion must be V1 (0)
+            GeneratedBlobShaderInfo gDefault = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p11_res_v1_def",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = res,
+                EnableCrispColorBoundary = true
+            });
+            Assert.Contains("#define TZ_CRISP_BOUNDARY_VERSION 0", gDefault.ShaderSource);
+        }
+
+        [Fact]
+        public void Phase11_ProceduralPlaidAndHairStrands_AndVramEstimatorForTex2DCrispEdge_WorkCorrectly()
+        {
+            RgbaImage plaid = ProceduralTextureFactory.CreatePlaidPattern(256);
+            RgbaImage hair = ProceduralTextureFactory.CreateHairStrandsPattern(256);
+            Assert.Equal(256, plaid.Width);
+            Assert.Equal(256, hair.Height);
+
+            SharpnessMetrics sPlaid = ImageMetrics.ComputeSharpness(plaid);
+            SharpnessMetrics sHair = ImageMetrics.ComputeSharpness(hair);
+            Assert.True(sPlaid.LaplacianEnergy > 0.02, $"Expected crisp plaid stripes energy, got {sPlaid.LaplacianEnergy:F4}");
+            Assert.True(sHair.LaplacianEnergy > 0.015, $"Expected crisp hair strands energy, got {sHair.LaplacianEnergy:F4}");
+
+            long vram512 = VramEstimator.EstimateModeRuntimeTextureBytes(TexZeroMode.Tex2DCrispEdge, 512, 512);
+            long vram256 = VramEstimator.EstimateModeRuntimeTextureBytes(TexZeroMode.Tex2DCrispEdge, 256, 256);
+            long vramZero = VramEstimator.EstimateModeRuntimeTextureBytes(TexZeroMode.YCoCgResidual1024, 512, 512);
+            Assert.True(vram512 > vram256 && vram256 > 0);
+            Assert.Equal(0L, vramZero);
+        }
     }
 }

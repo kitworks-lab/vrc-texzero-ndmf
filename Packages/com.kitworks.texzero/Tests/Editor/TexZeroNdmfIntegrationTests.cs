@@ -1972,6 +1972,313 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
+        [Test]
+        public void Phase11_Tex2DCrispEdge_AllSixFixedShaders_ZeroErrZeroWarn_GpuCrispness_Downscale_AndPreview()
+        {
+            // 1. All 6 fixed lilCustomShader variants must compile with strictly 0 errors & 0 warnings (0 FXC X4121!)
+            foreach (LilToonRenderVariant v in Enum.GetValues(typeof(LilToonRenderVariant)))
+            {
+                Shader fixedShader = TexZeroShaderResolver.FindFixedShader(v);
+                Assert.IsNotNull(fixedShader, $"Fixed shader missing for variant {v}");
+                AssertZeroShaderErrorsAndWarnings(fixedShader);
+            }
+
+            // 2. GPU verification: 256px Plaid & HairStrands rendered at 4x zoom with standard lilToon vs Tex2DCrispEdge v1/v2
+            Shader lilOpaque = Shader.Find("lilToon");
+            Shader tzOpaque = TexZeroShaderResolver.FindFixedShader(LilToonRenderVariant.Opaque);
+            Assert.IsNotNull(lilOpaque);
+            Assert.IsNotNull(tzOpaque);
+
+            RgbaImage origPlaid = ProceduralTextureFactory.CreatePlaidPattern(1024);
+            RgbaImage origGrad = ProceduralTextureFactory.CreateSmoothGradient(1024);
+            Texture2D texOrigPlaid = CreateTexture(origPlaid, "P11_OrigPlaid1024");
+            Texture2D tex256Plaid = CreateTexture(origPlaid.ResizeBilinear(256, 256), "P11_Plaid256");
+            Texture2D tex256Grad = CreateTexture(origGrad.ResizeBilinear(256, 256), "P11_Grad256");
+            texOrigPlaid.filterMode = FilterMode.Bilinear;
+            tex256Plaid.filterMode = FilterMode.Bilinear;
+            tex256Grad.filterMode = FilterMode.Bilinear;
+
+            Mesh quad = CreateUnityQuadMesh(4, "P11CrispQuad");
+
+            var mOrig = new Material(lilOpaque) { name = "P11_RefOrig" };
+            mOrig.SetTexture("_MainTex", texOrigPlaid);
+            mOrig.SetFloat("_AsUnlit", 1f);
+            _createdObjects.Add(mOrig);
+
+            var mStd256 = new Material(lilOpaque) { name = "P11_Std256" };
+            mStd256.SetTexture("_MainTex", tex256Plaid);
+            mStd256.SetFloat("_AsUnlit", 1f);
+            _createdObjects.Add(mStd256);
+
+            var mCrispV1 = new Material(tzOpaque) { name = "P11_Crisp256_V1" };
+            mCrispV1.SetTexture("_MainTex", tex256Plaid);
+            mCrispV1.SetFloat("_AsUnlit", 1f);
+            mCrispV1.SetFloat("_TZ_Mode", TexZeroShaderModeId.Tex2DCrispEdge);
+            mCrispV1.SetFloat("_TZ_CrispVersion", (float)TexZeroCrispBoundaryVersion.V1_AxisDiag);
+            mCrispV1.SetFloat("_TZ_CrispEdgeStrength", 0.90f);
+            mCrispV1.SetFloat("_TZ_CrispEdgeThreshold", 0.12f);
+            _createdObjects.Add(mCrispV1);
+
+            var mCrispV2 = new Material(tzOpaque) { name = "P11_Crisp256_V2" };
+            mCrispV2.SetTexture("_MainTex", tex256Plaid);
+            mCrispV2.SetFloat("_AsUnlit", 1f);
+            mCrispV2.SetFloat("_TZ_Mode", TexZeroShaderModeId.Tex2DCrispEdge);
+            mCrispV2.SetFloat("_TZ_CrispVersion", (float)TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
+            mCrispV2.SetFloat("_TZ_CrispEdgeStrength", 0.90f);
+            mCrispV2.SetFloat("_TZ_CrispEdgeThreshold", 0.12f);
+            mCrispV2.SetFloat("_TZ_RcasStrength", 0.35f);
+            mCrispV2.SetFloat("_TZ_MicroNormalStrength", 0.30f);
+            _createdObjects.Add(mCrispV2);
+
+            Vector2 zoomCenter = new Vector2(0.05f, 0.05f);
+            RgbaImage imgOrigZ = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, mOrig, 256, zoomCenter, 0.125f);
+            RgbaImage imgStdZ = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, mStd256, 256, zoomCenter, 0.125f);
+            RgbaImage imgV1Z = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, mCrispV1, 256, zoomCenter, 0.125f);
+            RgbaImage imgV2Z = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, mCrispV2, 256, zoomCenter, 0.125f);
+
+            SharpnessMetrics shStd = ImageMetrics.ComputeSharpness(imgOrigZ, imgStdZ);
+            SharpnessMetrics shV1 = ImageMetrics.ComputeSharpness(imgOrigZ, imgV1Z);
+            SharpnessMetrics shV2 = ImageMetrics.ComputeSharpness(imgOrigZ, imgV2Z);
+            Debug.Log($"[Phase11 Tex2DCrispEdge 256px 4xZoom] SharpnessRatio: Std={shStd.SharpnessRatio:F3} | CrispV1={shV1.SharpnessRatio:F3} | CrispV2={shV2.SharpnessRatio:F3}");
+            Assert.Greater(shV1.SharpnessRatio, shStd.SharpnessRatio + 0.10, "Tex2DCrispEdge v1 must significantly sharpen blurry 256px edges!");
+            Assert.Greater(shV2.SharpnessRatio, shStd.SharpnessRatio + 0.10, "Tex2DCrispEdge v2 must significantly sharpen blurry 256px edges!");
+
+            // Smooth gradient protection check (zero banding/posterization on cheeks/skin!)
+            var mGradStd = new Material(lilOpaque) { name = "P11_GradStd" };
+            mGradStd.SetTexture("_MainTex", tex256Grad);
+            mGradStd.SetFloat("_AsUnlit", 1f);
+            _createdObjects.Add(mGradStd);
+
+            var mGradV2 = new Material(tzOpaque) { name = "P11_GradV2" };
+            mGradV2.SetTexture("_MainTex", tex256Grad);
+            mGradV2.SetFloat("_AsUnlit", 1f);
+            mGradV2.SetFloat("_TZ_Mode", TexZeroShaderModeId.Tex2DCrispEdge);
+            mGradV2.SetFloat("_TZ_CrispVersion", (float)TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
+            mGradV2.SetFloat("_TZ_CrispEdgeStrength", 0.90f);
+            mGradV2.SetFloat("_TZ_CrispEdgeThreshold", 0.12f);
+            _createdObjects.Add(mGradV2);
+
+            RgbaImage gStd = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, mGradStd, 256, Vector2.zero, 0.125f);
+            RgbaImage gV2 = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, mGradV2, 256, Vector2.zero, 0.125f);
+            QualityMetrics gDiff = ImageMetrics.Compute(gStd, gV2);
+            Debug.Log($"[Phase11 Tex2DCrispEdge Smooth Skin Protection] Grad Std vs V2 PSNR={gDiff.PsnrRgbDb:F2} dB, MaxErr={gDiff.MaxAbsError:F4}");
+            Assert.Greater(gDiff.PsnrRgbDb, 42.0, $"Smooth gradient must stay untouched by CrispBoundary v2, got PSNR={gDiff.PsnrRgbDb:F2} dB");
+
+            // 3. End-to-end NDMF build + downscale (1024 -> 512 / 256 / Keep) + zero pre-bake + Live Preview disposal
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Assert.IsNotNull(lilOutline);
+            Material mat512 = CreateLilMaterial(lilOutline, "P11_Mat512", texOrigPlaid);
+            Material mat256 = CreateLilMaterial(lilOpaque, "P11_Mat256", texOrigPlaid);
+
+            var avatar = new GameObject("Phase11Tex2DCrispAvatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer r512 = AddQuadChild(avatar, "Part512", quad, mat512);
+            MeshRenderer r256 = AddQuadChild(avatar, "Part256", quad, mat256);
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.DefaultMainTexMode = TexZeroMode.Tex2DCrispEdge;
+            opt.DefaultTex2DCrispTargetRes = TexZeroTex2DTargetResolution.Max512;
+            opt.EnableCrispColorBoundary = true;
+            opt.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+            opt.CrispEdgeStrength = 0.88f;
+            opt.CrispEdgeThreshold = 0.12f;
+            opt.SuperResMode = TexZeroSuperResMode.RcasOnly;
+            opt.SuperResStrength = 0.35f;
+            opt.MicroNormalStrength = 0.25f;
+            opt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = mat256,
+                MainTexMode = TexZeroMode.Tex2DCrispEdge,
+                OverrideTex2DTargetResolution = true,
+                Tex2DTargetResolution = TexZeroTex2DTargetResolution.Max256
+            });
+
+            // Zero pre-bake required!
+            int bakedCount = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(0, bakedCount, "Tex2DCrispEdge must require 0 pre-baked shaders!");
+
+            // Live NDMF Preview verification + zero texture/material leak check
+            var previewFilter = new TexZeroPreviewFilter();
+            var proxyGo = UnityEngine.Object.Instantiate(avatar);
+            _createdObjects.Add(proxyGo);
+            Renderer[] origRends = avatar.GetComponentsInChildren<Renderer>(true);
+            Renderer[] proxyRends = proxyGo.GetComponentsInChildren<Renderer>(true);
+            var pairs = new List<(Renderer, Renderer)>();
+            for (int i = 0; i < origRends.Length; i++) pairs.Add((origRends[i], proxyRends[i]));
+            var renderGroup = RenderGroup.For(origRends).WithData(opt, ReferenceEquals);
+            Task<IRenderFilterNode> nodeTask = previewFilter.Instantiate(renderGroup, pairs, ComputeContext.NullContext);
+            Assert.IsTrue(nodeTask.IsCompletedSuccessfully);
+            Texture2D prevTex512 = proxyRends[0].sharedMaterial.GetTexture("_MainTex") as Texture2D;
+            Texture2D prevTex256 = proxyRends[1].sharedMaterial.GetTexture("_MainTex") as Texture2D;
+            Assert.IsNotNull(prevTex512);
+            Assert.IsNotNull(prevTex256);
+            Assert.AreEqual(512, prevTex512.width);
+            Assert.AreEqual(256, prevTex256.width);
+            nodeTask.Result.Dispose();
+            Assert.IsTrue(prevTex512 == null && prevTex256 == null, "Preview teardown must dispose temporary downscaled textures!");
+
+            // Full NDMF build verification
+            AvatarProcessor.ProcessAvatar(avatar);
+            Assert.AreEqual("TexZero/lilToonOutline", r512.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToon", r256.sharedMaterial.shader.name);
+            Assert.AreEqual(TexZeroShaderModeId.Tex2DCrispEdge, Mathf.RoundToInt(r512.sharedMaterial.GetFloat("_TZ_Mode")));
+            Assert.AreEqual(1, Mathf.RoundToInt(r512.sharedMaterial.GetFloat("_TZ_CrispVersion")));
+            Assert.AreEqual(0.88f, r512.sharedMaterial.GetFloat("_TZ_CrispEdgeStrength"), 1e-4f);
+            Assert.AreEqual(512, r512.sharedMaterial.GetTexture("_MainTex").width);
+            Assert.AreEqual(256, r256.sharedMaterial.GetTexture("_MainTex").width);
+            Assert.AreEqual(1024, texOrigPlaid.width, "Source Texture2D asset must NEVER be mutated!");
+        }
+
+        [Test]
+        public void Phase11_CrossModeFastPaths_YCoCgResidual_AdaptiveDct_EdgeSplit_GpuParityAndFxcGuard()
+        {
+            RgbaImage plaid = ProceduralTextureFactory.CreatePlaidPattern(512);
+            RgbaImage normImg = CreateNormalImage(128);
+
+            YCoCgResidualResult res = YCoCgResidualEncoder.Encode(plaid, targetBaseRes: 80, maxConstantBytes: 42000, residualSoftShrink: 0.0055f, boundaryContinuityWeight: 0.45f);
+            AdaptiveDctResult adct = AdaptiveDctEncoder.Encode(plaid, maxConstantBytes: 42000);
+            EdgeSplitSmoothBakedResult es = EdgeSplitSmoothEncoder.EncodeBaked(plaid, targetBaseRes: 80, maxConstantBytes: 42000);
+            PackedNormalBc5Result bc5 = SecondarySlotEncoder.EncodeNormalBc5(normImg, targetResolution: 128, maxUint4Budget: 320);
+
+            if (!AssetDatabase.IsValidFolder(TempAssetDir))
+                AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+
+            // 1. AdaptiveDct TileHeaderCache bit-identical GPU parity check (Cache ON vs OFF)
+            GeneratedBlobShaderInfo adctOn = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p11_adct_th_on", Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.AdaptiveDct_1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                DisableTileHeaderCache = false, MainAdaptiveDct = adct
+            });
+            GeneratedBlobShaderInfo adctOff = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p11_adct_th_off", Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.AdaptiveDct_1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                DisableTileHeaderCache = true, MainAdaptiveDct = adct
+            });
+
+            string pAdctOn = TempAssetDir + "/P11AdctOn.shader";
+            string pAdctOff = TempAssetDir + "/P11AdctOff.shader";
+            File.WriteAllText(pAdctOn, adctOn.ShaderSource, new System.Text.UTF8Encoding(false));
+            File.WriteAllText(pAdctOff, adctOff.ShaderSource, new System.Text.UTF8Encoding(false));
+            AssetDatabase.ImportAsset(pAdctOn, ImportAssetOptions.ForceUpdate);
+            AssetDatabase.ImportAsset(pAdctOff, ImportAssetOptions.ForceUpdate);
+
+            Shader sAdctOn = AssetDatabase.LoadAssetAtPath<Shader>(pAdctOn);
+            Shader sAdctOff = AssetDatabase.LoadAssetAtPath<Shader>(pAdctOff);
+            AssertZeroShaderErrorsAndWarnings(sAdctOn);
+            AssertZeroShaderErrorsAndWarnings(sAdctOff);
+
+            var matOn = new Material(sAdctOn) { name = "P11AdctOn" };
+            var matOff = new Material(sAdctOff) { name = "P11AdctOff" };
+            matOn.SetFloat("_AsUnlit", 1f);
+            matOff.SetFloat("_AsUnlit", 1f);
+            _createdObjects.Add(matOn);
+            _createdObjects.Add(matOff);
+
+            Mesh quad = CreateUnityQuadMesh(4, "P11CrossQuad");
+            RgbaImage rOn = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, matOn, 512);
+            RgbaImage rOff = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, matOff, 512);
+            QualityMetrics parity = ImageMetrics.Compute(rOff, rOn);
+            Debug.Log($"[Phase11 AdaptiveDct TileHdrCache Parity] PSNR={parity.PsnrRgbDb:F2} dB, MaxErr={parity.MaxAbsError:F6}");
+            Assert.GreaterOrEqual(parity.PsnrRgbDb, 99.98, $"AdaptiveDct TileHeaderCache must be bit-identical, got {parity.PsnrRgbDb:F2} dB");
+
+            // 2. Worst-case TransparentOutline FXC compile-time & 0-err/0-warn guard for YCoCgRes, AdaptiveDct & EdgeSplitSmoothBaked
+            var cases = new (string name, BakedShaderPayload payload)[]
+            {
+                ("p11_res_uq_v2_trans", new BakedShaderPayload
+                {
+                    CompositeKey = "p11_res_uq_v2_guard", Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.YCoCgResidual1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                    EnableAntiMosaic = true, AntiMosaicStrength = 0.85f,
+                    SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.45f,
+                    MicroNormalStrength = 0.35f,
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.FabricWeave, ProceduralDetailStrength = 0.45f,
+                    ProceduralDetailFastApprox = true,
+                    GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                    EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                    CrispEdgeStrength = 0.85f, CrispEdgeThreshold = 0.12f,
+                    MicroDetailParams = new Float4(1f, 0f, 120f, 0.80f),
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainYCoCgResidual = res, BumpMapBc5 = bc5
+                }),
+                ("p11_adct_uq_v2_trans", new BakedShaderPayload
+                {
+                    CompositeKey = "p11_adct_uq_v2_guard", Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.AdaptiveDct_1024, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                    SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.45f,
+                    MicroNormalStrength = 0.35f,
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.HairStrands, ProceduralDetailStrength = 0.45f,
+                    ProceduralDetailFastApprox = true,
+                    GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                    EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                    CrispEdgeStrength = 0.85f, CrispEdgeThreshold = 0.12f,
+                    MicroDetailParams = new Float4(0f, 1f, 108f, 0.80f),
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainAdaptiveDct = adct, BumpMapBc5 = bc5
+                }),
+                ("p11_es_v2_trans", new BakedShaderPayload
+                {
+                    CompositeKey = "p11_es_v2_guard", Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.EdgeSplitSmoothBaked, BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                    SuperResMode = TexZeroSuperResMode.RcasOnly, SuperResStrength = 0.40f,
+                    MicroNormalStrength = 0.35f,
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.FabricWeave, ProceduralDetailStrength = 0.45f,
+                    ProceduralDetailFastApprox = true,
+                    GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                    EnableCrispColorBoundary = true, CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart,
+                    CrispEdgeStrength = 0.90f, CrispEdgeThreshold = 0.12f,
+                    MicroDetailParams = new Float4(1f, 0f, 120f, 0.80f),
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainEdgeSplitSmooth = es, BumpMapBc5 = bc5
+                })
+            };
+
+            string outDir = Path.Combine(Path.GetTempPath(), "TexZeroP11TransGuard_" + Guid.NewGuid().ToString("N"));
+            bool prevStrip = TexZeroShaderVariantStripper.Enabled;
+            bool prevLow = TexZeroShaderVariantStripper.StripLowPriorityAddVariants;
+            try
+            {
+                Directory.CreateDirectory(outDir);
+                TexZeroShaderVariantStripper.Enabled = true;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = true;
+
+                foreach (var c in cases)
+                {
+                    GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(c.payload);
+                    string shaderPath = $"{TempAssetDir}/{c.name}.shader";
+                    File.WriteAllText(shaderPath, gen.ShaderSource, new System.Text.UTF8Encoding(false));
+                    AssetDatabase.ImportAsset(shaderPath, ImportAssetOptions.ForceUpdate);
+                    Shader sh = AssetDatabase.LoadAssetAtPath<Shader>(shaderPath);
+                    Assert.IsNotNull(sh);
+                    AssertZeroShaderErrorsAndWarnings(sh);
+
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var builds = new[] { new AssetBundleBuild { assetBundleName = c.name, assetNames = new[] { shaderPath } } };
+                    BuildPipeline.BuildAssetBundles(outDir, builds, BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle, BuildTarget.StandaloneWindows64);
+                    sw.Stop();
+
+                    double sec = sw.Elapsed.TotalSeconds;
+                    long abBytes = File.Exists(Path.Combine(outDir, c.name)) ? new FileInfo(Path.Combine(outDir, c.name)).Length : 0L;
+                    Debug.Log($"[Phase11 FXC Guard] {c.name} TransparentOutline AB compiled in {sec:F2}s (AB LZ4={abBytes / 1024.0:F1} KB, Blob={gen.TotalBytes / 1024.0:F1} KB)");
+                    Assert.Less(sec, 90.0, $"Phase 11 {c.name} TransparentOutline compile exceeded 90s ({sec:F1}s)!");
+                }
+            }
+            finally
+            {
+                TexZeroShaderVariantStripper.Enabled = prevStrip;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = prevLow;
+                if (Directory.Exists(outDir)) { try { Directory.Delete(outDir, true); } catch { } }
+            }
+        }
+
         private static RgbaImage CreateNormalImage(int size)
         {
             var img = new RgbaImage(size, size);
