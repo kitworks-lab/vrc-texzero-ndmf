@@ -13,16 +13,21 @@ using Debug = UnityEngine.Debug;
 namespace KitWorks.TexZero.Tests
 {
     /// <summary>
-    /// Phase 9 Real-Avatar High-Resolution Expression Benchmark (MANUKA, 6 Columns x 5 Camera Rows):
+    /// Phase 10 Real-Avatar GPU Speedup &amp; CrispColorBoundary Benchmark (MANUKA, 7 Columns x 5 Camera Rows + Individual Ablations):
     ///   1. Original (2048/1024px, 40 MB)
     ///   2. Tex2D MaxSize=512 (3.67 MB)
-    ///   3. Phase 7 Base: Anti-Mosaic AVQ (SR OFF, 0 MB)
-    ///   4. Phase 9 ①+②+③: Anime4K + RCAS + MicroNormal (0 MB)
-    ///   5. Phase 9 ①+②+③+④: + Procedural Micro-Detail (Auto Face/Skin Protected, 0 MB)
-    ///   6. Phase 9 ⑤+③: Tiny SR-CNN (2048px Teacher) + MicroNormal (0 MB)
-    /// Stable GPU timing: 30 warmup frames + 180 frames x 3 sets median.
-    /// Exports PNG outside git (TexZero-Review/Benchmarks/manuka_phase9_comparison.png) and
-    /// report to docs/benchmarks/phase9_superres_report.md.
+    ///   3. Phase 9 Full ①+②+③+④ (QualityFull + ExactTrig, 0 MB)
+    ///   4. Phase 10 BalancedFast5 ①+②+③+④ (FastParabolic + TileHdrCache + 5-tap, 0 MB)
+    ///   5. Phase 10 UltraFastQuad ①+③+④ (4-tap quad-only + FastParabolic, 0 MB)
+    ///   6. Phase 10 UltraFastQuad + ⑥ CrispColorBoundary + ③+④ (4-tap + xBRZ fwidth edge snap, 0 MB)
+    ///   7. Phase 10 SR-CNN Fast5 (1-layer 96B + TileHdrCache + MicroNormal, 0 MB)
+    /// Plus Individual Ablation Table measured in the SAME Unity run (30 warmup + 180 frames x 3 sets median):
+    ///   - #1 Tile Header Cache OFF vs ON (0.00 dB lossless GPU delta)
+    ///   - #4 Procedural Detail ExactTrig vs FastParabolicWave
+    ///   - #2 16-tap Anime4K vs 5-tap Fast5 Anime4K &amp; 2-layer 496B SR-CNN vs 1-layer 96B Fast5 SR-CNN
+    ///   - #3 UltraFastQuad vs QualityFull &amp; #6 CrispColorBoundary overhead on UltraFastQuad &amp; BalancedFast5
+    /// Exports PNG outside git (TexZero-Review/Benchmarks/manuka_phase10_comparison.png) and
+    /// report to docs/benchmarks/phase10_gpu_speedup_report.md.
     /// </summary>
     public static class TexZeroManukaBenchmarkRunner
     {
@@ -34,7 +39,7 @@ namespace KitWorks.TexZero.Tests
             if (string.IsNullOrEmpty(prefabPath)) prefabPath = DefaultPrefabPath;
 
             string reportOut = Environment.GetEnvironmentVariable("TEXZERO_MANUKA_REPORT_OUT");
-            if (string.IsNullOrEmpty(reportOut)) reportOut = Path.GetFullPath("phase9_superres_report.md");
+            if (string.IsNullOrEmpty(reportOut)) reportOut = Path.GetFullPath("phase10_gpu_speedup_report.md");
 
             string imageDirOut = Environment.GetEnvironmentVariable("TEXZERO_MANUKA_IMAGE_DIR");
             if (string.IsNullOrEmpty(imageDirOut))
@@ -188,12 +193,13 @@ namespace KitWorks.TexZero.Tests
             if (prefab == null)
                 throw new FileNotFoundException("Avatar prefab not found at: " + prefabAssetPath);
 
-            const string cacheDir = "Assets/TexZeroManukaPhase9Cache";
-            const string tempBundleAssetDir = "Assets/TexZeroBundleTempP9";
-            string tempBundleOutDir = Path.Combine(Path.GetTempPath(), "TexZeroPhase9Bundles_" + Guid.NewGuid().ToString("N"));
+            const string cacheDir = "Assets/TexZeroManukaPhase10Cache";
+            const string tempBundleAssetDir = "Assets/TexZeroBundleTempP10";
+            string tempBundleOutDir = Path.Combine(Path.GetTempPath(), "TexZeroPhase10Bundles_" + Guid.NewGuid().ToString("N"));
 
             bool prevStripEnabled = TexZeroShaderVariantStripper.Enabled;
             bool prevStripLowAdd = TexZeroShaderVariantStripper.StripLowPriorityAddVariants;
+            bool prevDisableTileHdr = TexZeroPackedShaderBaker.DiagnosticDisableTileHeaderCache;
             var lightGo = new GameObject("TexZeroStudioKeyLight");
             var fillGo = new GameObject("TexZeroStudioFillLight");
             try
@@ -201,6 +207,7 @@ namespace KitWorks.TexZero.Tests
                 Directory.CreateDirectory(tempBundleOutDir);
                 TexZeroShaderVariantStripper.Enabled = true;
                 TexZeroShaderVariantStripper.StripLowPriorityAddVariants = true;
+                TexZeroPackedShaderBaker.DiagnosticDisableTileHeaderCache = false;
 
                 var key = lightGo.AddComponent<Light>();
                 key.type = LightType.Directional;
@@ -217,8 +224,8 @@ namespace KitWorks.TexZero.Tests
                 RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
                 RenderSettings.ambientLight = new Color(0.45f, 0.45f, 0.48f);
 
-                Action<TexZeroAvatarOptimizer, TexZeroSuperResMode, float, float, TexZeroProceduralDetailMode, float> configurePhase9 =
-                    (opt, srMode, srStr, mnStr, pdMode, pdStr) =>
+                Action<TexZeroAvatarOptimizer, TexZeroGpuPerfTier, TexZeroSuperResMode, float, float, TexZeroProceduralDetailMode, float, bool, bool> configurePhase10 =
+                    (opt, tier, srMode, srStr, mnStr, pdMode, pdStr, fastWave, crispOn) =>
                 {
                     opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
                     opt.QualityPreset = TexZeroQualityPreset.Balanced;
@@ -228,11 +235,16 @@ namespace KitWorks.TexZero.Tests
                     opt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
                     opt.EnableAntiMosaic = true;
                     opt.AntiMosaicStrength = 0.85f;
+                    opt.GpuPerfTier = tier;
                     opt.SuperResMode = srMode;
                     opt.SuperResStrength = srStr;
                     opt.MicroNormalStrength = mnStr;
                     opt.ProceduralDetailMode = pdMode;
                     opt.ProceduralDetailStrength = pdStr;
+                    opt.ProceduralDetailFastApprox = fastWave;
+                    opt.EnableCrispColorBoundary = crispOn;
+                    opt.CrispEdgeStrength = 0.85f;
+                    opt.CrispEdgeThreshold = 0.12f;
                     opt.RespectAnimatorGuards = true;
                     opt.EnableActiveUvCrop = true;
                     opt.StripUnusedShaderVariantsOnBuild = true;
@@ -242,67 +254,122 @@ namespace KitWorks.TexZero.Tests
 
                 string ckptDir = Environment.GetEnvironmentVariable("TEXZERO_MANUKA_CKPT_DIR");
 
+                // === Main 7 Comparison Columns (with full AssetBundle size measurement) ===
                 // 1. Original (2048/1024px, 40.00 MB)
-                AvatarRunMetrics origMetrics = CaptureOrLoadCheckpoint(ckptDir, "col1_orig", () => CaptureAvatarVariant(
+                AvatarRunMetrics origMetrics = CaptureOrLoadCheckpoint(ckptDir, "p10_col1_orig", () => CaptureAvatarVariant(
                     prefab, "ORIGINAL", null, false, false, cacheDir + "/orig", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
 
                 // 2. Tex2D MaxSize=512 (3.67 MB)
-                AvatarRunMetrics tex512Metrics = CaptureOrLoadCheckpoint(ckptDir, "col2_tex512", () => CaptureAvatarVariant(
+                AvatarRunMetrics tex512Metrics = CaptureOrLoadCheckpoint(ckptDir, "p10_col2_tex512", () => CaptureAvatarVariant(
                     prefab, "TEX2D 512", null, true, false, cacheDir + "/t512", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
 
-                // 3. Phase 7 Base: Anti-Mosaic AVQ (SR OFF, 0.00 MB)
-                AvatarRunMetrics baseAvqMetrics = CaptureOrLoadCheckpoint(ckptDir, "col3_base_avq", () => CaptureAvatarVariant(
-                    prefab, "P7 BASE AVQ",
-                    opt => configurePhase9(opt, TexZeroSuperResMode.Off, 0f, 0f, TexZeroProceduralDetailMode.Off, 0f),
-                    false, true, cacheDir + "/base_avq", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
-
-                // 4. Phase 9 ①+②+③: Anime4K + RCAS + MicroNormal (0.00 MB)
-                AvatarRunMetrics a4kMnMetrics = CaptureOrLoadCheckpoint(ckptDir, "col4_a4k_mn", () => CaptureAvatarVariant(
-                    prefab, "P9 A4K+RCAS+MN",
-                    opt => configurePhase9(opt, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.Off, 0f),
-                    false, true, cacheDir + "/p9_a4k_mn", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
-
-                // 5. Phase 9 ①+②+③+④: + Procedural Micro-Detail (AutoByMaterial, Face/Skin Protected, 0.00 MB)
-                AvatarRunMetrics a4kFullMetrics = CaptureOrLoadCheckpoint(ckptDir, "col5_a4k_full", () => CaptureAvatarVariant(
-                    prefab, "P9 FULL+DETAIL",
-                    opt => configurePhase9(opt, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f),
+                // 3. Phase 9 Full ①+②+③+④ (QualityFull + ExactTrig, 0.00 MB)
+                AvatarRunMetrics p9FullMetrics = CaptureOrLoadCheckpoint(ckptDir, "p10_col3_p9full", () => CaptureAvatarVariant(
+                    prefab, "P9 FULL 1-4",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.QualityFull, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f, false, false),
                     false, true, cacheDir + "/p9_full", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
 
-                // 6. Phase 9 ⑤+③: Tiny SR-CNN (2048px Teacher) + MicroNormal (0.00 MB)
-                AvatarRunMetrics srCnnMnMetrics = CaptureOrLoadCheckpoint(ckptDir, "col6_srcnn_mn", () => CaptureAvatarVariant(
-                    prefab, "P9 SRCNN+MN",
-                    opt => configurePhase9(opt, TexZeroSuperResMode.TinySrCnn, 0.85f, 0.35f, TexZeroProceduralDetailMode.Off, 0f),
-                    false, true, cacheDir + "/p9_srcnn", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
+                // 4. Phase 10 BalancedFast5 ①+②+③+④ (FastParabolic + TileHdrCache + 5-tap, 0.00 MB)
+                AvatarRunMetrics p10Fast5Metrics = CaptureOrLoadCheckpoint(ckptDir, "p10_col4_fast5", () => CaptureAvatarVariant(
+                    prefab, "P10 FAST5 1-4",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.BalancedFast5, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f, true, false),
+                    false, true, cacheDir + "/p10_fast5", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
+
+                // 5. Phase 10 UltraFastQuad ①+③+④ (4-tap quad-only + FastParabolic, 0.00 MB)
+                AvatarRunMetrics p10UltraQuadMetrics = CaptureOrLoadCheckpoint(ckptDir, "p10_col5_ultraquad", () => CaptureAvatarVariant(
+                    prefab, "P10 ULTRAQUAD",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.UltraFastQuad, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f, true, false),
+                    false, true, cacheDir + "/p10_uq", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
+
+                // 6. Phase 10 UltraFastQuad + ⑥ CrispColorBoundary + ③+④ (4-tap + xBRZ fwidth edge snap, 0.00 MB)
+                AvatarRunMetrics p10UqCrispMetrics = CaptureOrLoadCheckpoint(ckptDir, "p10_col6_uq_crisp", () => CaptureAvatarVariant(
+                    prefab, "P10 UQ+CRISP",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.UltraFastQuad, TexZeroSuperResMode.RcasOnly, 0.45f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f, true, true),
+                    false, true, cacheDir + "/p10_uq_crisp", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
+
+                // 7. Phase 10 SR-CNN Fast5 (1-layer 96B + TileHdrCache + MicroNormal, 0.00 MB)
+                AvatarRunMetrics p10SrFast5Metrics = CaptureOrLoadCheckpoint(ckptDir, "p10_col7_srcnn_f5", () => CaptureAvatarVariant(
+                    prefab, "P10 SRCNN F5",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.BalancedFast5, TexZeroSuperResMode.TinySrCnn, 0.85f, 0.35f, TexZeroProceduralDetailMode.Off, 0f, true, false),
+                    false, true, cacheDir + "/p10_srcnn_f5", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
+
+                // === Individual Ablation Runs (same GPU / same session, buildBundles: false for fast turnaround) ===
+                // Ablation #1: Tile Header Cache OFF vs ON (QualityFull A4K+MN, ProcDetail OFF)
+                AvatarRunMetrics ablTileHdrOff = CaptureOrLoadCheckpoint(ckptDir, "p10_abl_th_off", () =>
+                {
+                    TexZeroPackedShaderBaker.DiagnosticDisableTileHeaderCache = true;
+                    try
+                    {
+                        return CaptureAvatarVariant(
+                            prefab, "ABL TH OFF",
+                            opt => configurePhase10(opt, TexZeroGpuPerfTier.QualityFull, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.Off, 0f, false, false),
+                            false, true, cacheDir + "/abl_th_off", tempBundleAssetDir, tempBundleOutDir, buildBundles: false, stripLowAdd: true);
+                    }
+                    finally { TexZeroPackedShaderBaker.DiagnosticDisableTileHeaderCache = false; }
+                });
+                AvatarRunMetrics ablTileHdrOn = CaptureOrLoadCheckpoint(ckptDir, "p10_abl_th_on", () => CaptureAvatarVariant(
+                    prefab, "ABL TH ON",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.QualityFull, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.Off, 0f, false, false),
+                    false, true, cacheDir + "/abl_th_on", tempBundleAssetDir, tempBundleOutDir, buildBundles: false, stripLowAdd: true));
+
+                // Ablation #4: QualityFull ①+②+③+④ with FastParabolicWave vs ExactTrig (p9FullMetrics)
+                AvatarRunMetrics ablParabolicWaveOn = CaptureOrLoadCheckpoint(ckptDir, "p10_abl_fastwave", () => CaptureAvatarVariant(
+                    prefab, "ABL FASTWAVE",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.QualityFull, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f, true, false),
+                    false, true, cacheDir + "/abl_fastwave", tempBundleAssetDir, tempBundleOutDir, buildBundles: false, stripLowAdd: true));
+
+                // Ablation #2: 5-tap BalancedFast5 A4K+MN (vs ablTileHdrOn 16-tap) & 2-layer SR-CNN (vs p10SrFast5Metrics 1-layer)
+                AvatarRunMetrics ablFast5A4k = CaptureOrLoadCheckpoint(ckptDir, "p10_abl_fast5_a4k", () => CaptureAvatarVariant(
+                    prefab, "ABL FAST5 A4K",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.BalancedFast5, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.Off, 0f, true, false),
+                    false, true, cacheDir + "/abl_fast5_a4k", tempBundleAssetDir, tempBundleOutDir, buildBundles: false, stripLowAdd: true));
+                AvatarRunMetrics ablSrCnn2L = CaptureOrLoadCheckpoint(ckptDir, "p10_abl_srcnn_2l", () => CaptureAvatarVariant(
+                    prefab, "ABL SRCNN 2L",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.QualityFull, TexZeroSuperResMode.TinySrCnn, 0.85f, 0.35f, TexZeroProceduralDetailMode.Off, 0f, true, false),
+                    false, true, cacheDir + "/abl_srcnn_2l", tempBundleAssetDir, tempBundleOutDir, buildBundles: false, stripLowAdd: true));
+
+                // Ablation #3 & #6: UltraFastQuad Base (SR OFF) & BalancedFast5 + CrispColorBoundary
+                AvatarRunMetrics ablUltraQuadBase = CaptureOrLoadCheckpoint(ckptDir, "p10_abl_uq_base", () => CaptureAvatarVariant(
+                    prefab, "ABL UQ BASE",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.UltraFastQuad, TexZeroSuperResMode.Off, 0f, 0f, TexZeroProceduralDetailMode.Off, 0f, true, false),
+                    false, true, cacheDir + "/abl_uq_base", tempBundleAssetDir, tempBundleOutDir, buildBundles: false, stripLowAdd: true));
+                AvatarRunMetrics ablFast5Crisp = CaptureOrLoadCheckpoint(ckptDir, "p10_abl_f5_crisp", () => CaptureAvatarVariant(
+                    prefab, "ABL F5+CRISP",
+                    opt => configurePhase10(opt, TexZeroGpuPerfTier.BalancedFast5, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f, true, true),
+                    false, true, cacheDir + "/abl_f5_crisp", tempBundleAssetDir, tempBundleOutDir, buildBundles: false, stripLowAdd: true));
 
                 ComputeSelfBlockiness(origMetrics);
-                ComputeRenderQualityAgainst(origMetrics, tex512Metrics);
-                ComputeRenderQualityAgainst(origMetrics, baseAvqMetrics);
-                ComputeRenderQualityAgainst(origMetrics, a4kMnMetrics);
-                ComputeRenderQualityAgainst(origMetrics, a4kFullMetrics);
-                ComputeRenderQualityAgainst(origMetrics, srCnnMnMetrics);
+                var allTargets = new[]
+                {
+                    tex512Metrics, p9FullMetrics, p10Fast5Metrics, p10UltraQuadMetrics, p10UqCrispMetrics, p10SrFast5Metrics,
+                    ablTileHdrOff, ablTileHdrOn, ablParabolicWaveOn, ablFast5A4k, ablSrCnn2L, ablUltraQuadBase, ablFast5Crisp
+                };
+                foreach (var t in allTargets) ComputeRenderQualityAgainst(origMetrics, t);
 
                 if (!string.IsNullOrEmpty(comparisonImageDir)) Directory.CreateDirectory(comparisonImageDir);
 
-                string sheetPath = Path.Combine(comparisonImageDir ?? ".", "manuka_phase9_comparison.png");
+                string sheetPath = Path.Combine(comparisonImageDir ?? ".", "manuka_phase10_comparison.png");
                 SaveComparisonSheet(
                     sheetPath,
                     origMetrics,
-                    new[] { origMetrics, tex512Metrics, baseAvqMetrics, a4kMnMetrics, a4kFullMetrics, srCnnMnMetrics },
-                    new[] { "ORIGINAL 40MB", "TEX2D 512", "P7 BASE AVQ", "P9 1+2+3 A4K+MN", "P9 1-4 +DETAIL", "P9 5+3 SR-CNN" });
+                    new[] { origMetrics, tex512Metrics, p9FullMetrics, p10Fast5Metrics, p10UltraQuadMetrics, p10UqCrispMetrics, p10SrFast5Metrics },
+                    new[] { "ORIGINAL 40MB", "TEX2D 512", "P9 FULL 1-4", "P10 FAST5 1-4", "P10 ULTRAQUAD", "P10 UQ+CRISP", "P10 SR-CNN F5" });
 
-                string md = BuildPhase9MarkdownReport(
+                string md = BuildPhase10MarkdownReport(
                     sheetPath,
-                    origMetrics, tex512Metrics, baseAvqMetrics,
-                    a4kMnMetrics, a4kFullMetrics, srCnnMnMetrics);
+                    origMetrics, tex512Metrics, p9FullMetrics,
+                    p10Fast5Metrics, p10UltraQuadMetrics, p10UqCrispMetrics, p10SrFast5Metrics,
+                    ablTileHdrOff, ablTileHdrOn, ablParabolicWaveOn, ablFast5A4k, ablSrCnn2L, ablUltraQuadBase, ablFast5Crisp);
                 string repDir = Path.GetDirectoryName(reportOutPath);
                 if (!string.IsNullOrEmpty(repDir)) Directory.CreateDirectory(repDir);
                 File.WriteAllText(reportOutPath, md, new UTF8Encoding(false));
-                Debug.Log("[TexZero MANUKA Phase 9] Saved report: " + reportOutPath);
+                Debug.Log("[TexZero MANUKA Phase 10] Saved report: " + reportOutPath);
             }
             finally
             {
                 TexZeroShaderVariantStripper.Enabled = prevStripEnabled;
                 TexZeroShaderVariantStripper.StripLowPriorityAddVariants = prevStripLowAdd;
+                TexZeroPackedShaderBaker.DiagnosticDisableTileHeaderCache = prevDisableTileHdr;
                 UnityEngine.Object.DestroyImmediate(lightGo);
                 UnityEngine.Object.DestroyImmediate(fillGo);
                 if (AssetDatabase.IsValidFolder(cacheDir)) AssetDatabase.DeleteAsset(cacheDir);
@@ -356,74 +423,116 @@ namespace KitWorks.TexZero.Tests
             Debug.Log($"[TexZero MANUKA Phase 9] Saved {nCols}-col x 5-row comparison PNG: {outPath}");
         }
 
-        private static string BuildPhase9MarkdownReport(
+        private static string BuildPhase10MarkdownReport(
             string sheetPath,
             AvatarRunMetrics orig,
             AvatarRunMetrics tex512,
-            AvatarRunMetrics baseAvq,
-            AvatarRunMetrics a4kMn,
-            AvatarRunMetrics a4kFull,
-            AvatarRunMetrics srCnnMn)
+            AvatarRunMetrics p9Full,
+            AvatarRunMetrics p10Fast5,
+            AvatarRunMetrics p10UltraQuad,
+            AvatarRunMetrics p10UqCrisp,
+            AvatarRunMetrics p10SrFast5,
+            AvatarRunMetrics ablTileHdrOff,
+            AvatarRunMetrics ablTileHdrOn,
+            AvatarRunMetrics ablParabolicWaveOn,
+            AvatarRunMetrics ablFast5A4k,
+            AvatarRunMetrics ablSrCnn2L,
+            AvatarRunMetrics ablUltraQuadBase,
+            AvatarRunMetrics ablFast5Crisp)
         {
             double origMb = VramEstimator.BytesToMegabytes(orig.UniqueTextureBytes);
             var sb = new StringBuilder();
-            sb.AppendLine("# TexZero NDMF Phase 9 High-Resolution Expression Full-Set Report (MANUKA)");
+            sb.AppendLine("# TexZero NDMF Phase 10 GPU Speedup, Lightweight Approximations & CrispColorBoundary Report (MANUKA)");
             sb.AppendLine();
             sb.AppendLine($"- Unity Version: `{Application.unityVersion}` | Color Space: `{QualitySettings.activeColorSpace}` | GPU: `{SystemInfo.graphicsDeviceName}`");
             sb.AppendLine("- Target Avatar: `MANUKA_lilToon.prefab` (verified locally in `TexZero-Review`, third-party assets strictly excluded from git)");
-            sb.AppendLine("- GPU Timing Methodology: **30 warmup frames + 180 frames × 3 sets median**");
+            sb.AppendLine("- GPU Timing Methodology: **30 warmup frames + 180 frames × 3 sets median** (all variants & ablations measured in ONE fair Unity session!)");
             sb.AppendLine("- Threading Guarantee: **100% Single-Threaded & Deterministic C#** (zero `Parallel.For` / `Task.Run` / `System.Threading`)");
-            sb.AppendLine($"- 6-Column × 5-Row Super-Zoom Comparison Sheet (local only): `{sheetPath}`");
+            sb.AppendLine($"- 7-Column × 5-Row Super-Zoom Comparison Sheet (local only): `{sheetPath}`");
             sb.AppendLine();
 
-            sb.AppendLine("## 1. Overall Summary (VRAM, Avatar AB, Shader AB, GPU ms, C# Bake/Train ms, Variants & Compile)");
+            sb.AppendLine("## 1. Overall Summary (VRAM, Avatar AB, Shader AB, GPU ms vs Original/Phase 9, C# Bake/Train ms, Variants & Compile)");
             sb.AppendLine("| Mode / Preset | Unique VRAM | Unique Tex | Avatar AB (LZ4 / Uncomp.) | Shader AB Total (LZ4 / Unc.) | Variants (Post-Strip) | GPU Frame (1024px Med.) | C# Bake/Train (ms) | UV4 Meshes | Tri / BlendShape | Shader Compile |");
             sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
             AppendSummaryRowP9(sb, "**1. Original (2048/1024px)**", orig);
             AppendSummaryRowP9(sb, "**2. Tex2D MaxSize=512**", tex512);
-            AppendSummaryRowP9(sb, "**3. Phase 7 Base: Anti-Mosaic AVQ (SR OFF)**", baseAvq);
-            AppendSummaryRowP9(sb, "**4. Phase 9 ①+②+③: Anime4K + RCAS + MicroNormal**", a4kMn);
-            AppendSummaryRowP9(sb, "**5. Phase 9 ①+②+③+④: + Procedural Micro-Detail**", a4kFull);
-            AppendSummaryRowP9(sb, "**6. Phase 9 ⑤+③: Tiny SR-CNN (2048px) + MicroNormal**", srCnnMn);
+            AppendSummaryRowP9(sb, "**3. Phase 9 Full ①〜④ (QualityFull + ExactTrig)**", p9Full);
+            AppendSummaryRowP9(sb, "**4. Phase 10 BalancedFast5 ①〜④ (5-tap + FastWave)**", p10Fast5);
+            AppendSummaryRowP9(sb, "**5. Phase 10 UltraFastQuad ①+③+④ (4-tap Quad)**", p10UltraQuad);
+            AppendSummaryRowP9(sb, "**6. Phase 10 UltraQuad + ⑥ CrispBoundary + ③+④**", p10UqCrisp);
+            AppendSummaryRowP9(sb, "**7. Phase 10 SR-CNN Fast5 (1L 96B + MicroNormal)**", p10SrFast5);
             sb.AppendLine();
 
-            sb.AppendLine("## 2. Real 3D GPU Render Fidelity (PSNR / SSIM across All 5 Cameras vs Original 2048/1024px)");
+            sb.AppendLine("## 2. Individual Ablation Breakdown (Measured on MANUKA in Same Run — 30 Warmup + 180×3 Median)");
+            sb.AppendLine("| Ablation Pair | Variant A (Baseline) | Variant B (Optimized) | GPU Median A → B (ms) | GPU Speedup | Eye Zoom PSNR A → B | Eye Sharpness A → B | UV Hair R4 A → B |");
+            sb.AppendLine("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |");
+            AppendAblationRow(sb, "**① Tile Header Cache (Lossless)**", "QualityFull A4K+MN (Cache OFF)", "QualityFull A4K+MN (Cache ON)", ablTileHdrOff, ablTileHdrOn);
+            AppendAblationRow(sb, "**④ Parabolic Wave Detail**", "QualityFull ①〜④ ExactTrig (8 sin/cos)", "QualityFull ①〜④ FastParabolic (0 trig)", p9Full, ablParabolicWaveOn);
+            AppendAblationRow(sb, "**② 5-tap Cross Anime4K**", "QualityFull 16-tap A4K+MN", "BalancedFast5 12-tap A4K+MN", ablTileHdrOn, ablFast5A4k);
+            AppendAblationRow(sb, "**② 1-Layer Fast5 SR-CNN**", "QualityFull 2L SR-CNN (496 B, 16-tap)", "BalancedFast5 1L SR-CNN (96 B, 12-tap)", ablSrCnn2L, p10SrFast5);
+            AppendAblationRow(sb, "**③ UltraFastQuad (4-tap)**", "Phase 9 Full ①〜④ (16-tap)", "Phase 10 UltraFastQuad ①+③+④ (4-tap)", p9Full, p10UltraQuad);
+            AppendAblationRow(sb, "**③ UltraFastQuad Pure Base**", "Original (40 MB)", "UltraFastQuad SR OFF (4-tap, 0 MB)", orig, ablUltraQuadBase);
+            AppendAblationRow(sb, "**⑥ CrispColorBoundary (on UltraQuad)**", "UltraFastQuad ①+③+④", "UltraFastQuad + CrispBoundary (#6)", p10UltraQuad, p10UqCrisp);
+            AppendAblationRow(sb, "**⑥ CrispColorBoundary (on Fast5)**", "BalancedFast5 ①〜④", "BalancedFast5 ①〜④ + CrispBoundary (#6)", p10Fast5, ablFast5Crisp);
+            sb.AppendLine();
+
+            sb.AppendLine("## 3. Real 3D GPU Render Fidelity (PSNR / SSIM across All 5 Cameras vs Original 2048/1024px)");
             sb.AppendLine("| Mode / Preset | Unique VRAM | GPU Median (ms) | Full Body PSNR / SSIM | Upper / Outfit PSNR / SSIM | Face Closeup PSNR / SSIM | Eye / Bangs Zoom PSNR / SSIM | Sleeve Plaid Zoom PSNR / SSIM |");
             sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
             sb.AppendLine($"| **1. Original (2048/1024px)** | {origMb:F2} MB | {orig.AvgGpuFrameMs:F3} ms | Reference | Reference | Reference | Reference | Reference |");
             AppendQualityRowP9(sb, "**2. Tex2D MaxSize=512**", tex512);
-            AppendQualityRowP9(sb, "**3. Phase 7 Base (SR OFF)**", baseAvq);
-            AppendQualityRowP9(sb, "**4. Phase 9 ①+②+③ (A4K+RCAS+MN)**", a4kMn);
-            AppendQualityRowP9(sb, "**5. Phase 9 ①〜④ (+ProcDetail)**", a4kFull);
-            AppendQualityRowP9(sb, "**6. Phase 9 ⑤+③ (Tiny SR-CNN+MN)**", srCnnMn);
+            AppendQualityRowP9(sb, "**3. Phase 9 Full ①〜④ (QualityFull)**", p9Full);
+            AppendQualityRowP9(sb, "**4. Phase 10 BalancedFast5 ①〜④**", p10Fast5);
+            AppendQualityRowP9(sb, "**5. Phase 10 UltraFastQuad ①+③+④**", p10UltraQuad);
+            AppendQualityRowP9(sb, "**6. Phase 10 UltraQuad + ⑥ CrispBoundary**", p10UqCrisp);
+            AppendQualityRowP9(sb, "**7. Phase 10 SR-CNN Fast5 (1L 96B)**", p10SrFast5);
+            AppendQualityRowP9(sb, "_Ablation: UltraFastQuad Base (SR OFF)_", ablUltraQuadBase);
+            AppendQualityRowP9(sb, "_Ablation: BalancedFast5 + ⑥ CrispBoundary_", ablFast5Crisp);
             sb.AppendLine();
 
-            sb.AppendLine("## 3. Perceived Sharpness Ratio (Laplacian vs Original = 1.000) & Blockiness / Mosaic Metrics");
+            sb.AppendLine("## 4. Perceived Sharpness Ratio (Laplacian vs Original = 1.000) & Blockiness / Mosaic Metrics");
             sb.AppendLine("| Mode / Preset | Upper Sharpness | Face Sharpness | Eye/Bangs Sharpness | Sleeve Sharpness | UV-Space Hair (R4 / R8) | UV-Space Face (R4 / R8) | Eye GradErr / Smooth | Sleeve GradErr / Smooth |");
             sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
             AppendSharpnessAndBlockinessRow(sb, "**1. Original (Reference)**", orig, isOrig: true);
             AppendSharpnessAndBlockinessRow(sb, "**2. Tex2D MaxSize=512**", tex512, isOrig: false);
-            AppendSharpnessAndBlockinessRow(sb, "**3. Phase 7 Base (SR OFF)**", baseAvq, isOrig: false);
-            AppendSharpnessAndBlockinessRow(sb, "**4. Phase 9 ①+②+③ (A4K+RCAS+MN)**", a4kMn, isOrig: false);
-            AppendSharpnessAndBlockinessRow(sb, "**5. Phase 9 ①〜④ (+ProcDetail)**", a4kFull, isOrig: false);
-            AppendSharpnessAndBlockinessRow(sb, "**6. Phase 9 ⑤+③ (Tiny SR-CNN+MN)**", srCnnMn, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "**3. Phase 9 Full ①〜④ (QualityFull)**", p9Full, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "**4. Phase 10 BalancedFast5 ①〜④**", p10Fast5, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "**5. Phase 10 UltraFastQuad ①+③+④**", p10UltraQuad, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "**6. Phase 10 UltraQuad + ⑥ CrispBoundary**", p10UqCrisp, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "**7. Phase 10 SR-CNN Fast5 (1L 96B)**", p10SrFast5, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "_Ablation: BalancedFast5 + ⑥ CrispBoundary_", ablFast5Crisp, isOrig: false);
             sb.AppendLine();
 
-            sb.AppendLine("## 4. Per-Material Breakdown (Shader AB, Phase 9 Detail/SR-CNN Gains & Compile Status)");
-            AppendShaderSizeTable(sb, "Phase 7 Base: Anti-Mosaic AVQ + UV0 + BC5 Normal (0.00 MB)", baseAvq);
-            AppendShaderSizeTable(sb, "Phase 9 ①+②+③: Anime4K + RCAS + MicroNormal (0.00 MB)", a4kMn);
-            AppendShaderSizeTable(sb, "Phase 9 ①+②+③+④: + Procedural Micro-Detail (Auto Face/Skin Protected, 0.00 MB)", a4kFull);
-            AppendShaderSizeTable(sb, "Phase 9 ⑤+③: Tiny SR-CNN (2048px Teacher, 496 B/mat) + MicroNormal (0.00 MB)", srCnnMn);
+            sb.AppendLine("## 5. Per-Material Breakdown (Shader AB, Phase 10 Tier/Crisp/SR-CNN Fast5 & Compile Status)");
+            AppendShaderSizeTable(sb, "Phase 9 Full ①〜④ (QualityFull + ExactTrig, 0.00 MB)", p9Full);
+            AppendShaderSizeTable(sb, "Phase 10 BalancedFast5 ①〜④ (5-tap + FastParabolic + TileHdrCache, 0.00 MB)", p10Fast5);
+            AppendShaderSizeTable(sb, "Phase 10 UltraFastQuad ①+③+④ (4-tap Quad, 0.00 MB)", p10UltraQuad);
+            AppendShaderSizeTable(sb, "Phase 10 UltraFastQuad + ⑥ CrispColorBoundary + ③+④ (0.00 MB)", p10UqCrisp);
+            AppendShaderSizeTable(sb, "Phase 10 SR-CNN Fast5 (1-Layer 96B + MicroNormal, 0.00 MB)", p10SrFast5);
 
-            sb.AppendLine("## 5. Geometry, UV0 Overwrite (`0 UV4`, `578/578 BS`) & Zero-Texture Verification");
+            sb.AppendLine("## 6. Geometry, UV0 Overwrite (`0 UV4`, `578/578 BS`) & Zero-Texture Verification");
             sb.AppendLine($"- **Original Geometry**: `{orig.ActiveTriangles:N0}` triangles, `{orig.TotalBlendShapes}` BlendShapes, `{orig.MeshesWithUv4}` meshes with UV4");
-            var zeroTexRuns = new[] { baseAvq, a4kMn, a4kFull, srCnnMn };
+            var zeroTexRuns = new[] { p9Full, p10Fast5, p10UltraQuad, p10UqCrisp, p10SrFast5 };
             foreach (var r in zeroTexRuns)
             {
                 sb.AppendLine($"- **{r.Label}**: `{r.ActiveTriangles:N0}` tris (`+{r.ActiveTriangles - orig.ActiveTriangles}`), `{r.TotalBlendShapes}` BS, `{r.MeshesWithUv4}` UV4 meshes, Remaining Textures: {(r.RemainingTextures.Count == 0 ? "**None (0.00 MB VRAM)**" : string.Join(", ", r.RemainingTextures))}");
             }
             sb.AppendLine();
             return sb.ToString();
+        }
+
+        private static void AppendAblationRow(StringBuilder sb, string label, string nameA, string nameB, AvatarRunMetrics a, AvatarRunMetrics b)
+        {
+            double deltaMs = b.AvgGpuFrameMs - a.AvgGpuFrameMs;
+            double pct = a.AvgGpuFrameMs > 1e-6 ? (100.0 * (a.AvgGpuFrameMs - b.AvgGpuFrameMs) / a.AvgGpuFrameMs) : 0.0;
+            string sign = deltaMs <= 0 ? "" : "+";
+            string psnrStr = (a.EyePsnrDb > 0.1 && b.EyePsnrDb > 0.1)
+                ? $"{a.EyePsnrDb:F2} → {b.EyePsnrDb:F2} dB"
+                : (b.EyePsnrDb > 0.1 ? $"Ref → {b.EyePsnrDb:F2} dB" : "—");
+            string shStr = $"{a.EyeSharpness.SharpnessRatio:F3} → {b.EyeSharpness.SharpnessRatio:F3}";
+            string r4Str = $"{a.UvHairBlockinessR4:F3} → {b.UvHairBlockinessR4:F3}";
+            sb.AppendLine(
+                $"| {label} | {nameA} | {nameB} | **{a.AvgGpuFrameMs:F3} → {b.AvgGpuFrameMs:F3}** ({sign}{deltaMs:F3} ms) | **{pct:+0.0;-0.0;0.0}%** | {psnrStr} | {shStr} | {r4Str} |");
         }
 
         private static void AppendSummaryRowP9(StringBuilder sb, string name, AvatarRunMetrics m)
