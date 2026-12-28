@@ -136,6 +136,112 @@ namespace KitWorks.TexZero.Core
             return img;
         }
 
+        /// <summary>5. Phase 11: Crisp costume plaid pattern with orthogonal + 45-deg bias tartan stripes and subtle fold shading.</summary>
+        public static RgbaImage CreatePlaidPattern(int size = 256)
+        {
+            var img = new RgbaImage(size, size);
+            for (int y = 0; y < size; y++)
+            {
+                float v = (y + 0.5f) / size;
+                for (int x = 0; x < size; x++)
+                {
+                    float u = (x + 0.5f) / size;
+                    float shade = 0.88f + 0.10f * (float)Math.Sin(u * Math.PI * 4.0) * (float)Math.Cos(v * Math.PI * 3.0);
+
+                    // Upper-right & lower-left: 45-degree rotated bias tartan; other quadrants: classic crisp tartan
+                    bool bias = (u + v > 1.0f && u > 0.35f && v > 0.35f) || (u < 0.45f && v < 0.45f);
+                    float p = bias ? (u + v) * 0.70710678f * 10.0f : u * 10.0f;
+                    float q = bias ? (u - v + 1.0f) * 0.70710678f * 10.0f : v * 10.0f;
+                    float fp = p - (float)Math.Floor(p);
+                    float fq = q - (float)Math.Floor(q);
+
+                    // Base deep crimson-navy cloth
+                    float r = 0.24f, g = 0.22f, b = 0.32f;
+                    bool bandP = fp < 0.28f;
+                    bool bandQ = fq < 0.28f;
+                    if (bandP && bandQ) { r = 0.14f; g = 0.12f; b = 0.18f; }
+                    else if (bandP || bandQ) { r = 0.62f; g = 0.16f; b = 0.22f; }
+
+                    // Thin crisp cream & gold accent overchecks (2-3px wide at 1024px)
+                    bool thinWhiteP = Math.Abs(fp - 0.14f) < 0.028f;
+                    bool thinWhiteQ = Math.Abs(fq - 0.14f) < 0.028f;
+                    bool thinGoldP = Math.Abs(fp - 0.64f) < 0.024f;
+                    bool thinGoldQ = Math.Abs(fq - 0.64f) < 0.024f;
+                    if (thinWhiteP || thinWhiteQ) { r = 0.94f; g = 0.93f; b = 0.88f; }
+                    else if (thinGoldP || thinGoldQ) { r = 0.92f; g = 0.76f; b = 0.28f; }
+
+                    // Crisp dark outline seam separating bias pocket from main fabric
+                    if (Math.Abs((u + v) - 1.0f) < 0.008f && u > 0.35f && v > 0.35f)
+                    {
+                        r = 0.08f; g = 0.07f; b = 0.10f;
+                    }
+
+                    img.SetPixel(x, y, new Float4(Clamp01(r * shade), Clamp01(g * shade), Clamp01(b * shade), 1f));
+                }
+            }
+            return img;
+        }
+
+        /// <summary>6. Phase 11: Oblique anime hair strands (20-35 deg curves) + glossy highlight + smooth skin/cheek blush region.</summary>
+        public static RgbaImage CreateHairStrandsPattern(int size = 256)
+        {
+            var img = new RgbaImage(size, size);
+            for (int y = 0; y < size; y++)
+            {
+                float v = (y + 0.5f) / size;
+                for (int x = 0; x < size; x++)
+                {
+                    float u = (x + 0.5f) / size;
+
+                    // Lower-left region: smooth anime skin with soft radial cheek blush (tests zero banding!)
+                    float skinMask = (u < 0.42f && v < 0.42f) ? 1f : 0f;
+                    float r, g, b;
+                    if (skinMask > 0.5f)
+                    {
+                        float blush = (float)Math.Exp(-((u - 0.22f) * (u - 0.22f) + (v - 0.20f) * (v - 0.20f)) / 0.018f);
+                        r = 0.96f - 0.04f * u + 0.03f * blush;
+                        g = 0.86f - 0.05f * v - 0.13f * blush;
+                        b = 0.80f - 0.04f * u - 0.10f * blush;
+
+                        // Curved dark eyelash arc at top of skin region (tests oblique thin dark lineart!)
+                        float arcY = 0.34f - 0.18f * (u - 0.22f) * (u - 0.22f) - 0.14f * (u - 0.22f);
+                        if (u > 0.07f && u < 0.37f && Math.Abs(v - arcY) < 0.0085f)
+                        {
+                            r = 0.08f; g = 0.07f; b = 0.10f;
+                        }
+                    }
+                    else
+                    {
+                        // Curved oblique hair strands (~24 deg tilt) with crisp dark strand dividers & smooth highlight band
+                        float wave = 0.035f * (float)Math.Sin(v * Math.PI * 3.0);
+                        float coord = u * 18.0f + v * 8.2f + wave * 18.0f;
+                        float f = coord - (float)Math.Floor(coord);
+                        float strandShade = 0.5f + 0.5f * (float)Math.Sin(f * Math.PI * 2.0);
+                        float specBand = (float)Math.Exp(-(v - 0.62f + 0.06f * (float)Math.Sin(u * Math.PI * 4.0)) *
+                                                          (v - 0.62f + 0.06f * (float)Math.Sin(u * Math.PI * 4.0)) / 0.009f);
+
+                        r = 0.56f + 0.14f * strandShade + 0.26f * specBand;
+                        g = 0.46f + 0.12f * strandShade + 0.24f * specBand;
+                        b = 0.40f + 0.10f * strandShade + 0.22f * specBand;
+
+                        // Crisp thin dark hair-part lines along oblique curve
+                        if (f < 0.085f)
+                        {
+                            r *= 0.24f; g *= 0.22f; b *= 0.26f;
+                        }
+                        // Crisp curved hairlock silhouette edge over skin boundary
+                        if ((Math.Abs(u - 0.42f) < 0.007f && v < 0.42f) || (Math.Abs(v - 0.42f) < 0.007f && u < 0.42f))
+                        {
+                            r = 0.11f; g = 0.09f; b = 0.12f;
+                        }
+                    }
+
+                    img.SetPixel(x, y, new Float4(Clamp01(r), Clamp01(g), Clamp01(b), 1f));
+                }
+            }
+            return img;
+        }
+
         public static MeshGeometryData CreateSubdividedQuadMesh(int segments = 16)
         {
             var mesh = new MeshGeometryData();

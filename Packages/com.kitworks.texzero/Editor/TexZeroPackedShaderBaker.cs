@@ -154,6 +154,7 @@ namespace KitWorks.TexZero.Editor
                 GpuPerfTier = plan.GpuPerfTier,
                 ProceduralDetailFastApprox = plan.ProceduralDetailFastApprox,
                 EnableCrispColorBoundary = plan.EnableCrispColorBoundary,
+                CrispBoundaryVersion = plan.CrispBoundaryVersion,
                 CrispEdgeStrength = plan.CrispEdgeStrength,
                 CrispEdgeThreshold = plan.CrispEdgeThreshold,
                 DisableTileHeaderCache = DiagnosticDisableTileHeaderCache,
@@ -466,7 +467,8 @@ namespace KitWorks.TexZero.Editor
                 }
                 if (plan.EnableCrispColorBoundary && plan.CrispEdgeStrength > 0.001f)
                 {
-                    p9Parts.Add($"Crisp(s={plan.CrispEdgeStrength:F2},t={plan.CrispEdgeThreshold:F2})");
+                    string vTag = plan.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V2_DualDiagLineart ? "v2" : "v1";
+                    p9Parts.Add($"Crisp({vTag},s={plan.CrispEdgeStrength:F2},t={plan.CrispEdgeThreshold:F2})");
                 }
                 if (plan.GpuPerfTier != TexZeroGpuPerfTier.QualityFull)
                 {

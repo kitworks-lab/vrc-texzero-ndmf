@@ -365,6 +365,69 @@ namespace KitWorks.TexZero.Editor
             return tex;
         }
 
+        /// <summary>
+        /// Phase 11: Non-destructively creates an aspect-preserving, mipmapped, GPU-compressed downscaled Texture2D
+        /// for zero-bake Tex2DCrispEdge mode (512px / 256px). Never mutates the source Texture2D asset.
+        /// </summary>
+        public static Texture2D CreateDownscaledTexture2D(Texture2D source, int maxDimension, bool compress = true)
+        {
+            if (source == null || maxDimension <= 0) return source;
+            int srcW = source.width;
+            int srcH = source.height;
+            if (srcW <= maxDimension && srcH <= maxDimension) return source;
+
+            float scale = (float)maxDimension / Math.Max(srcW, srcH);
+            int dstW = Math.Max(4, (int)Math.Round(srcW * scale));
+            int dstH = Math.Max(4, (int)Math.Round(srcH * scale));
+            if (compress)
+            {
+                dstW = Math.Max(4, (dstW + 2) & ~3);
+                dstH = Math.Max(4, (dstH + 2) & ~3);
+            }
+
+            RgbaImage img = ReadRgbaImage(source, maxDimension);
+            if (img == null) return source;
+            if (img.Width != dstW || img.Height != dstH)
+                img = img.ResizeBilinear(dstW, dstH);
+
+            var downTex = new Texture2D(dstW, dstH, TextureFormat.RGBA32, mipChain: true, linear: false);
+            downTex.name = source.name + "_TZ" + maxDimension;
+            downTex.filterMode = FilterMode.Bilinear;
+            downTex.wrapMode = source.wrapMode;
+            downTex.anisoLevel = source.anisoLevel;
+
+            int n = dstW * dstH;
+            var cols = new Color[n];
+            float[] src = img.Pixels;
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 4;
+                cols[i] = new Color(src[o], src[o + 1], src[o + 2], src[o + 3]);
+            }
+            downTex.SetPixels(cols);
+            downTex.Apply(updateMipmaps: true, makeNoLongerReadable: false);
+
+            if (compress && (dstW & 3) == 0 && (dstH & 3) == 0)
+            {
+                try
+                {
+                    EditorUtility.CompressTexture(downTex, TextureFormat.BC7, TextureCompressionQuality.Normal);
+                    downTex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+                }
+                catch
+                {
+                    try
+                    {
+                        EditorUtility.CompressTexture(downTex, TextureFormat.DXT5, TextureCompressionQuality.Normal);
+                        downTex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+                    }
+                    catch { }
+                }
+            }
+
+            return downTex;
+        }
+
         public static TextureMemoryFormat InferMemoryFormat(Texture2D texture)
         {
             if (texture == null) return TextureMemoryFormat.BC7_1Bpp;

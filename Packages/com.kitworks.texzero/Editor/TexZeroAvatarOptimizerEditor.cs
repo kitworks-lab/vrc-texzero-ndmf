@@ -13,6 +13,7 @@ namespace KitWorks.TexZero.Editor
         {
             TexZeroMode.Auto,
             TexZeroMode.KeepTexture,
+            TexZeroMode.Tex2DCrispEdge,
             TexZeroMode.SolidColor,
             TexZeroMode.EdgeSplitSmoothFixed,
             TexZeroMode.EdgeSplitSmoothBaked,
@@ -35,6 +36,7 @@ namespace KitWorks.TexZero.Editor
         {
             "Auto (自動最適)",
             "KeepTexture (元テクスチャ維持)",
+            "Tex2D + CrispEdge [事前ベイクなし・通常Tex2Dクッキリ化]",
             "SolidColor [事前ベイクなし・0KB]",
             "①-a EdgeSplitSmooth [事前ベイクなし・1KB即時]",
             "①-b EdgeSplitSmooth [事前ベイクあり・60KB高精細]",
@@ -89,7 +91,7 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 10 — GPU高速化ティア (QualityFull / BalancedFast5 / UltraFastQuad) + 色境界クッキリ + 0 MB VRAM", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 11 — 通常Tex2D単体CrispEdge(v1/v2) + 全方式UltraFastQuad高速化 + 0 MB VRAM", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
             EditorGUILayout.Space(4);
@@ -130,15 +132,17 @@ namespace KitWorks.TexZero.Editor
             }
 
             EditorGUILayout.Space(4);
-            EditorGUILayout.LabelField("Phase 10: GPU 高速化近似 ＆ 明確な色の境界クッキリ化 (+0.00 MB VRAM)", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Phase 10/11: GPU 高速化近似 ＆ 明確な色の境界クッキリ化 (v1 / v2) ＆ Tex2D 単体 CrispEdge", EditorStyles.boldLabel);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.GpuPerfTier)), new GUIContent("GPU Perf Tier (QualityFull / Fast5 / UltraQuad)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailFastApprox)), new GUIContent("④ Parabolic Wave Fast Approx (0 sin/cos)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableCrispColorBoundary)), new GUIContent("⑥ CrispColorBoundary (色境界クッキリ・0追加フェッチ)"));
-            if (optimizer.EnableCrispColorBoundary)
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispBoundaryVersion)), new GUIContent("  Crisp Algorithm (v1 AxisDiag / v2 DualDiag+Lineart)"));
+            if (optimizer.EnableCrispColorBoundary || optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge)
             {
                 EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeStrength)), new GUIContent("  Crisp Boundary Strength (0.0 - 1.0)"));
                 EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeThreshold)), new GUIContent("  Crisp Color-Diff Threshold (肌保護: 0.02 - 0.50)"));
             }
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultTex2DCrispTargetRes)), new GUIContent("Tex2D CrispEdge Target Res (Keep / 512 / 256)"));
             EditorGUILayout.Space(2);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableImportanceUvRepack)), new GUIContent("Importance UV Repack (0 GPU Cost)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.UvRepackChannelMode)), new GUIContent("UV Repack Channel (Auto UV0 / UV3)"));
@@ -316,28 +320,62 @@ namespace KitWorks.TexZero.Editor
         private void DrawPhase10GpuPerfBar(TexZeroAvatarOptimizer optimizer)
         {
             EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField("Phase 10 GPU 高速化ティア ＆ ⑥色境界クッキリ ワンクリック切替 (事前ベイク後に即時比較)", EditorStyles.miniBoldLabel);
+            EditorGUILayout.LabelField("Phase 10/11 GPU 高速化ティア ＆ CrispBoundary (v1/v2) ＆ Tex2D 単体 CrispEdge ワンクリック切替", EditorStyles.miniBoldLabel);
             EditorGUILayout.BeginHorizontal();
-            if (DrawPresetButton("QualityFull (12-16tap)", optimizer.GpuPerfTier == TexZeroGpuPerfTier.QualityFull))
-                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.QualityFull, optimizer.EnableCrispColorBoundary);
-            if (DrawPresetButton("BalancedFast5 (5-tap+1L SR)", optimizer.GpuPerfTier == TexZeroGpuPerfTier.BalancedFast5))
-                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.BalancedFast5, optimizer.EnableCrispColorBoundary);
-            if (DrawPresetButton("UltraFastQuad (4-tap最速)", optimizer.GpuPerfTier == TexZeroGpuPerfTier.UltraFastQuad && !optimizer.EnableCrispColorBoundary))
-                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.UltraFastQuad, false);
-            if (DrawPresetButton(optimizer.EnableCrispColorBoundary ? "⑥ Crisp Boundary: ON" : "⑥ Crisp Boundary: OFF", optimizer.EnableCrispColorBoundary))
-                ApplyPhase10GpuTier(optimizer, optimizer.GpuPerfTier, !optimizer.EnableCrispColorBoundary);
-            if (DrawPresetButton("UltraQuad + Crisp (最速+クッキリ)", optimizer.GpuPerfTier == TexZeroGpuPerfTier.UltraFastQuad && optimizer.EnableCrispColorBoundary))
-                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.UltraFastQuad, true);
+            if (DrawPresetButton("QualityFull", optimizer.GpuPerfTier == TexZeroGpuPerfTier.QualityFull))
+                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.QualityFull, optimizer.EnableCrispColorBoundary, optimizer.CrispBoundaryVersion);
+            if (DrawPresetButton("BalancedFast5", optimizer.GpuPerfTier == TexZeroGpuPerfTier.BalancedFast5))
+                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.BalancedFast5, optimizer.EnableCrispColorBoundary, optimizer.CrispBoundaryVersion);
+            if (DrawPresetButton("UltraFastQuad", optimizer.GpuPerfTier == TexZeroGpuPerfTier.UltraFastQuad && !optimizer.EnableCrispColorBoundary))
+                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.UltraFastQuad, false, optimizer.CrispBoundaryVersion);
+            if (DrawPresetButton(optimizer.EnableCrispColorBoundary ? "Crisp: ON" : "Crisp: OFF", optimizer.EnableCrispColorBoundary))
+                ApplyPhase10GpuTier(optimizer, optimizer.GpuPerfTier, !optimizer.EnableCrispColorBoundary, optimizer.CrispBoundaryVersion);
+            if (DrawPresetButton("v1 AxisDiag", optimizer.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V1_AxisDiag))
+                ApplyPhase10GpuTier(optimizer, optimizer.GpuPerfTier, true, TexZeroCrispBoundaryVersion.V1_AxisDiag);
+            if (DrawPresetButton("v2 DualDiag+Lineart", optimizer.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V2_DualDiagLineart))
+                ApplyPhase10GpuTier(optimizer, optimizer.GpuPerfTier, true, TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
+            EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.BeginHorizontal();
+            if (DrawPresetButton("Tex2D 512 + Crisp v2 (0-Bake)", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max512))
+                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max512, TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
+            if (DrawPresetButton("Tex2D 256 + Crisp v2 (0-Bake)", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max256))
+                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max256, TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
+            if (DrawPresetButton("Tex2D Keep + Crisp v2 (0-Bake)", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.KeepOriginal))
+                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.KeepOriginal, TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
             EditorGUILayout.EndHorizontal();
             EditorGUILayout.EndVertical();
         }
 
-        private void ApplyPhase10GpuTier(TexZeroAvatarOptimizer optimizer, TexZeroGpuPerfTier tier, bool enableCrisp)
+        private void ApplyTex2DCrispPreset(TexZeroAvatarOptimizer optimizer, TexZeroTex2DTargetResolution targetRes, TexZeroCrispBoundaryVersion ver)
         {
-            Undo.RecordObject(optimizer, "Apply Phase 10 GPU Perf Tier");
+            Undo.RecordObject(optimizer, "Apply Tex2DCrispEdge Preset");
+            optimizer.DefaultMainTexMode = TexZeroMode.Tex2DCrispEdge;
+            optimizer.DefaultTex2DCrispTargetRes = targetRes;
+            optimizer.EnableCrispColorBoundary = true;
+            optimizer.CrispBoundaryVersion = ver;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                TexZeroMaterialRule rule = optimizer.GetOrCreateRule(_rows[i].Material);
+                rule.MainTexMode = TexZeroMode.Tex2DCrispEdge;
+                rule.OverrideTex2DTargetResolution = false;
+                rule.Tex2DTargetResolution = targetRes;
+                rule.OverrideCrispColorBoundary = false;
+                rule.EnableCrispColorBoundary = true;
+                rule.CrispBoundaryVersion = ver;
+            }
+            EditorUtility.SetDirty(optimizer);
+            ScanAvatar(optimizer);
+            SceneView.RepaintAll();
+        }
+
+        private void ApplyPhase10GpuTier(TexZeroAvatarOptimizer optimizer, TexZeroGpuPerfTier tier, bool enableCrisp, TexZeroCrispBoundaryVersion ver)
+        {
+            Undo.RecordObject(optimizer, "Apply Phase 10/11 GPU Perf Tier");
             optimizer.GpuPerfTier = tier;
             optimizer.ProceduralDetailFastApprox = true;
             optimizer.EnableCrispColorBoundary = enableCrisp;
+            optimizer.CrispBoundaryVersion = ver;
             for (int i = 0; i < _rows.Count; i++)
             {
                 TexZeroMaterialRule r = optimizer.FindRuleForMaterial(_rows[i].Material);
@@ -345,6 +383,7 @@ namespace KitWorks.TexZero.Editor
                 {
                     r.OverrideGpuPerfTier = false;
                     r.OverrideCrispColorBoundary = false;
+                    r.CrispBoundaryVersion = ver;
                 }
             }
             EditorUtility.SetDirty(optimizer);
@@ -640,6 +679,7 @@ namespace KitWorks.TexZero.Editor
                         mutable.GpuPerfTier = optimizer.GpuPerfTier;
                         mutable.ProceduralDetailFastApprox = optimizer.ProceduralDetailFastApprox;
                         mutable.EnableCrispColorBoundary = optimizer.EnableCrispColorBoundary;
+                        mutable.CrispBoundaryVersion = optimizer.CrispBoundaryVersion;
                         mutable.CrispEdgeStrength = optimizer.CrispEdgeStrength;
                         mutable.CrispEdgeThreshold = optimizer.CrispEdgeThreshold;
                     }
@@ -658,16 +698,18 @@ namespace KitWorks.TexZero.Editor
                     float pdS = EditorGUILayout.Slider("    Procedural Strength", rule.ProceduralDetailStrength, 0f, 1f);
                     bool pdFast = EditorGUILayout.Toggle("    Parabolic Fast Wave", rule.ProceduralDetailFastApprox);
                     bool cbOn = EditorGUILayout.Toggle("    CrispColorBoundary", rule.EnableCrispColorBoundary);
+                    var cbVer = rule.CrispBoundaryVersion;
                     float cbStr = rule.CrispEdgeStrength;
                     float cbThr = rule.CrispEdgeThreshold;
-                    if (cbOn)
+                    if (cbOn || effectiveMode == TexZeroMode.Tex2DCrispEdge)
                     {
+                        cbVer = (TexZeroCrispBoundaryVersion)EditorGUILayout.EnumPopup("      Crisp Version", rule.CrispBoundaryVersion);
                         cbStr = EditorGUILayout.Slider("      Crisp Strength", rule.CrispEdgeStrength, 0f, 1f);
                         cbThr = EditorGUILayout.Slider("      Crisp Threshold", rule.CrispEdgeThreshold, 0.02f, 0.50f);
                     }
                     if (EditorGUI.EndChangeCheck())
                     {
-                        Undo.RecordObject(optimizer, "Change Per-Material Phase 9/10 Options");
+                        Undo.RecordObject(optimizer, "Change Per-Material Phase 9/10/11 Options");
                         rule.GpuPerfTier = gTier;
                         rule.SuperResMode = srM;
                         rule.SuperResStrength = srS;
@@ -676,6 +718,7 @@ namespace KitWorks.TexZero.Editor
                         rule.ProceduralDetailStrength = pdS;
                         rule.ProceduralDetailFastApprox = pdFast;
                         rule.EnableCrispColorBoundary = cbOn;
+                        rule.CrispBoundaryVersion = cbVer;
                         rule.CrispEdgeStrength = cbStr;
                         rule.CrispEdgeThreshold = cbThr;
                         EditorUtility.SetDirty(optimizer);
@@ -723,6 +766,29 @@ namespace KitWorks.TexZero.Editor
             TexZeroMaterialRule rule,
             TexZeroMode effectiveMode)
         {
+            if (effectiveMode == TexZeroMode.Tex2DCrispEdge)
+            {
+                TexZeroTex2DTargetResolution curRes = optimizer.ResolveTex2DTargetResolution(rule);
+                TexZeroCrispBoundaryVersion curVer = optimizer.ResolveCrispBoundaryVersion(rule);
+                EditorGUILayout.BeginHorizontal();
+                GUILayout.Space(14);
+                EditorGUI.BeginChangeCheck();
+                var nextRes = (TexZeroTex2DTargetResolution)EditorGUILayout.EnumPopup("Target Res", curRes, GUILayout.MinWidth(180));
+                var nextVer = (TexZeroCrispBoundaryVersion)EditorGUILayout.EnumPopup("Crisp", curVer, GUILayout.MinWidth(170));
+                if (EditorGUI.EndChangeCheck())
+                {
+                    Undo.RecordObject(optimizer, "Change Per-Material Tex2DCrispEdge Options");
+                    TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
+                    if (nextRes != curRes) { mutable.OverrideTex2DTargetResolution = true; mutable.Tex2DTargetResolution = nextRes; }
+                    if (nextVer != curVer) { mutable.OverrideCrispColorBoundary = true; mutable.EnableCrispColorBoundary = true; mutable.CrispBoundaryVersion = nextVer; }
+                    EditorUtility.SetDirty(optimizer);
+                    ScanAvatar(optimizer);
+                    SceneView.RepaintAll();
+                }
+                EditorGUILayout.EndHorizontal();
+                return;
+            }
+
             bool supportsBlockFilterAndRepack =
                 effectiveMode == TexZeroMode.BlockBC1Shader ||
                 effectiveMode == TexZeroMode.VqBc1Shader ||
@@ -829,6 +895,10 @@ namespace KitWorks.TexZero.Editor
             switch (mode)
             {
                 case TexZeroMode.KeepTexture: return "[元テクスチャ保持]";
+                case TexZeroMode.Tex2DCrispEdge:
+                    return plan != null
+                        ? $"[事前ベイクなし・通常Tex2D({plan.Tex2DTargetResolution}) + CrispEdge({(plan.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V2_DualDiagLineart ? "v2" : "v1")})]"
+                        : "[事前ベイクなし・通常Tex2D + CrispEdge]";
                 case TexZeroMode.SolidColor: return "[単色・事前ベイクなし 0KB]";
                 case TexZeroMode.EdgeSplitSmoothFixed: return "[①-a 事前ベイクなし 1KB・4x4連続+鋭輪郭16本]";
                 case TexZeroMode.EdgeSplitSmoothBaked: return "[①-b 事前ベイクあり 60KB・80px連続+32x32鋭輪郭ベクター]";

@@ -88,8 +88,10 @@ namespace KitWorks.TexZero.Editor
         public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
         public bool ProceduralDetailFastApprox = true;
         public bool EnableCrispColorBoundary = false;
+        public TexZeroCrispBoundaryVersion CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V1_AxisDiag;
         public float CrispEdgeStrength = 0.85f;
         public float CrispEdgeThreshold = 0.12f;
+        public TexZeroTex2DTargetResolution Tex2DTargetResolution = TexZeroTex2DTargetResolution.Max512;
         public TexZeroDctPreset DctPreset;
         public bool OutlineSharesMain;
         public UvCropRect MainUvCrop;
@@ -270,6 +272,8 @@ namespace KitWorks.TexZero.Editor
             plan.GpuPerfTier = optimizer.ResolveGpuPerfTier(rule);
             plan.ProceduralDetailFastApprox = optimizer.ResolveProceduralDetailFastApprox(rule);
             plan.EnableCrispColorBoundary = optimizer.ResolveCrispColorBoundary(rule, out plan.CrispEdgeStrength, out plan.CrispEdgeThreshold);
+            plan.CrispBoundaryVersion = optimizer.ResolveCrispBoundaryVersion(rule);
+            plan.Tex2DTargetResolution = optimizer.ResolveTex2DTargetResolution(rule);
             plan.DctPreset = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
 
             Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
@@ -418,7 +422,8 @@ namespace KitWorks.TexZero.Editor
                 effectiveMain == TexZeroMode.TinyNeuralMLP ||
                 effectiveMain == TexZeroMode.VertexColorBake ||
                 effectiveMain == TexZeroMode.EdgeSplitSmoothFixed ||
-                effectiveMain == TexZeroMode.DiffusionCurvesFixed;
+                effectiveMain == TexZeroMode.DiffusionCurvesFixed ||
+                effectiveMain == TexZeroMode.Tex2DCrispEdge;
 
             bool allowSecondaryBlobBake = !(plan.RespectGuard && plan.Guard != null && plan.Guard.HasMaterialSwap);
 
@@ -827,6 +832,68 @@ namespace KitWorks.TexZero.Editor
 
             switch (effectiveMode)
             {
+                case TexZeroMode.Tex2DCrispEdge:
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    int targetDim = plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max256 ? 256
+                                  : (plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max512 ? 512 : 0);
+
+                    Texture2D finalTex = mainTex;
+                    if (targetDim > 0 && (mainTex.width > targetDim || mainTex.height > targetDim))
+                    {
+                        finalTex = TexZeroTextureReader.CreateDownscaledTexture2D(mainTex, targetDim, compress: true);
+                        if (finalTex != null && finalTex != mainTex)
+                        {
+                            onAssetReplaced?.Invoke(mainTex, finalTex);
+                        }
+                    }
+
+                    TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
+                    if (finalTex != null && finalTex != mainTex)
+                    {
+                        clonedMat.SetTexture("_MainTex", finalTex);
+                        if (plan.OutlineSharesMain && clonedMat.HasProperty("_OutlineTex"))
+                            clonedMat.SetTexture("_OutlineTex", finalTex);
+                    }
+
+                    float crispStr = plan.CrispEdgeStrength > 0.001f
+                        ? Mathf.Clamp01(plan.CrispEdgeStrength)
+                        : Mathf.Clamp01(optimizer.CrispEdgeStrength > 0.001f ? optimizer.CrispEdgeStrength : 0.85f);
+                    float crispThr = Mathf.Clamp(plan.CrispEdgeThreshold, 0.02f, 0.50f);
+                    float rcasStr = plan.SuperResMode != TexZeroSuperResMode.Off ? Mathf.Clamp01(plan.SuperResStrength) : 0f;
+                    float mnStr = Mathf.Clamp01(plan.MicroNormalStrength);
+                    int pdMode = (plan.ProceduralDetailMode == TexZeroProceduralDetailMode.Off ||
+                                  plan.ProceduralDetailMode == TexZeroProceduralDetailMode.AutoByMaterial)
+                        ? 0 : (int)plan.ProceduralDetailMode;
+                    float pdStr = pdMode >= 2 ? Mathf.Clamp01(plan.ProceduralDetailStrength) : 0f;
+
+                    clonedMat.SetFloat("_TZ_Mode", TexZeroShaderModeId.Tex2DCrispEdge);
+                    clonedMat.SetFloat("_TZ_Flags", baseFlags);
+                    clonedMat.SetFloat("_TZ_ParamCount", 0f);
+                    if (clonedMat.HasProperty("_TZ_CrispVersion"))
+                        clonedMat.SetFloat("_TZ_CrispVersion", (float)plan.CrispBoundaryVersion);
+                    if (clonedMat.HasProperty("_TZ_CrispEdgeStrength"))
+                        clonedMat.SetFloat("_TZ_CrispEdgeStrength", crispStr);
+                    if (clonedMat.HasProperty("_TZ_CrispEdgeThreshold"))
+                        clonedMat.SetFloat("_TZ_CrispEdgeThreshold", crispThr);
+                    if (clonedMat.HasProperty("_TZ_RcasStrength"))
+                        clonedMat.SetFloat("_TZ_RcasStrength", rcasStr);
+                    if (clonedMat.HasProperty("_TZ_MicroNormalStrength"))
+                        clonedMat.SetFloat("_TZ_MicroNormalStrength", mnStr);
+                    if (clonedMat.HasProperty("_TZ_ProcDetailMode"))
+                        clonedMat.SetFloat("_TZ_ProcDetailMode", pdMode);
+                    if (clonedMat.HasProperty("_TZ_ProcDetailStrength"))
+                        clonedMat.SetFloat("_TZ_ProcDetailStrength", pdStr);
+                    if (clonedMat.HasProperty("_TZ_MicroDetailParams") && pdMode >= 2)
+                        clonedMat.SetVector("_TZ_MicroDetailParams", ToVec4(plan.MicroDetailParams));
+
+                    sw.Stop();
+                    entry.AppliedMode = TexZeroMode.Tex2DCrispEdge;
+                    entry.EncodeTimeMs = sw.Elapsed.TotalMilliseconds;
+                    notes.Add($"Tex2DCrispEdge({(plan.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V2_DualDiagLineart ? "v2" : "v1")}, {(finalTex != null ? finalTex.width + "px" : "orig")}, 0-bake)");
+                    break;
+                }
+
                 case TexZeroMode.SolidColor:
                 {
                     var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -1536,7 +1603,7 @@ namespace KitWorks.TexZero.Editor
         private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroAvatarOptimizer optimizer)
         {
             var sb = new StringBuilder(256);
-            sb.Append("v10a|").Append((int)plan.BakedMainKind)
+            sb.Append("v11a|").Append((int)plan.BakedMainKind)
               .Append('|').Append(plan.MainTexHash ?? "none")
               .Append('|').Append((int)optimizer.QualityPreset)
               .Append('|').Append(plan.PaletteBilinear ? "B" : "N")
@@ -1548,6 +1615,7 @@ namespace KitWorks.TexZero.Editor
               .Append("|PDA").Append(plan.ProceduralDetailFastApprox ? "1" : "0")
               .Append("|GPT").Append((int)plan.GpuPerfTier)
               .Append("|CB").Append(plan.EnableCrispColorBoundary ? "1" : "0")
+              .Append("|CBV").Append((int)plan.CrispBoundaryVersion)
               .Append(TexZeroPackedShaderBaker.DiagnosticDisableTileHeaderCache ? "|TH0" : "")
               .Append('|').Append(optimizer.StripUnusedShaderVariantsOnBuild ? "S1" : "S0")
               .Append('|').Append(optimizer.StripLowPriorityAddVariants ? "LA1" : "LA0")
