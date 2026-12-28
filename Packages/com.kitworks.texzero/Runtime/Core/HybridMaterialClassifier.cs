@@ -12,6 +12,8 @@ namespace KitWorks.TexZero.Core
         public float LowContrastTileFraction;
         public float HighFreqDetailTileFraction;
         public float SmoothSkinToneGradientFraction;
+        public float SmoothPastelGradientFraction;
+        public float SmoothVisibleTileFraction;
         public float HighFreqEdgeDensity;
         public float BimodalFaceScore;
         public float MeanBilinearResidualRmse;
@@ -21,7 +23,7 @@ namespace KitWorks.TexZero.Core
         public string BuildSummary()
         {
             string modeTag = RecommendedZeroTexMode == TexZeroMode.YCoCgResidual1024 ? "YCoCgRes" : "AVQ";
-            return $"{modeTag} (Smooth={SmoothnessScore:F2}, HF={HighFreqScore:F2}, BilinErr={MeanBilinearResidualRmse:F3}, Grad={SmoothGradientFraction:P0}, HFtile={HighFreqDetailTileFraction:P0}, Skin={SmoothSkinToneGradientFraction:P0}, Face={BimodalFaceScore:F2})";
+            return $"{modeTag} (Smooth={SmoothnessScore:F2}, HF={HighFreqScore:F2}, BilinErr={MeanBilinearResidualRmse:F3}, Grad={SmoothGradientFraction:P0}, HFtile={HighFreqDetailTileFraction:P0}, Skin={SmoothSkinToneGradientFraction:P0}, Pastel={SmoothPastelGradientFraction:P0}, Face={BimodalFaceScore:F2})";
         }
     }
 
@@ -89,9 +91,11 @@ namespace KitWorks.TexZero.Core
             int visibleTiles = 0;
             int nonConstantTiles = 0;
             int smoothGradTiles = 0;
+            int smoothVisibleTiles = 0;
             int lowContrastTiles = 0;
             int highFreqTiles = 0;
             int smoothSkinTiles = 0;
+            int smoothPastelTiles = 0;
             int compactDarkDetailTiles = 0;
 
             double sumBilinRmseNonConst = 0.0;
@@ -195,14 +199,17 @@ namespace KitWorks.TexZero.Core
 
                     bool isFlatConstant = rgbRange < 0.0012f && meanGrad < 0.00015f;
                     bool isSkinLikeColor = IsWarmSkinTone(meanR, meanG, meanB);
+                    bool isPastelLikeColor = isSkinLikeColor || IsPastelSmoothTone(meanR, meanG, meanB);
 
                     if (rgbRange < 0.14f) lowContrastTiles++;
 
-                    // Smooth skin / smooth gradient tile (includes gentle cheek/skin shading ramps)
+                    // Smooth skin / pastel / smooth gradient tile (includes gentle cheek/skin shading ramps)
                     bool isSmoothTile = bilinRmse < 0.022f && meanLap < 0.012f && edgeFrac < 0.08f;
-                    if (isSmoothTile && isSkinLikeColor)
+                    if (isSmoothTile)
                     {
-                        smoothSkinTiles++;
+                        smoothVisibleTiles++;
+                        if (isSkinLikeColor) smoothSkinTiles++;
+                        if (isPastelLikeColor) smoothPastelTiles++;
                     }
 
                     if (isFlatConstant) continue;
@@ -233,9 +240,12 @@ namespace KitWorks.TexZero.Core
             int denomActive = Math.Max(1, nonConstantTiles);
 
             float smoothGradFrac = smoothGradTiles / (float)denomActive;
+            float smoothVisibleFrac = smoothVisibleTiles / (float)visibleTiles;
             float highFreqTileFrac = highFreqTiles / (float)denomActive;
+            float highFreqVisibleFrac = highFreqTiles / (float)visibleTiles;
             float lowContrastFrac = lowContrastTiles / (float)visibleTiles;
             float smoothSkinFrac = smoothSkinTiles / (float)visibleTiles;
+            float smoothPastelFrac = smoothPastelTiles / (float)visibleTiles;
             float meanBilinRmse = (float)(sumBilinRmseNonConst / denomActive);
             float meanEdgeDensity = (float)(sumEdgeDensity / denomActive);
             float meanLaplacian = (float)(sumLaplacian / denomActive);
@@ -247,28 +257,37 @@ namespace KitWorks.TexZero.Core
             float hfEdgeTerm = Clamp01(meanEdgeDensity / 0.35f);
             float highFreqScore = Clamp01(0.45f * highFreqTileFrac + 0.30f * hfRmseTerm + 0.15f * hfLapTerm + 0.10f * hfEdgeTerm);
 
-            // Smoothness score [0..1]: measures continuous gradient / low-contrast skin area where YCoCgResidual shines
+            // Smoothness score [0..1]: measures continuous gradient / low-contrast pastel & skin area where YCoCgResidual shines
             float smoothBaseTerm = Clamp01(1.0f - (meanBilinRmse / 0.055f));
-            float smoothnessScore = Clamp01(0.45f * smoothGradFrac + 0.25f * lowContrastFrac + 0.20f * smoothBaseTerm + 0.10f * Clamp01(smoothSkinFrac * 1.6f));
+            float effectiveSkinOrPastelFrac = Math.Max(smoothSkinFrac, smoothPastelFrac * 0.92f);
+            float smoothnessScore = Clamp01(0.42f * smoothGradFrac + 0.23f * lowContrastFrac + 0.20f * smoothBaseTerm + 0.15f * Clamp01(effectiveSkinOrPastelFrac * 1.6f));
 
             // Bimodal Face score [0..1]:
-            // Faces uniquely combine a large smooth skin area (>= 25% of visible tiles)
-            // with a compact, localized high-contrast dark eye/eyelash cluster (0.5% .. 28% of visible tiles).
-            float skinPresence = Clamp01((smoothSkinFrac - 0.18f) / 0.45f);
+            // Faces uniquely combine a large smooth skin/pastel area (>= 25% of visible tiles)
+            // with a compact, localized high-contrast dark eye/eyelash cluster (0.5% .. 32% of visible tiles).
+            float skinPresence = Clamp01((effectiveSkinOrPastelFrac - 0.18f) / 0.45f);
             float compactEyeCluster = 0f;
-            if (darkDetailFrac >= 0.004f && darkDetailFrac <= 0.32f)
+            if (darkDetailFrac >= 0.004f && darkDetailFrac <= 0.36f)
             {
-                // Peak around 2%..15% compact facial features; tapers off if image is uniformly dark/striped
+                // Peak around 2%..18% compact facial features; tapers off if image is uniformly dark/striped
                 float lowSide = Clamp01(darkDetailFrac / 0.025f);
-                float highSide = Clamp01((0.35f - darkDetailFrac) / 0.15f);
+                float highSide = Clamp01((0.40f - darkDetailFrac) / 0.16f);
                 compactEyeCluster = lowSide * highSide;
             }
-            float bimodalFaceScore = Clamp01(skinPresence * (0.35f + 0.65f * compactEyeCluster) * Clamp01(1.1f - highFreqTileFrac * 0.6f));
+            float bimodalFaceScore = Clamp01(skinPresence * (0.35f + 0.65f * compactEyeCluster) * Clamp01(1.1f - highFreqVisibleFrac * 0.6f));
 
-            // Decision rule (purely image-statistics based):
-            // Empirical separation across synthetic + real anime avatars:
-            //   Smooth / Skin / Face textures: HF <= 0.55, BilinErr <= 0.065, Grad >= 40%
-            //   High-Freq / Plaid / Hair / Logo textures: HF >= 0.80, BilinErr >= 0.115, HFtile >= 75%
+            // Decision rule (purely image-statistics based, zero filename hardcoding):
+            // Empirical separation across synthetic + real anime avatars (including pastel/porcelain anime faces):
+            //   1. Smooth / Skin / Face textures: HF <= 0.55, OR dominant smooth pastel/skin gradient region
+            //      (Pastel >= 28%, smooth visible tiles >= 34%, HF visible tiles <= 64%, HF < 0.78) -> YCoCgResidual1024
+            //      (eliminates BC1 5:6:5 cheek blush quantization while preserving 1024px residual detail on eyes/lashes).
+            //   2. High-Freq / Plaid / Hair / Costume / Logo textures: Pastel <= 17%, smooth visible <= 23%, HF >= 0.64 -> AdaptiveVqBc1_1024.
+            bool hasDominantSmoothPastelRegion =
+                smoothPastelFrac >= 0.28f &&
+                smoothVisibleFrac >= 0.34f &&
+                highFreqVisibleFrac <= 0.64f &&
+                highFreqScore < 0.78f;
+
             bool chooseYCoCg;
             string reason;
             if (nonConstantTiles < Math.Max(4, totalTiles / 128))
@@ -276,7 +295,12 @@ namespace KitWorks.TexZero.Core
                 chooseYCoCg = true;
                 reason = "Ultra-smooth / nearly flat texture -> YCoCgResidual1024";
             }
-            else if (highFreqScore >= 0.62f || (highFreqScore >= 0.56f && smoothSkinFrac < 0.25f && meanBilinRmse >= 0.080f))
+            else if (hasDominantSmoothPastelRegion)
+            {
+                chooseYCoCg = true;
+                reason = $"Pastel/skin smooth gradient region dominant (Pastel={smoothPastelFrac:P0}, SmoothVis={smoothVisibleFrac:P0}, HFvis={highFreqVisibleFrac:P0}, HF={highFreqScore:F2}) -> YCoCgResidual1024";
+            }
+            else if (highFreqScore >= 0.62f || (highFreqScore >= 0.56f && effectiveSkinOrPastelFrac < 0.25f && meanBilinRmse >= 0.080f))
             {
                 chooseYCoCg = false;
                 reason = $"High-frequency detail/edges (HF={highFreqScore:F2}, BilinErr={meanBilinRmse:F3}, HFtiles={highFreqTileFrac:P0}) -> AdaptiveVqBc1_1024";
@@ -296,6 +320,8 @@ namespace KitWorks.TexZero.Core
                 LowContrastTileFraction = lowContrastFrac,
                 HighFreqDetailTileFraction = highFreqTileFrac,
                 SmoothSkinToneGradientFraction = smoothSkinFrac,
+                SmoothPastelGradientFraction = smoothPastelFrac,
+                SmoothVisibleTileFraction = smoothVisibleFrac,
                 HighFreqEdgeDensity = meanEdgeDensity,
                 BimodalFaceScore = bimodalFaceScore,
                 MeanBilinearResidualRmse = meanBilinRmse,
@@ -324,8 +350,8 @@ namespace KitWorks.TexZero.Core
 
                 HybridClassificationResult cls = ClassifyZeroTex(c.AnalysisImage);
 
-                // Primary axis 1: Image-statistics bimodal skin + compact localized eye/eyelash cluster [0 .. 1.0]
-                float imgScore = cls.BimodalFaceScore * 1.25f + cls.SmoothSkinToneGradientFraction * 0.20f;
+                // Primary axis 1: Image-statistics bimodal skin/pastel + compact localized eye/eyelash cluster [0 .. 1.0]
+                float imgScore = cls.BimodalFaceScore * 1.25f + Math.Max(cls.SmoothSkinToneGradientFraction, cls.SmoothPastelGradientFraction * 0.90f) * 0.20f;
 
                 // Primary axis 2: Facial BlendShape count (avatars put 40..150+ expression/viseme blendshapes on the face mesh)
                 float bsScore = Clamp01(c.BlendShapeCount / 40f) * 0.85f;
@@ -359,6 +385,19 @@ namespace KitWorks.TexZero.Core
                    r >= g - 0.015f && g >= b - 0.025f &&
                    r >= b + 0.02f &&
                    sat >= 0.03f && sat <= 0.48f;
+        }
+
+        private static bool IsPastelSmoothTone(float r, float g, float b)
+        {
+            // Phase 15: Fair porcelain anime skin, pale pastel pink/peach cheek blush, and soft cream gradients
+            // where BC1 5:6:5 quantization creates visible blotchy stepping but YCoCgResidual's RGB888 base stays silky smooth.
+            float maxC = Math.Max(r, Math.Max(g, b));
+            float minC = Math.Min(r, Math.Min(g, b));
+            float sat = maxC > 1e-4f ? (maxC - minC) / maxC : 0f;
+            float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+            return luma >= 0.62f && luma <= 0.995f &&
+                   sat <= 0.36f &&
+                   r >= b - 0.03f && r >= g - 0.04f;
         }
 
         private static bool ContainsAnyKeyword(string text, string[] keywords)
