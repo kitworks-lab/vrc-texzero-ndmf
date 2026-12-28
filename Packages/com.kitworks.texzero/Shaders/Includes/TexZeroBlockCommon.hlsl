@@ -638,34 +638,48 @@ void TexZeroApplyPhase9PostFromStencil(
     float3 cS = lerp(lerp(pD0, pD1, tx), lerp(c00, c10, tx), ty);
     float3 cN = lerp(lerp(c01, c11, tx), lerp(pU0, pU1, tx), ty);
 
+    // Phase 10 #5: Flat-region [branch] early-skip (all coring/gates are 0 below cRng < 0.015!)
+    float yC = TexZeroLuma(colRgb);
+    float yW = TexZeroLuma(cW), yE = TexZeroLuma(cE), yS = TexZeroLuma(cS), yN = TexZeroLuma(cN);
+    float yMin = min(yC, min(min(yW, yE), min(yS, yN)));
+    float yMax = max(yC, max(max(yW, yE), max(yS, yN)));
+
     #if TZ_EFFECTIVE_SUPERRES >= 2
         float3 cSW = lerp(lerp(pDL, pD0, tx), lerp(pL0, c00, tx), ty);
         float3 cSE = lerp(lerp(pD1, pDR, tx), lerp(c10, pR0, tx), ty);
         float3 cNW = lerp(lerp(pL1, c01, tx), lerp(pUL, pU0, tx), ty);
         float3 cNE = lerp(lerp(c11, pR1, tx), lerp(pU1, pUR, tx), ty);
-
-        // Domain-match neighbor smoothness to Anti-Mosaic so block seams are never re-amplified
-        if (effAm > 0.02)
-        {
-            float sMix = effAm * 0.35;
-            cW = lerp(cW, 0.25 * cSW + 0.50 * cW + 0.25 * cNW, sMix);
-            cE = lerp(cE, 0.25 * cSE + 0.50 * cE + 0.25 * cNE, sMix);
-            cS = lerp(cS, 0.25 * cSW + 0.50 * cS + 0.25 * cSE, sMix);
-            cN = lerp(cN, 0.25 * cNW + 0.50 * cN + 0.25 * cNE, sMix);
-        }
+        float ySW = TexZeroLuma(cSW), ySE = TexZeroLuma(cSE), yNW = TexZeroLuma(cNW), yNE = TexZeroLuma(cNE);
+        yMin = min(yMin, min(min(ySW, ySE), min(yNW, yNE)));
+        yMax = max(yMax, max(max(ySW, ySE), max(yNW, yNE)));
     #endif
 
-    #if TZ_EFFECTIVE_SUPERRES == 1
-        colRgb = TexZeroApplyRcas(colRgb, cN, cS, cW, cE, effSr);
-    #elif TZ_EFFECTIVE_SUPERRES == 2
-        colRgb = TexZeroApplyAnime4kAndRcas(colRgb, cSW, cS, cSE, cW, cE, cNW, cN, cNE, effSr);
-    #elif TZ_EFFECTIVE_SUPERRES == 3 && defined(TZ_HAS_SR_CNN) && defined(UNITY_PASS_FORWARDBASE)
-        colRgb = TexZeroApplyTinySrCnn(colRgb, cSW, cS, cSE, cW, cE, cNW, cN, cNE, effSr);
-    #endif
+    [branch] if (yMax - yMin >= 0.015)
+    {
+        #if TZ_EFFECTIVE_SUPERRES >= 2
+            // Domain-match neighbor smoothness to Anti-Mosaic so block seams are never re-amplified
+            if (effAm > 0.02)
+            {
+                float sMix = effAm * 0.35;
+                cW = lerp(cW, 0.25 * cSW + 0.50 * cW + 0.25 * cNW, sMix);
+                cE = lerp(cE, 0.25 * cSE + 0.50 * cE + 0.25 * cNE, sMix);
+                cS = lerp(cS, 0.25 * cSW + 0.50 * cS + 0.25 * cSE, sMix);
+                cN = lerp(cN, 0.25 * cNW + 0.50 * cN + 0.25 * cNE, sMix);
+            }
+        #endif
 
-    #if TZ_EFFECTIVE_MICRO_NORMAL > 0
-        outMicroGrad += TexZeroComputeAlbedoMicroGrad(cW, cE, cS, cN, effMn);
-    #endif
+        #if TZ_EFFECTIVE_SUPERRES == 1
+            colRgb = TexZeroApplyRcas(colRgb, cN, cS, cW, cE, effSr);
+        #elif TZ_EFFECTIVE_SUPERRES == 2
+            colRgb = TexZeroApplyAnime4kAndRcas(colRgb, cSW, cS, cSE, cW, cE, cNW, cN, cNE, effSr);
+        #elif TZ_EFFECTIVE_SUPERRES == 3 && defined(TZ_HAS_SR_CNN) && defined(UNITY_PASS_FORWARDBASE)
+            colRgb = TexZeroApplyTinySrCnn(colRgb, cSW, cS, cSE, cW, cE, cNW, cN, cNE, effSr);
+        #endif
+
+        #if TZ_EFFECTIVE_MICRO_NORMAL > 0
+            outMicroGrad += TexZeroComputeAlbedoMicroGrad(cW, cE, cS, cN, effMn);
+        #endif
+    }
 }
 #endif
 
@@ -673,14 +687,12 @@ void TexZeroApplyPhase9PostFromStencil(
 void TexZeroApplyProceduralDetail(float2 ruv, float2 duvdx, float2 duvdy, inout float3 colRgb, inout float2 outMicroGrad)
 {
     float baseStr = saturate(_TZ_ProcDetailStrength) * saturate(_TZ_MicroDetailParams.w);
-    if (baseStr <= 0.005) return;
-
     float freq = max(_TZ_MicroDetailParams.z, 16.0);
     float fw = max(length(duvdx), length(duvdy));
     // Automatic Nyquist-safe mip fadeout -> 0% moire / shimmer at mid/far distance!
     float mipFade = saturate((0.36 - fw * freq) * 4.5);
     float effStr = baseStr * mipFade;
-    if (effStr <= 0.002) return;
+    [branch] if (effStr <= 0.002) return;
 
     float2 axis = _TZ_MicroDetailParams.xy;
     float axLen = length(axis);
@@ -928,12 +940,12 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
 
             #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
             {
-                float fpFadeAm = saturate((1.30 - fp) * 3.5);
+                float fpFadeAm = saturate((1.20 - fp) * 4.0);
                 float effAm = (TZ_EFFECTIVE_ANTI_MOSAIC != 0) ? (saturate(_TZ_AntiMosaicStrength) * fpFadeAm) : 0.0;
-                float fpFadeSr = saturate((1.25 - fp) * 2.5);
+                float fpFadeSr = saturate((1.20 - fp) * 3.5);
                 float effSr = (TZ_EFFECTIVE_SUPERRES > 0) ? (saturate(_TZ_SuperResStrength) * fpFadeSr) : 0.0;
                 float effMn = (TZ_EFFECTIVE_MICRO_NORMAL > 0) ? (saturate(_TZ_MicroNormalStrength) * fpFadeSr) : 0.0;
-                if (effAm > 0.02 || effSr > 0.01 || effMn > 0.01)
+                [branch] if (fp <= 1.20 && (effAm > 0.02 || effSr > 0.01 || effMn > 0.01))
                 {
                     float uM1 = ((float)clamp(x0 - 1, 0, TZ_MAIN_WIDTH - 1) + 0.5) * invTex.x;
                     float uP2 = ((float)clamp(x0 + 2, 0, TZ_MAIN_WIDTH - 1) + 0.5) * invTex.x;
@@ -1196,12 +1208,12 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
 
             #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
             {
-                float fpFadeAm = saturate((1.30 - fp) * 3.5);
+                float fpFadeAm = saturate((1.20 - fp) * 4.0);
                 float effAm = (TZ_EFFECTIVE_ANTI_MOSAIC != 0) ? (saturate(_TZ_AntiMosaicStrength) * fpFadeAm) : 0.0;
-                float fpFadeSr = saturate((1.25 - fp) * 2.5);
+                float fpFadeSr = saturate((1.20 - fp) * 3.5);
                 float effSr = (TZ_EFFECTIVE_SUPERRES > 0) ? (saturate(_TZ_SuperResStrength) * fpFadeSr) : 0.0;
                 float effMn = (TZ_EFFECTIVE_MICRO_NORMAL > 0) ? (saturate(_TZ_MicroNormalStrength) * fpFadeSr) : 0.0;
-                if (effAm > 0.02 || effSr > 0.01 || effMn > 0.01)
+                [branch] if (fp <= 1.20 && (effAm > 0.02 || effSr > 0.01 || effMn > 0.01))
                 {
                     float uM1 = ((float)clamp(x0 - 1, 0, TZ_MAIN_WIDTH - 1) + 0.5) * invTex.x;
                     float uP2 = ((float)clamp(x0 + 2, 0, TZ_MAIN_WIDTH - 1) + 0.5) * invTex.x;
@@ -1396,12 +1408,26 @@ float4 TexZeroFetchAdaptiveVqUv(float2 ruv, out uint outLevel)
     return TexZeroPickAdaptiveVqTexel(pal, sym, px & 3u, py & 3u);
 }
 
-float4 TexZeroFetchAdaptiveVqUvCached(float2 ruv, inout uint cacheKey, inout TexZeroBc1Palette cachePal, inout uint cacheSym)
+float4 TexZeroFetchAdaptiveVqUvCached(
+    float2 ruv,
+    inout uint cacheTileIdx, inout uint cacheTileHdr,
+    inout uint cacheKey, inout TexZeroBc1Palette cachePal, inout uint cacheSym)
 {
     ruv = saturate(ruv);
     uint tx = (uint)clamp((int)floor(ruv.x * 32.0), 0, 31);
     uint ty = (uint)clamp((int)floor(ruv.y * 32.0), 0, 31);
-    uint hdr = TexZeroBlobReadUint(TZ_MAIN_TILE_HDR_WORD_OFF + ty * 32u + tx);
+    uint tileIdx = ty * 32u + tx;
+    uint hdr;
+    #if !defined(TZ_DISABLE_TILE_HDR_CACHE)
+        if (tileIdx != cacheTileIdx)
+        {
+            cacheTileIdx = tileIdx;
+            cacheTileHdr = TexZeroBlobReadUint(TZ_MAIN_TILE_HDR_WORD_OFF + tileIdx);
+        }
+        hdr = cacheTileHdr;
+    #else
+        hdr = TexZeroBlobReadUint(TZ_MAIN_TILE_HDR_WORD_OFF + tileIdx);
+    #endif
     uint lvl = hdr >> 30u;
     if (lvl == 0u)
     {
@@ -1502,6 +1528,8 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
             float4 s1 = float4(0.0, 0.0, 0.0, 1.0);
             float4 s2 = float4(0.0, 0.0, 0.0, 1.0);
             float4 s3 = float4(0.0, 0.0, 0.0, 1.0);
+            uint cTileIdx = tyC * 32u + txC;
+            uint cTileHdr = hdrC;
             uint cKey = 0xFFFFFFFFu;
             TexZeroBc1Palette cPal = (TexZeroBc1Palette)0;
             uint cSym = 0u;
@@ -1509,7 +1537,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
             [loop] for (uint i = 0u; i < 4u; i++)
             {
                 float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
-                float4 sc = TexZeroFetchAdaptiveVqUvCached(sUv, cKey, cPal, cSym);
+                float4 sc = TexZeroFetchAdaptiveVqUvCached(sUv, cTileIdx, cTileHdr, cKey, cPal, cSym);
                 if (i == 0u) s0 = sc;
                 else if (i == 1u) s1 = sc;
                 else if (i == 2u) s2 = sc;
@@ -1530,12 +1558,12 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
 
                 #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
                 {
-                    float fpFadeAm = saturate((1.30 - fp) * 3.5);
+                    float fpFadeAm = saturate((1.20 - fp) * 4.0);
                     float effAm = (TZ_EFFECTIVE_ANTI_MOSAIC != 0) ? (saturate(_TZ_AntiMosaicStrength) * fpFadeAm) : 0.0;
-                    float fpFadeSr = saturate((1.25 - fp) * 2.5);
+                    float fpFadeSr = saturate((1.20 - fp) * 3.5);
                     float effSr = (TZ_EFFECTIVE_SUPERRES > 0) ? (saturate(_TZ_SuperResStrength) * fpFadeSr) : 0.0;
                     float effMn = (TZ_EFFECTIVE_MICRO_NORMAL > 0) ? (saturate(_TZ_MicroNormalStrength) * fpFadeSr) : 0.0;
-                    if (effAm > 0.02 || effSr > 0.01 || effMn > 0.01)
+                    [branch] if (fp <= 1.20 && (effAm > 0.02 || effSr > 0.01 || effMn > 0.01))
                     {
                         float uM1 = ((float)clamp(x0 - 1, 0, maxPix) + 0.5) * invRes;
                         float uP2 = ((float)clamp(x0 + 2, 0, maxPix) + 0.5) * invRes;
@@ -1570,7 +1598,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                             else qUv = float2(u11.x, vP2);
                             #endif
 
-                            float3 qc = TexZeroFetchAdaptiveVqUvCached(qUv, cKey, cPal, cSym).rgb;
+                            float3 qc = TexZeroFetchAdaptiveVqUvCached(qUv, cTileIdx, cTileHdr, cKey, cPal, cSym).rgb;
                             if (k == 0u) pL0 = qc;
                             else if (k == 1u) pL1 = qc;
                             else if (k == 2u) pR0 = qc;
@@ -1644,7 +1672,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                             [loop] for (uint k = 0u; k < 2u; k++)
                             {
                                 float2 tUv = (k == 0u) ? (ruv - tDir * (invRes * 0.55)) : (ruv + tDir * (invRes * 0.55));
-                                float4 tc = TexZeroFetchAdaptiveVqUvCached(tUv, cKey, cPal, cSym);
+                                float4 tc = TexZeroFetchAdaptiveVqUvCached(tUv, cTileIdx, cTileHdr, cKey, cPal, cSym);
                                 if (k == 0u) cT0 = tc;
                                 else cT1 = tc;
                             }
@@ -1789,12 +1817,26 @@ float3 TexZeroFetchResidualUv(float2 ruv, out uint outLevel)
     return TexZeroPickResTexel(rb, px & 3u, py & 3u);
 }
 
-float3 TexZeroFetchResidualUvCached(float2 ruv, inout uint cacheKey, inout TexZeroResBlock cacheBlk)
+float3 TexZeroFetchResidualUvCached(
+    float2 ruv,
+    inout uint cacheTileIdx, inout uint cacheTileHdr,
+    inout uint cacheKey, inout TexZeroResBlock cacheBlk)
 {
     ruv = saturate(ruv);
     uint tx = (uint)clamp((int)floor(ruv.x * 32.0), 0, 31);
     uint ty = (uint)clamp((int)floor(ruv.y * 32.0), 0, 31);
-    uint hdr16 = TexZeroReadResTileHeader16(tx, ty);
+    uint tileIdx = ty * 32u + tx;
+    uint hdr16;
+    #if !defined(TZ_DISABLE_TILE_HDR_CACHE)
+        if (tileIdx != cacheTileIdx)
+        {
+            cacheTileIdx = tileIdx;
+            cacheTileHdr = TexZeroReadResTileHeader16(tx, ty);
+        }
+        hdr16 = cacheTileHdr;
+    #else
+        hdr16 = TexZeroReadResTileHeader16(tx, ty);
+    #endif
     uint lvl = hdr16 >> 14u;
     if (lvl == 0u) return float3(0.0, 0.0, 0.0);
 
@@ -1890,13 +1932,15 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
             float2 q3 = isRgss ? (ruv + o3) : (colFirst ? u10 : u01);
 
             float3 s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            uint cTileIdx = tyC * 32u + txC;
+            uint cTileHdr = hdrC;
             uint cKey = 0xFFFFFFFFu;
             TexZeroResBlock cBlk = (TexZeroResBlock)0;
 
             [loop] for (uint i = 0u; i < 4u; i++)
             {
                 float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
-                float3 sr = TexZeroFetchResidualUvCached(sUv, cKey, cBlk);
+                float3 sr = TexZeroFetchResidualUvCached(sUv, cTileIdx, cTileHdr, cKey, cBlk);
                 if (i == 0u) s0 = sr;
                 else if (i == 1u) s1 = sr;
                 else if (i == 2u) s2 = sr;
@@ -1917,12 +1961,12 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
 
                 #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
                 {
-                    float fpFadeAm = saturate((1.30 - fp) * 3.5);
+                    float fpFadeAm = saturate((1.20 - fp) * 4.0);
                     float effAm = (TZ_EFFECTIVE_ANTI_MOSAIC != 0) ? (saturate(_TZ_AntiMosaicStrength) * fpFadeAm) : 0.0;
-                    float fpFadeSr = saturate((1.25 - fp) * 2.5);
+                    float fpFadeSr = saturate((1.20 - fp) * 3.5);
                     float effSr = (TZ_EFFECTIVE_SUPERRES > 0) ? (saturate(_TZ_SuperResStrength) * fpFadeSr) : 0.0;
                     float effMn = (TZ_EFFECTIVE_MICRO_NORMAL > 0) ? (saturate(_TZ_MicroNormalStrength) * fpFadeSr) : 0.0;
-                    if (effAm > 0.02 || effSr > 0.01 || effMn > 0.01)
+                    [branch] if (fp <= 1.20 && (effAm > 0.02 || effSr > 0.01 || effMn > 0.01))
                     {
                         float uM1 = ((float)clamp(x0 - 1, 0, maxPix) + 0.5) * invRes;
                         float uP2 = ((float)clamp(x0 + 2, 0, maxPix) + 0.5) * invRes;
@@ -1957,7 +2001,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                             else qUv = float2(u11.x, vP2);
                             #endif
 
-                            float3 qc = saturate(baseRgb + TexZeroFetchResidualUvCached(qUv, cKey, cBlk));
+                            float3 qc = saturate(baseRgb + TexZeroFetchResidualUvCached(qUv, cTileIdx, cTileHdr, cKey, cBlk));
                             if (k == 0u) pL0 = qc;
                             else if (k == 1u) pL1 = qc;
                             else if (k == 2u) pR0 = qc;
@@ -2031,7 +2075,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                             [loop] for (uint k = 0u; k < 2u; k++)
                             {
                                 float2 tUv = (k == 0u) ? (ruv - tDir * (invRes * 0.55)) : (ruv + tDir * (invRes * 0.55));
-                                float3 tc = saturate(baseRgb + TexZeroFetchResidualUvCached(tUv, cKey, cBlk));
+                                float3 tc = saturate(baseRgb + TexZeroFetchResidualUvCached(tUv, cTileIdx, cTileHdr, cKey, cBlk));
                                 if (k == 0u) cT0 = tc;
                                 else cT1 = tc;
                             }

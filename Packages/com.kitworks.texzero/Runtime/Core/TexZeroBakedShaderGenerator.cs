@@ -73,6 +73,7 @@ namespace KitWorks.TexZero.Core
         public bool EnableAntiMosaic = true;
         public float AntiMosaicStrength = 0.85f;
         public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
+        public bool DisableTileHeaderCache = false; // Phase 10 #1 diagnostics/testing: verifies 0.0000 diff parity & GPU ablation
 
         // Phase 9: High-Resolution Expression (+0.00 MB VRAM)
         public TexZeroSuperResMode SuperResMode = TexZeroSuperResMode.Off;
@@ -206,6 +207,10 @@ namespace KitWorks.TexZero.Core
             if (payload.DisableBlockShare)
             {
                 defines.AppendLine("        #define TZ_DISABLE_BLOCK_SHARE 1");
+            }
+            if (payload.DisableTileHeaderCache)
+            {
+                defines.AppendLine("        #define TZ_DISABLE_TILE_HDR_CACHE 1");
             }
             if (payload.BlockFilter == TexZeroBlockFilter.Point1Sample)
             {
