@@ -37,6 +37,10 @@
     #define TZ_PROC_DETAIL_MODE 0
 #endif
 
+#ifndef TZ_PROC_DETAIL_APPROX
+    #define TZ_PROC_DETAIL_APPROX 1
+#endif
+
 #ifndef TZ_GPU_PERF_TIER
     #define TZ_GPU_PERF_TIER 0
 #endif
@@ -895,6 +899,25 @@ void TexZeroApplyUltraFastQuadPost(
 #endif
 
 #if TZ_EFFECTIVE_PROC_DETAIL > 0
+#if TZ_PROC_DETAIL_APPROX > 0
+// Phase 10 #4: Zero-trig period-1 parabolic wave approximation (0 sin/cos instructions -> pure frac/abs/mad!)
+// s = -4*t*(1-|t|) matches sin(2*pi*x) in [-1, 1] (max err ~0.056, C1 continuous),
+// c = 2*|t| - 1 matches cos(2*pi*x) & is the exact normalized derivative ds/d(2*pi*x)!
+float TexZeroFastSin01(float x)
+{
+    float t = frac(x) * 2.0 - 1.0;
+    return -4.0 * t * (1.0 - abs(t));
+}
+
+void TexZeroFastSinCos01(float x, out float s, out float c)
+{
+    float t = frac(x) * 2.0 - 1.0;
+    float at = abs(t);
+    s = -4.0 * t * (1.0 - at);
+    c = 2.0 * at - 1.0;
+}
+#endif
+
 void TexZeroApplyProceduralDetail(float2 ruv, float2 duvdx, float2 duvdy, inout float3 colRgb, inout float2 outMicroGrad)
 {
     float baseStr = saturate(_TZ_ProcDetailStrength) * saturate(_TZ_MicroDetailParams.w);
@@ -909,49 +932,97 @@ void TexZeroApplyProceduralDetail(float2 ruv, float2 duvdx, float2 duvdy, inout 
     float axLen = length(axis);
     axis = (axLen > 1e-4) ? (axis / axLen) : float2(0.0, 1.0);
     float2 perp = float2(-axis.y, axis.x);
-    const float twoPi = 6.2831853;
 
-    #if TZ_EFFECTIVE_PROC_DETAIL == 2
-        // HairStrands: anisotropic organic cuticle strands aligned with source dominant tangent
-        float sAlong = dot(ruv, axis);
-        float sAcross = dot(ruv, perp);
-        float wobble = 0.16 * sin(sAlong * 18.0 + sin(sAcross * 37.0));
-        float p1 = (sAcross * freq + wobble) * twoPi;
-        float p2 = (sAcross * freq * 1.73 + sAlong * 7.0) * twoPi;
-        float p3 = (sAcross * freq * 2.91 - sAlong * 11.0) * twoPi;
+    #if TZ_PROC_DETAIL_APPROX > 0
+        const float invTwoPi = 0.15915494;
+        #if TZ_EFFECTIVE_PROC_DETAIL == 2
+            // HairStrands (FastParabolicWave: 0 sin/cos!)
+            float sAlong = dot(ruv, axis);
+            float sAcross = dot(ruv, perp);
+            float wobble = 0.16 * TexZeroFastSin01(sAlong * (18.0 * invTwoPi) + TexZeroFastSin01(sAcross * (37.0 * invTwoPi)) * invTwoPi);
+            float s1, c1, s2, c2, s3, c3;
+            TexZeroFastSinCos01(sAcross * freq + wobble, s1, c1);
+            TexZeroFastSinCos01(sAcross * freq * 1.73 + sAlong * 7.0, s2, c2);
+            TexZeroFastSinCos01(sAcross * freq * 2.91 - sAlong * 11.0, s3, c3);
 
-        float h = 0.55 * sin(p1) + 0.30 * sin(p2) + 0.15 * sin(p3);
-        float dh = 0.55 * cos(p1) + 0.30 * 1.73 * cos(p2) + 0.15 * 2.91 * cos(p3);
+            float h = 0.55 * s1 + 0.30 * s2 + 0.15 * s3;
+            float dh = 0.55 * c1 + 0.30 * 1.73 * c2 + 0.15 * 2.91 * c3;
 
-        // Subtle strand highlight/sheen + crisp anisotropic cuticle micro-normal
-        colRgb = saturate(colRgb * (1.0 + h * effStr * 0.042));
-        outMicroGrad += perp * (clamp(dh, -2.5, 2.5) * effStr * 0.11);
-    #elif TZ_EFFECTIVE_PROC_DETAIL == 3
-        // FabricWeave: interlaced orthogonal warp/weft cloth micro-weave
-        float uRot = dot(ruv, axis) * freq * twoPi;
-        float vRot = dot(ruv, perp) * freq * twoPi;
-        float su = sin(uRot), cu = cos(uRot);
-        float sv = sin(vRot), cv = cos(vRot);
-        float cuh = cos(uRot * 0.5), suh = sin(uRot * 0.5);
-        float cvh = cos(vRot * 0.5), svh = sin(vRot * 0.5);
+            colRgb = saturate(colRgb * (1.0 + h * effStr * 0.042));
+            outMicroGrad += perp * (clamp(dh, -2.5, 2.5) * effStr * 0.11);
+        #elif TZ_EFFECTIVE_PROC_DETAIL == 3
+            // FabricWeave (FastParabolicWave: 0 sin/cos!)
+            float u01 = dot(ruv, axis) * freq;
+            float v01 = dot(ruv, perp) * freq;
+            float su, cu, sv, cv, suh, cuh, svh, cvh;
+            TexZeroFastSinCos01(u01, su, cu);
+            TexZeroFastSinCos01(v01, sv, cv);
+            TexZeroFastSinCos01(u01 * 0.5, suh, cuh);
+            TexZeroFastSinCos01(v01 * 0.5, svh, cvh);
 
-        float weave = 0.5 * (su * cvh + sv * cuh);
-        float dU = 0.5 * (cu * cvh - 0.5 * sv * suh);
-        float dV = 0.5 * (cv * cuh - 0.5 * su * svh);
-        float2 gUv = axis * dU + perp * dV;
+            float weave = 0.5 * (su * cvh + sv * cuh);
+            float dU = 0.5 * (cu * cvh - 0.5 * sv * suh);
+            float dV = 0.5 * (cv * cuh - 0.5 * su * svh);
+            float2 gUv = axis * dU + perp * dV;
 
-        colRgb = saturate(colRgb * (1.0 + weave * effStr * 0.036));
-        outMicroGrad += gUv * (effStr * 0.12);
-    #elif TZ_EFFECTIVE_PROC_DETAIL == 4
-        // FineGrain: delicate tri-harmonic analytical micro-grain for leather/metal/accessories
-        float2 q = ruv * freq * twoPi;
-        float g1 = sin(q.x + 0.6 * sin(q.y * 1.37));
-        float g2 = sin(q.y * 1.13 - 0.6 * sin(q.x * 1.49));
-        float h = 0.5 * (g1 + g2);
-        float2 gUv = float2(cos(q.x + 0.6 * sin(q.y * 1.37)), cos(q.y * 1.13 - 0.6 * sin(q.x * 1.49)));
+            colRgb = saturate(colRgb * (1.0 + weave * effStr * 0.036));
+            outMicroGrad += gUv * (effStr * 0.12);
+        #elif TZ_EFFECTIVE_PROC_DETAIL == 4
+            // FineGrain (FastParabolicWave: 0 sin/cos!)
+            float2 q01 = ruv * freq;
+            float pX = q01.x + (0.6 * invTwoPi) * TexZeroFastSin01(q01.y * 1.37);
+            float pY = q01.y * 1.13 - (0.6 * invTwoPi) * TexZeroFastSin01(q01.x * 1.49);
+            float g1, cg1, g2, cg2;
+            TexZeroFastSinCos01(pX, g1, cg1);
+            TexZeroFastSinCos01(pY, g2, cg2);
 
-        colRgb = saturate(colRgb * (1.0 + h * effStr * 0.028));
-        outMicroGrad += gUv * (effStr * 0.08);
+            float h = 0.5 * (g1 + g2);
+            colRgb = saturate(colRgb * (1.0 + h * effStr * 0.028));
+            outMicroGrad += float2(cg1, cg2) * (effStr * 0.08);
+        #endif
+    #else
+        const float twoPi = 6.2831853;
+        #if TZ_EFFECTIVE_PROC_DETAIL == 2
+            // HairStrands (ExactTrig)
+            float sAlong = dot(ruv, axis);
+            float sAcross = dot(ruv, perp);
+            float wobble = 0.16 * sin(sAlong * 18.0 + sin(sAcross * 37.0));
+            float p1 = (sAcross * freq + wobble) * twoPi;
+            float p2 = (sAcross * freq * 1.73 + sAlong * 7.0) * twoPi;
+            float p3 = (sAcross * freq * 2.91 - sAlong * 11.0) * twoPi;
+
+            float h = 0.55 * sin(p1) + 0.30 * sin(p2) + 0.15 * sin(p3);
+            float dh = 0.55 * cos(p1) + 0.30 * 1.73 * cos(p2) + 0.15 * 2.91 * cos(p3);
+
+            colRgb = saturate(colRgb * (1.0 + h * effStr * 0.042));
+            outMicroGrad += perp * (clamp(dh, -2.5, 2.5) * effStr * 0.11);
+        #elif TZ_EFFECTIVE_PROC_DETAIL == 3
+            // FabricWeave (ExactTrig)
+            float uRot = dot(ruv, axis) * freq * twoPi;
+            float vRot = dot(ruv, perp) * freq * twoPi;
+            float su = sin(uRot), cu = cos(uRot);
+            float sv = sin(vRot), cv = cos(vRot);
+            float cuh = cos(uRot * 0.5), suh = sin(uRot * 0.5);
+            float cvh = cos(vRot * 0.5), svh = sin(vRot * 0.5);
+
+            float weave = 0.5 * (su * cvh + sv * cuh);
+            float dU = 0.5 * (cu * cvh - 0.5 * sv * suh);
+            float dV = 0.5 * (cv * cuh - 0.5 * su * svh);
+            float2 gUv = axis * dU + perp * dV;
+
+            colRgb = saturate(colRgb * (1.0 + weave * effStr * 0.036));
+            outMicroGrad += gUv * (effStr * 0.12);
+        #elif TZ_EFFECTIVE_PROC_DETAIL == 4
+            // FineGrain (ExactTrig)
+            float2 q = ruv * freq * twoPi;
+            float g1 = sin(q.x + 0.6 * sin(q.y * 1.37));
+            float g2 = sin(q.y * 1.13 - 0.6 * sin(q.x * 1.49));
+            float h = 0.5 * (g1 + g2);
+            float2 gUv = float2(cos(q.x + 0.6 * sin(q.y * 1.37)), cos(q.y * 1.13 - 0.6 * sin(q.x * 1.49)));
+
+            colRgb = saturate(colRgb * (1.0 + h * effStr * 0.028));
+            outMicroGrad += gUv * (effStr * 0.08);
+        #endif
     #endif
 }
 #endif

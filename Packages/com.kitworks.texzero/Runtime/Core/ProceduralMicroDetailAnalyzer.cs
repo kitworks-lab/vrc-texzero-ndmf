@@ -287,6 +287,30 @@ namespace KitWorks.TexZero.Core
             }
         }
 
+        /// <summary>
+        /// Phase 10 #4: Exact C# parity helper for zero-trig period-1 parabolic sine approximation
+        /// matching TexZeroFastSin01 in TexZeroBlockCommon.hlsl (max abs error ~0.056 vs sin(2*pi*x)).
+        /// </summary>
+        public static float FastParabolicSin01(float x)
+        {
+            float f = x - (float)Math.Floor(x);
+            float t = f * 2.0f - 1.0f;
+            return -4.0f * t * (1.0f - Math.Abs(t));
+        }
+
+        /// <summary>
+        /// Phase 10 #4: Exact C# parity helper for period-1 parabolic sine &amp; normalized analytical derivative
+        /// (triangle wave matching cos(2*pi*x) in [-1, 1]) matching TexZeroFastSinCos01 in HLSL.
+        /// </summary>
+        public static void FastParabolicSinCos01(float x, out float sinApprox, out float cosApprox)
+        {
+            float f = x - (float)Math.Floor(x);
+            float t = f * 2.0f - 1.0f;
+            float at = Math.Abs(t);
+            sinApprox = -4.0f * t * (1.0f - at);
+            cosApprox = 2.0f * at - 1.0f;
+        }
+
         private static bool ContainsIgnoreCase(string text, string keyword)
         {
             return !string.IsNullOrEmpty(text) &&

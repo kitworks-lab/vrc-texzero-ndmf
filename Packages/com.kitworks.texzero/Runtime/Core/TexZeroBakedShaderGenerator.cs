@@ -75,8 +75,9 @@ namespace KitWorks.TexZero.Core
         public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
         public bool DisableTileHeaderCache = false; // Phase 10 #1 diagnostics/testing: verifies 0.0000 diff parity & GPU ablation
 
-        // Phase 10: GPU Perf Tier (#2 BalancedFast5 / #3 UltraFastQuad)
+        // Phase 10: GPU Perf Tier (#2 BalancedFast5 / #3 UltraFastQuad) & #4 Parabolic Wave Detail Approx
         public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
+        public bool ProceduralDetailFastApprox = true;
 
         // Phase 9: High-Resolution Expression (+0.00 MB VRAM)
         public TexZeroSuperResMode SuperResMode = TexZeroSuperResMode.Off;
@@ -182,6 +183,7 @@ namespace KitWorks.TexZero.Core
             defines.AppendLine("        #define TZ_SUPERRES_MODE " + effSuperResMode);
             defines.AppendLine("        #define TZ_MICRO_NORMAL_ENABLED " + (effMicroNormal ? "1" : "0"));
             defines.AppendLine("        #define TZ_PROC_DETAIL_MODE " + effProcDetail);
+            defines.AppendLine("        #define TZ_PROC_DETAIL_APPROX " + (payload.ProceduralDetailFastApprox ? "1" : "0"));
             defines.AppendLine("        #define TZ_GPU_PERF_TIER " + (int)payload.GpuPerfTier);
             if (srCnnActive)
             {
