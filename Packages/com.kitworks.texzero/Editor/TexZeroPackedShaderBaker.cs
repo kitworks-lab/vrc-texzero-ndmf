@@ -696,28 +696,11 @@ namespace KitWorks.TexZero.Editor
             try
             {
                 TexZeroAvatarGuardScanResult guardScan = TexZeroAnimationGuard.ScanAvatar(optimizer.gameObject);
-                Renderer[] renderers = optimizer.GetComponentsInChildren<Renderer>(true);
-                var materialUsers = new Dictionary<Material, List<(Renderer, int)>>();
-                var orderedMaterials = new List<Material>();
-
-                for (int r = 0; r < renderers.Length; r++)
-                {
-                    if (renderers[r] == null) continue;
-                    Material[] mats = renderers[r].sharedMaterials;
-                    if (mats == null) continue;
-                    for (int sm = 0; sm < mats.Length; sm++)
-                    {
-                        Material m = mats[sm];
-                        if (m == null || !TexZeroShaderResolver.IsLilToonCompatible(m.shader)) continue;
-                        if (!materialUsers.TryGetValue(m, out var list))
-                        {
-                            list = new List<(Renderer, int)>();
-                            materialUsers[m] = list;
-                            orderedMaterials.Add(m);
-                        }
-                        list.Add((renderers[r], sm));
-                    }
-                }
+                TexZeroMaterialConverter.CollectAvatarMaterials(
+                    optimizer.gameObject,
+                    out Dictionary<Material, List<(Renderer renderer, int submeshIndex)>> materialUsers,
+                    out List<Material> orderedMaterials,
+                    out _);
 
                 int alreadyCachedCount = 0;
                 var pendingList = new List<PendingBakedShader>(orderedMaterials.Count);
@@ -725,14 +708,24 @@ namespace KitWorks.TexZero.Editor
                 Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
                     optimizer, orderedMaterials, materialUsers);
 
+                // Pass 1: Build ALL bake plans first (identical read/analysis order to NDMF Execute, zero cross-material cache drift)
+                var plans = new List<(TexZeroMaterialBakePlan plan, List<(Renderer renderer, int submeshIndex)> users)>(orderedMaterials.Count);
                 for (int i = 0; i < orderedMaterials.Count; i++)
                 {
                     Material m = orderedMaterials[i];
                     TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(m);
                     TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(m);
-                    List<(Renderer, int)> users = materialUsers[m];
+                    List<(Renderer renderer, int submeshIndex)> users = materialUsers[m];
                     TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(
                         m, optimizer, rule, users, guard, resolvedFocalFaceMat, m);
+                    plans.Add((plan, users));
+                }
+
+                // Pass 2: Encode pending blob shaders
+                for (int i = 0; i < plans.Count; i++)
+                {
+                    TexZeroMaterialBakePlan plan = plans[i].plan;
+                    List<(Renderer renderer, int submeshIndex)> users = plans[i].users;
                     if (!plan.NeedsBakedBlobShader) continue;
 
                     if (optimizer.BakedShaderCache != null &&

@@ -13,20 +13,38 @@ namespace KitWorks.TexZero.Editor
             public readonly int TextureId;
             public readonly bool LinearRead;
             public readonly bool IsNormalMap;
+            public readonly int DesiredWidth;
+            public readonly int DesiredHeight;
 
-            public ReadCacheKey(int textureId, bool linearRead, bool isNormalMap)
+            public ReadCacheKey(int textureId, bool linearRead, bool isNormalMap, int desiredWidth, int desiredHeight)
             {
                 TextureId = textureId;
                 LinearRead = linearRead;
                 IsNormalMap = isNormalMap;
+                DesiredWidth = desiredWidth;
+                DesiredHeight = desiredHeight;
             }
 
             public bool Equals(ReadCacheKey other) =>
-                TextureId == other.TextureId && LinearRead == other.LinearRead && IsNormalMap == other.IsNormalMap;
+                TextureId == other.TextureId &&
+                LinearRead == other.LinearRead &&
+                IsNormalMap == other.IsNormalMap &&
+                DesiredWidth == other.DesiredWidth &&
+                DesiredHeight == other.DesiredHeight;
 
             public override bool Equals(object obj) => obj is ReadCacheKey other && Equals(other);
 
-            public override int GetHashCode() => (TextureId * 397) ^ ((LinearRead ? 1 : 0) | (IsNormalMap ? 2 : 0));
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = TextureId;
+                    h = (h * 397) ^ ((LinearRead ? 1 : 0) | (IsNormalMap ? 2 : 0));
+                    h = (h * 397) ^ DesiredWidth;
+                    h = (h * 397) ^ DesiredHeight;
+                    return h;
+                }
+            }
         }
 
         private static int _readSessionDepth;
@@ -84,14 +102,14 @@ namespace KitWorks.TexZero.Editor
 
             int desiredW = Math.Min(srcW, maxWorkingSize);
             int desiredH = Math.Min(srcH, maxWorkingSize);
-            var cacheKey = new ReadCacheKey(texture.GetInstanceID(), linearRead, isNormalMap);
+            // Key by exact (TextureId, LinearRead, IsNormalMap, desiredW, desiredH) so GPU Graphics.Blit at 256px
+            // is NEVER silently replaced by CPU ResizeBilinear(256,256) from a 2048px read (prevents ±1 LSB hash drift
+            // when multiple materials share the same _MainTex, e.g. Manuka_face + Manuka_option!).
+            var cacheKey = new ReadCacheKey(texture.GetInstanceID(), linearRead, isNormalMap, desiredW, desiredH);
 
             if (_readSessionDepth > 0 && _sessionReadCache.TryGetValue(cacheKey, out RgbaImage cached))
             {
-                if (cached.Width == desiredW && cached.Height == desiredH)
-                    return cached;
-                if (cached.Width >= desiredW && cached.Height >= desiredH)
-                    return cached.ResizeBilinear(desiredW, desiredH);
+                return cached;
             }
 
             bool isDxt5nm = false;

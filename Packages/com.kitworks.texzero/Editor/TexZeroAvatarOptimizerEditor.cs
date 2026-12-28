@@ -1181,51 +1181,42 @@ namespace KitWorks.TexZero.Editor
             _scanned = true;
             if (optimizer == null) return;
 
-            _lastGuardScan = TexZeroAnimationGuard.ScanAvatar(optimizer.gameObject);
-            Renderer[] renderers = optimizer.GetComponentsInChildren<Renderer>(true);
-            var materialUsers = new Dictionary<Material, List<(Renderer, int)>>();
-            var ordered = new List<Material>();
-
-            for (int r = 0; r < renderers.Length; r++)
+            TexZeroTextureReader.BeginReadSession();
+            try
             {
-                if (renderers[r] == null) continue;
-                Material[] mats = renderers[r].sharedMaterials;
-                if (mats == null) continue;
-                for (int sm = 0; sm < mats.Length; sm++)
+                _lastGuardScan = TexZeroAnimationGuard.ScanAvatar(optimizer.gameObject);
+                TexZeroMaterialConverter.CollectAvatarMaterials(
+                    optimizer.gameObject,
+                    out Dictionary<Material, List<(Renderer renderer, int submeshIndex)>> materialUsers,
+                    out List<Material> ordered,
+                    out _);
+
+                Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
+                    optimizer, ordered, materialUsers);
+
+                for (int i = 0; i < ordered.Count; i++)
                 {
-                    Material m = mats[sm];
-                    if (m == null || !TexZeroShaderResolver.IsLilToonCompatible(m.shader)) continue;
-                    if (!materialUsers.TryGetValue(m, out var list))
+                    Material m = ordered[i];
+                    Texture2D mainTex = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") as Texture2D : null;
+                    TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(m);
+                    TexZeroMaterialGuardInfo guard = _lastGuardScan.GetGuardForMaterial(m);
+                    TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(
+                        m, optimizer, rule, materialUsers[m], guard, resolvedFocalFaceMat, m);
+
+                    _rows.Add(new MaterialScanRow
                     {
-                        list = new List<(Renderer, int)>();
-                        materialUsers[m] = list;
-                        ordered.Add(m);
-                    }
-                    list.Add((renderers[r], sm));
+                        Material = m,
+                        MainTex = mainTex,
+                        OriginalBytes = TexZeroMaterialConverter.MeasureMaterialTextureBytes(m),
+                        Plan = plan,
+                        Guard = guard,
+                        Users = materialUsers[m]
+                    });
                 }
             }
-
-            Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
-                optimizer, ordered, materialUsers);
-
-            for (int i = 0; i < ordered.Count; i++)
+            finally
             {
-                Material m = ordered[i];
-                Texture2D mainTex = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") as Texture2D : null;
-                TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(m);
-                TexZeroMaterialGuardInfo guard = _lastGuardScan.GetGuardForMaterial(m);
-                TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(
-                    m, optimizer, rule, materialUsers[m], guard, resolvedFocalFaceMat, m);
-
-                _rows.Add(new MaterialScanRow
-                {
-                    Material = m,
-                    MainTex = mainTex,
-                    OriginalBytes = TexZeroMaterialConverter.MeasureMaterialTextureBytes(m),
-                    Plan = plan,
-                    Guard = guard,
-                    Users = materialUsers[m]
-                });
+                TexZeroTextureReader.EndReadSession();
             }
         }
     }

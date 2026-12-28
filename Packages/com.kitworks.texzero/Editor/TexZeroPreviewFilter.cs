@@ -118,58 +118,80 @@ namespace KitWorks.TexZero.Editor
             var node = new TexZeroPreviewNode();
             var materialClones = new Dictionary<Material, Material>();
             var meshReplacements = new Dictionary<Mesh, Mesh>();
-            Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
-                opt, orderedMaterials, materialUsers);
+            var rendererMeshClones = new Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)>();
 
-            for (int i = 0; i < orderedMaterials.Count; i++)
+            TexZeroTextureReader.BeginReadSession();
+            try
             {
-                Material srcMat = orderedMaterials[i];
-                TexZeroMaterialRule rule = opt.FindRuleForMaterial(srcMat);
-                TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
+                Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
+                    opt, orderedMaterials, materialUsers);
 
-                var clonedMat = new Material(srcMat)
+                var plans = new TexZeroMaterialBakePlan[orderedMaterials.Count];
+                for (int i = 0; i < orderedMaterials.Count; i++)
                 {
-                    name = srcMat.name + "_TexZeroPreview",
-                    hideFlags = HideFlags.HideAndDontSave
-                };
+                    Material srcMat = orderedMaterials[i];
+                    TexZeroMaterialRule rule = opt.FindRuleForMaterial(srcMat);
+                    TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
+                    plans[i] = TexZeroMaterialConverter.BuildBakePlan(
+                        srcMat, opt, rule, materialUsers[srcMat], guard, resolvedFocalFaceMat, srcMat);
+                }
 
-                TexZeroMaterialReportEntry entry = TexZeroMaterialConverter.ConvertClonedMaterial(
-                    clonedMat,
-                    opt,
-                    rule,
-                    materialUsers[srcMat],
-                    meshReplacements,
-                    (oldObj, newObj) =>
+                for (int i = 0; i < orderedMaterials.Count; i++)
+                {
+                    Material srcMat = orderedMaterials[i];
+                    TexZeroMaterialRule rule = opt.FindRuleForMaterial(srcMat);
+                    TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
+
+                    var clonedMat = new Material(srcMat)
                     {
-                        if (newObj is Mesh m)
-                        {
-                            m.hideFlags = HideFlags.HideAndDontSave;
-                            node.TrackDisposable(m);
-                        }
-                        else if (newObj is Texture2D t)
-                        {
-                            t.hideFlags = HideFlags.HideAndDontSave;
-                            node.TrackDisposable(t);
-                        }
-                    },
-                    guard,
-                    isPreviewMode: true,
-                    resolvedFocalFaceMat: resolvedFocalFaceMat,
-                    sourceMaterialIdentity: srcMat);
+                        name = srcMat.name + "_TexZeroPreview",
+                        hideFlags = HideFlags.HideAndDontSave
+                    };
 
-                bool changed = entry.AppliedMode != TexZeroMode.KeepTexture
-                            || entry.FoldedSecondarySlots > 0
-                            || entry.BakedSecondarySlots > 0
-                            || entry.ReducedOrStrippedSecondarySlots > 0;
-                if (changed)
-                {
-                    node.TrackDisposable(clonedMat);
-                    materialClones[srcMat] = clonedMat;
+                    TexZeroMaterialReportEntry entry = TexZeroMaterialConverter.ConvertClonedMaterial(
+                        clonedMat,
+                        opt,
+                        rule,
+                        materialUsers[srcMat],
+                        meshReplacements,
+                        (oldObj, newObj) =>
+                        {
+                            if (newObj is Mesh m)
+                            {
+                                m.hideFlags = HideFlags.HideAndDontSave;
+                                node.TrackDisposable(m);
+                            }
+                            else if (newObj is Texture2D t)
+                            {
+                                t.hideFlags = HideFlags.HideAndDontSave;
+                                node.TrackDisposable(t);
+                            }
+                        },
+                        guard,
+                        isPreviewMode: true,
+                        resolvedFocalFaceMat: resolvedFocalFaceMat,
+                        sourceMaterialIdentity: srcMat,
+                        precomputedPlan: plans[i],
+                        rendererMeshClones: rendererMeshClones);
+
+                    bool changed = entry.AppliedMode != TexZeroMode.KeepTexture
+                                || entry.FoldedSecondarySlots > 0
+                                || entry.BakedSecondarySlots > 0
+                                || entry.ReducedOrStrippedSecondarySlots > 0;
+                    if (changed)
+                    {
+                        node.TrackDisposable(clonedMat);
+                        materialClones[srcMat] = clonedMat;
+                    }
+                    else
+                    {
+                        UnityEngine.Object.DestroyImmediate(clonedMat);
+                    }
                 }
-                else
-                {
-                    UnityEngine.Object.DestroyImmediate(clonedMat);
-                }
+            }
+            finally
+            {
+                TexZeroTextureReader.EndReadSession();
             }
 
             if (materialClones.Count > 0)

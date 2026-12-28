@@ -39,6 +39,7 @@ namespace KitWorks.TexZero.Editor
     public sealed class TexZeroBuildReport
     {
         public readonly List<TexZeroMaterialReportEntry> Entries = new List<TexZeroMaterialReportEntry>();
+        public readonly List<string> SkippedNonLilToonMaterials = new List<string>();
         public long TotalOriginalBytes;
         public long TotalFinalBytes;
         public long UniqueAvatarOriginalBytes;
@@ -48,6 +49,7 @@ namespace KitWorks.TexZero.Editor
         public int GuardedMaterials;
         public int ScannedAnimatorControllers;
         public int ScannedAnimationClips;
+        public int FallbackMaterials;
 
         public long SavedBytes => Math.Max(0L, TotalOriginalBytes - TotalFinalBytes);
         public long UniqueAvatarSavedBytes => Math.Max(0L, UniqueAvatarOriginalBytes - UniqueAvatarFinalBytes);
@@ -243,6 +245,50 @@ namespace KitWorks.TexZero.Editor
         };
 
         /// <summary>
+        /// Single source of truth for collecting all lilToon-compatible materials (including inactive GameObjects
+        /// and auxiliary/option parts) plus skipped non-lilToon materials across an avatar hierarchy.
+        /// Used identically by PreBakeAllEligibleMaterials, TexZeroPlugin.Execute, TexZeroPreviewFilter, and Inspector Scan.
+        /// </summary>
+        public static void CollectAvatarMaterials(
+            GameObject avatarRoot,
+            out Dictionary<Material, List<(Renderer renderer, int submeshIndex)>> materialUsers,
+            out List<Material> orderedMaterials,
+            out List<Material> skippedNonLilToonMaterials)
+        {
+            materialUsers = new Dictionary<Material, List<(Renderer renderer, int submeshIndex)>>();
+            orderedMaterials = new List<Material>();
+            skippedNonLilToonMaterials = new List<Material>();
+            if (avatarRoot == null) return;
+
+            var seenSkipped = new HashSet<Material>();
+            Renderer[] renderers = avatarRoot.GetComponentsInChildren<Renderer>(true);
+            for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
+            {
+                Renderer r = renderers[rIdx];
+                if (r == null) continue;
+                Material[] mats = r.sharedMaterials;
+                if (mats == null) continue;
+                for (int sm = 0; sm < mats.Length; sm++)
+                {
+                    Material m = mats[sm];
+                    if (m == null) continue;
+                    if (!TexZeroShaderResolver.IsLilToonCompatible(m.shader))
+                    {
+                        if (seenSkipped.Add(m)) skippedNonLilToonMaterials.Add(m);
+                        continue;
+                    }
+                    if (!materialUsers.TryGetValue(m, out var list))
+                    {
+                        list = new List<(Renderer, int)>();
+                        materialUsers[m] = list;
+                        orderedMaterials.Add(m);
+                    }
+                    list.Add((r, sm));
+                }
+            }
+        }
+
+        /// <summary>
         /// Phase 12 deterministic single-threaded focal Face/Eye material selector for HybridFaceTex2D_ZeroRest.
         /// Uses image statistics (bimodal smooth-skin + compact dark eye/lash cluster) and BlendShape count as primary axes.
         /// </summary>
@@ -376,8 +422,11 @@ namespace KitWorks.TexZero.Editor
 
             Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
             plan.MainTex = mainTex;
+            // Always use sourceMaterialIdentity (pre-clone name without "_TexZero" / "_TexZeroPreview") for name-based checks
+            // so PreBake, NDMF Build, and Live Preview produce 100% identical plans and CompositeBakeHashes!
+            Material identityMatForChecks = sourceMaterialIdentity != null ? sourceMaterialIdentity : srcMat;
             plan.ProceduralDetailMode = optimizer.ResolveProceduralDetail(
-                rule, srcMat, mainTex, out plan.ProceduralDetailStrength, out plan.ProceduralDetailReason);
+                rule, identityMatForChecks, mainTex, out plan.ProceduralDetailStrength, out plan.ProceduralDetailReason);
             plan.OutlineSharesMain = mainTex != null && srcMat.HasProperty("_OutlineTex") && srcMat.GetTexture("_OutlineTex") == mainTex;
 
             bool hasMeshUsers = users != null && users.Count > 0;
@@ -403,7 +452,7 @@ namespace KitWorks.TexZero.Editor
 
                     if (effectiveMain == TexZeroMode.Auto)
                     {
-                        if (optimizer.IsDelicateProtectedMaterial(srcMat, mainTex))
+                        if (optimizer.IsDelicateProtectedMaterial(identityMatForChecks, mainTex))
                         {
                             effectiveMain = TexZeroMode.KeepTexture;
                             plan.AutoReason = optimizer.OptimizationProfile + " protected delicate part (" + mainTex.name + ")";
@@ -500,6 +549,17 @@ namespace KitWorks.TexZero.Editor
             Vector2 mainOff = srcMat.HasProperty("_MainTex") ? srcMat.GetTextureOffset("_MainTex") : Vector2.zero;
             bool identitySt = Mathf.Approximately(mainScale.x, 1f) && Mathf.Approximately(mainScale.y, 1f) &&
                               Mathf.Approximately(mainOff.x, 0f) && Mathf.Approximately(mainOff.y, 0f);
+
+            // VertexColorBake samples raw vertex UV0 and cannot represent tiled/offset _MainTex_ST or scrolling UVs.
+            if (effectiveMain == TexZeroMode.VertexColorBake && (!identitySt || hasScrollRotate))
+            {
+                effectiveMain = TexZeroMode.KeepTexture;
+                plan.EffectiveMainMode = TexZeroMode.KeepTexture;
+                plan.BakedMainKind = BakedMainEncodingKind.KeepTexture;
+                plan.GuardNote = string.IsNullOrEmpty(plan.GuardNote)
+                    ? "Avoided VertexColorBake due to non-identity _MainTex_ST / scroll (using KeepTexture)"
+                    : plan.GuardNote + "; Avoided VertexColorBake due to non-identity _MainTex_ST";
+            }
 
             // 1. Importance-Based UV Repacking (writes to UV0 directly when safe -> +0 B mesh overhead, else UV3 fallback!)
             bool wantUvRepack = optimizer.ResolveUvRepack(rule);
@@ -728,7 +788,9 @@ namespace KitWorks.TexZero.Editor
             TexZeroMaterialGuardInfo guard = null,
             bool isPreviewMode = false,
             Material resolvedFocalFaceMat = null,
-            Material sourceMaterialIdentity = null)
+            Material sourceMaterialIdentity = null,
+            TexZeroMaterialBakePlan precomputedPlan = null,
+            Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)> rendererMeshClones = null)
         {
             var entry = new TexZeroMaterialReportEntry
             {
@@ -738,7 +800,7 @@ namespace KitWorks.TexZero.Editor
                 OriginalTextureBytes = MeasureMaterialTextureBytes(clonedMat)
             };
 
-            TexZeroMaterialBakePlan plan = BuildBakePlan(
+            TexZeroMaterialBakePlan plan = precomputedPlan ?? BuildBakePlan(
                 clonedMat, optimizer, rule, users, guard, resolvedFocalFaceMat, sourceMaterialIdentity);
             entry.RequestedMode = plan.RequestedMainMode;
             entry.UsedActiveUvCrop = plan.MainUvCrop.IsCropped;
@@ -806,7 +868,7 @@ namespace KitWorks.TexZero.Editor
                     // Non-destructively write repacked UV0 (when safe, +0 B mesh overhead!) or UV3 onto cloned meshes (+0 tris, 100% BlendShapes!)
                     if (plan.UseRepackedUv && plan.RepackLayout != null && !plan.RepackLayout.WasSkipped && users != null)
                     {
-                        ApplyRepackedUvToMeshes(plan, users, meshReplacements, onAssetReplaced);
+                        ApplyRepackedUvToMeshes(plan, users, meshReplacements, rendererMeshClones, onAssetReplaced);
                         entry.UsedUvRepack = true;
                         entry.UsedUv0Overwrite = plan.UseUv0Overwrite;
                         entry.UvRepackAvgDensity = plan.RepackLayout.AverageDensityMultiplier;
@@ -886,7 +948,7 @@ namespace KitWorks.TexZero.Editor
             // Step 3: If not already converted via pre-baked blob shader, apply fixed-shader MainTex mode
             if (!usedBakedBlobShader)
             {
-                ApplyFixedShaderMainMode(clonedMat, optimizer, plan, preset, thresholds, users, meshReplacements, onAssetReplaced, entry, notes);
+                ApplyFixedShaderMainMode(clonedMat, optimizer, plan, preset, thresholds, users, meshReplacements, rendererMeshClones, onAssetReplaced, entry, notes);
             }
 
             // Step 4: In ExtremeZeroTex, also detach any inactive/orphaned texture slots (e.g. _MatCapTex when _UseMatCap==0)
@@ -934,6 +996,7 @@ namespace KitWorks.TexZero.Editor
             AutoThresholds thresholds,
             List<(Renderer renderer, int submeshIndex)> users,
             Dictionary<Mesh, Mesh> meshReplacements,
+            Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)> rendererMeshClones,
             Action<UnityEngine.Object, UnityEngine.Object> onAssetReplaced,
             TexZeroMaterialReportEntry entry,
             List<string> notes)
@@ -1229,18 +1292,40 @@ namespace KitWorks.TexZero.Editor
                     {
                         Renderer r = users[u].renderer;
                         int smIdx = users[u].submeshIndex;
-                        Mesh srcMesh = GetRendererMesh(r);
-                        if (srcMesh == null) continue;
+                        Mesh currentMesh = GetRendererMesh(r);
+                        if (currentMesh == null) continue;
 
-                        Mesh workingMesh = meshReplacements.TryGetValue(srcMesh, out Mesh existingClone) ? existingClone : srcMesh;
+                        Mesh origMesh = currentMesh;
+                        Mesh workingMesh;
+                        if (rendererMeshClones != null)
+                        {
+                            if (rendererMeshClones.TryGetValue(r, out var tracked) && tracked.clonedMesh != null)
+                            {
+                                origMesh = tracked.originalMesh;
+                                workingMesh = tracked.clonedMesh;
+                            }
+                            else
+                            {
+                                workingMesh = currentMesh;
+                            }
+                        }
+                        else
+                        {
+                            workingMesh = meshReplacements.TryGetValue(currentMesh, out Mesh existingClone) ? existingClone : currentMesh;
+                        }
+
                         MeshGeometryData geom = FromUnityMesh(workingMesh);
                         VertexColorBakeResult bake = VertexColorBaker.Bake(
                             geom, img, smIdx, preset.VertexMaxAddedTriangles, preset.VertexColorErrorThreshold);
 
                         Mesh bakedUnityMesh = ToUnityMesh(bake.BakedMesh, workingMesh);
-                        meshReplacements[srcMesh] = bakedUnityMesh;
+                        if (rendererMeshClones != null)
+                            rendererMeshClones[r] = (origMesh, bakedUnityMesh);
+                        else
+                            meshReplacements[origMesh] = bakedUnityMesh;
+
                         SetRendererMesh(r, bakedUnityMesh);
-                        onAssetReplaced?.Invoke(srcMesh, bakedUnityMesh);
+                        onAssetReplaced?.Invoke(origMesh, bakedUnityMesh);
 
                         totalAddedTris += bake.AddedTriangles;
                         totalBakeMs += bake.EncodeTimeMs;
@@ -1877,12 +1962,67 @@ namespace KitWorks.TexZero.Editor
             TexZeroMaterialBakePlan plan,
             List<(Renderer renderer, int submeshIndex)> users,
             Dictionary<Mesh, Mesh> meshReplacements,
+            Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)> rendererMeshClones,
             Action<UnityEngine.Object, UnityEngine.Object> onAssetReplaced)
         {
             if (plan.RepackLayout == null || plan.RepackSourceMeshes == null || plan.RepackSourceMeshes.Count == 0)
                 return;
 
-            // Build lookup from cloned meshes already produced in this build pass so multi-material meshes accumulate UVs in-place
+            // Phase 13: Per-renderer mesh clone isolation!
+            // When rendererMeshClones is supplied, each Renderer owns its cloned mesh so:
+            //   1. Multi-submesh renderers accumulate UV remaps cleanly onto ONE cloned mesh.
+            //   2. Two distinct Renderers sharing the same Mesh asset with DIFFERENT materials get SEPARATE clones
+            //      and NEVER overwrite each other's repacked UV0/UV3!
+            if (rendererMeshClones != null)
+            {
+                for (int r = 0; r < plan.RepackLayout.MeshRemaps.Count; r++)
+                {
+                    MeshUvRemap remap = plan.RepackLayout.MeshRemaps[r];
+                    if (remap.MeshIndex < 0 || remap.MeshIndex >= plan.RepackSourceMeshes.Count) continue;
+                    Mesh srcMesh = plan.RepackSourceMeshes[remap.MeshIndex];
+                    if (srcMesh == null) continue;
+
+                    var appliedRenderers = new HashSet<Renderer>();
+                    for (int u = 0; u < users.Count; u++)
+                    {
+                        Renderer rend = users[u].renderer;
+                        if (rend == null || !appliedRenderers.Add(rend)) continue;
+
+                        Mesh origForRend;
+                        Mesh targetMesh;
+                        bool newlyCloned = false;
+
+                        if (rendererMeshClones.TryGetValue(rend, out var tracked) && tracked.clonedMesh != null)
+                        {
+                            origForRend = tracked.originalMesh;
+                            if (origForRend != srcMesh) continue;
+                            targetMesh = tracked.clonedMesh;
+                        }
+                        else
+                        {
+                            Mesh curMesh = GetRendererMesh(rend);
+                            if (curMesh != srcMesh) continue;
+                            origForRend = srcMesh;
+                            // UnityEngine.Object.Instantiate preserves 100% of vertices, triangles, normals, tangents, boneWeights, bindposes, and ALL BlendShapes!
+                            targetMesh = UnityEngine.Object.Instantiate(srcMesh);
+                            targetMesh.name = srcMesh.name + (plan.UseUv0Overwrite ? "_TexZeroUV0" : "_TexZeroUV3");
+                            rendererMeshClones[rend] = (origForRend, targetMesh);
+                            newlyCloned = true;
+                        }
+
+                        WriteRepackedUvChannel(targetMesh, remap, plan.UseUv0Overwrite);
+
+                        if (GetRendererMesh(rend) != targetMesh)
+                            SetRendererMesh(rend, targetMesh);
+
+                        if (newlyCloned)
+                            onAssetReplaced?.Invoke(origForRend, targetMesh);
+                    }
+                }
+                return;
+            }
+
+            // Legacy fallback when caller passes only meshReplacements (backward compatibility)
             var existingClones = new HashSet<Mesh>();
             foreach (var kv in meshReplacements)
                 if (kv.Value != null) existingClones.Add(kv.Value);
@@ -1906,7 +2046,6 @@ namespace KitWorks.TexZero.Editor
                 }
                 else
                 {
-                    // UnityEngine.Object.Instantiate preserves 100% of vertices, triangles, normals, tangents, boneWeights, bindposes, and ALL BlendShapes!
                     targetMesh = UnityEngine.Object.Instantiate(srcMesh);
                     targetMesh.name = srcMesh.name + (plan.UseUv0Overwrite ? "_TexZeroUV0" : "_TexZeroUV3");
                     meshReplacements[srcMesh] = targetMesh;
@@ -1914,57 +2053,54 @@ namespace KitWorks.TexZero.Editor
                     newlyCloned = true;
                 }
 
-                int vCount = targetMesh.vertexCount;
-                if (plan.UseUv0Overwrite)
-                {
-                    // Phase 6: Direct UV0 overwrite on NDMF-cloned mesh (+0 bytes mesh overhead, mesh.uv4 stays empty!)
-                    Vector2[] uv0 = targetMesh.uv;
-                    if (uv0 == null || uv0.Length != vCount) uv0 = new Vector2[vCount];
-                    for (int i = 0; i < remap.VertexIndices.Length; i++)
-                    {
-                        int vi = remap.VertexIndices[i];
-                        if (vi >= 0 && vi < vCount)
-                            uv0[vi] = new Vector2(remap.RepackedUv[i].X, remap.RepackedUv[i].Y);
-                    }
-                    targetMesh.uv = uv0;
-                }
-                else
-                {
-                    Vector2[] uv3 = targetMesh.uv4;
-                    if (uv3 == null || uv3.Length != vCount)
-                    {
-                        uv3 = new Vector2[vCount];
-                        Vector2[] uv0 = targetMesh.uv;
-                        if (uv0 != null && uv0.Length == vCount)
-                            Array.Copy(uv0, uv3, vCount);
-                    }
+                WriteRepackedUvChannel(targetMesh, remap, plan.UseUv0Overwrite);
 
-                    for (int i = 0; i < remap.VertexIndices.Length; i++)
-                    {
-                        int vi = remap.VertexIndices[i];
-                        if (vi >= 0 && vi < vCount)
-                            uv3[vi] = new Vector2(remap.RepackedUv[i].X, remap.RepackedUv[i].Y);
-                    }
-
-                    targetMesh.uv4 = uv3;
-                }
-
-                // Bind cloned mesh to every renderer currently referencing srcMesh
                 for (int u = 0; u < users.Count; u++)
                 {
                     Renderer rend = users[u].renderer;
                     if (rend == null) continue;
                     Mesh cur = GetRendererMesh(rend);
                     if (cur == srcMesh && cur != targetMesh)
-                    {
                         SetRendererMesh(rend, targetMesh);
-                    }
                 }
 
                 if (newlyCloned)
-                {
                     onAssetReplaced?.Invoke(srcMesh, targetMesh);
+            }
+        }
+
+        private static void WriteRepackedUvChannel(Mesh targetMesh, MeshUvRemap remap, bool useUv0Overwrite)
+        {
+            int vCount = targetMesh.vertexCount;
+            if (useUv0Overwrite)
+            {
+                Vector2[] uv0 = targetMesh.uv;
+                if (uv0 == null || uv0.Length != vCount) uv0 = new Vector2[vCount];
+                for (int i = 0; i < remap.VertexIndices.Length; i++)
+                {
+                    int vi = remap.VertexIndices[i];
+                    if (vi >= 0 && vi < vCount)
+                        uv0[vi] = new Vector2(remap.RepackedUv[i].X, remap.RepackedUv[i].Y);
                 }
+                targetMesh.uv = uv0;
+            }
+            else
+            {
+                Vector2[] uv3 = targetMesh.uv4;
+                if (uv3 == null || uv3.Length != vCount)
+                {
+                    uv3 = new Vector2[vCount];
+                    Vector2[] uv0 = targetMesh.uv;
+                    if (uv0 != null && uv0.Length == vCount)
+                        Array.Copy(uv0, uv3, vCount);
+                }
+                for (int i = 0; i < remap.VertexIndices.Length; i++)
+                {
+                    int vi = remap.VertexIndices[i];
+                    if (vi >= 0 && vi < vCount)
+                        uv3[vi] = new Vector2(remap.RepackedUv[i].X, remap.RepackedUv[i].Y);
+                }
+                targetMesh.uv4 = uv3;
             }
         }
 

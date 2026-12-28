@@ -42,126 +42,144 @@ namespace KitWorks.TexZero.Editor
             var report = new TexZeroBuildReport();
             report.UniqueAvatarOriginalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out _);
 
-            // Scan FX / Gesture / Action / Additive / Base / Special / ModularAvatar animators for safety guards
-            TexZeroAvatarGuardScanResult guardScan = TexZeroAnimationGuard.ScanAvatar(avatarRoot);
-            report.ScannedAnimatorControllers = guardScan.ScannedControllers;
-            report.ScannedAnimationClips = guardScan.ScannedClips;
-
-            Renderer[] renderers = avatarRoot.GetComponentsInChildren<Renderer>(true);
-
-            // Map each unique lilToon-compatible Material to all (Renderer, submeshIndex) slots referencing it
-            var materialUsers = new Dictionary<Material, List<(Renderer renderer, int submeshIndex)>>();
-            var orderedMaterials = new List<Material>();
-
-            for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
+            TexZeroTextureReader.BeginReadSession();
+            try
             {
-                Renderer r = renderers[rIdx];
-                if (r == null) continue;
-                Material[] mats = r.sharedMaterials;
-                if (mats == null) continue;
-                for (int sm = 0; sm < mats.Length; sm++)
+                // Scan FX / Gesture / Action / Additive / Base / Special / ModularAvatar animators for safety guards
+                TexZeroAvatarGuardScanResult guardScan = TexZeroAnimationGuard.ScanAvatar(avatarRoot);
+                report.ScannedAnimatorControllers = guardScan.ScannedControllers;
+                report.ScannedAnimationClips = guardScan.ScannedClips;
+
+                // Use the exact same collection order as PreBakeAllEligibleMaterials (including inactive GameObjects)
+                TexZeroMaterialConverter.CollectAvatarMaterials(
+                    avatarRoot,
+                    out Dictionary<Material, List<(Renderer renderer, int submeshIndex)>> materialUsers,
+                    out List<Material> orderedMaterials,
+                    out List<Material> skippedNonLilToonMaterials);
+
+                for (int s = 0; s < skippedNonLilToonMaterials.Count; s++)
                 {
-                    Material m = mats[sm];
-                    if (m == null || !TexZeroShaderResolver.IsLilToonCompatible(m.shader)) continue;
-                    if (!materialUsers.TryGetValue(m, out var list))
+                    Material skipped = skippedNonLilToonMaterials[s];
+                    string shName = skipped != null && skipped.shader != null ? skipped.shader.name : "<null>";
+                    report.SkippedNonLilToonMaterials.Add($"{skipped?.name} ({shName})");
+                }
+                if (report.SkippedNonLilToonMaterials.Count > 0)
+                {
+                    Debug.Log($"[TexZero] Safely skipped {report.SkippedNonLilToonMaterials.Count} non-lilToon material(s): {string.Join(", ", report.SkippedNonLilToonMaterials)}");
+                }
+
+                var materialClones = new Dictionary<Material, Material>();
+                var meshReplacements = new Dictionary<Mesh, Mesh>();
+                var rendererMeshClones = new Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)>();
+                Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
+                    optimizer, orderedMaterials, materialUsers);
+
+                // Pass 1: Pre-compute ALL bake plans BEFORE mutating any mesh so shared/multi-submesh meshes
+                // produce 100% identical CompositeBakeHashes to PreBakeAllEligibleMaterials!
+                var plans = new TexZeroMaterialBakePlan[orderedMaterials.Count];
+                for (int i = 0; i < orderedMaterials.Count; i++)
+                {
+                    Material srcMat = orderedMaterials[i];
+                    TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(srcMat);
+                    TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
+                    plans[i] = TexZeroMaterialConverter.BuildBakePlan(
+                        srcMat, optimizer, rule, materialUsers[srcMat], guard, resolvedFocalFaceMat, srcMat);
+                }
+
+                Action<UnityEngine.Object, UnityEngine.Object> onReplaced = (oldObj, newObj) =>
+                {
+                    if (oldObj != null && newObj != null)
                     {
-                        list = new List<(Renderer, int)>();
-                        materialUsers[m] = list;
-                        orderedMaterials.Add(m);
-                    }
-                    list.Add((r, sm));
-                }
-            }
-
-            var materialClones = new Dictionary<Material, Material>();
-            var meshReplacements = new Dictionary<Mesh, Mesh>();
-            Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
-                optimizer, orderedMaterials, materialUsers);
-
-            Action<UnityEngine.Object, UnityEngine.Object> onReplaced = (oldObj, newObj) =>
-            {
-                if (oldObj != null && newObj != null)
-                {
-                    ObjectRegistry.RegisterReplacedObject(oldObj, newObj);
-                    if (context.AssetSaver != null)
-                    {
-                        context.AssetSaver.SaveAsset(newObj);
-                    }
-                }
-            };
-
-            for (int i = 0; i < orderedMaterials.Count; i++)
-            {
-                Material srcMat = orderedMaterials[i];
-                TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(srcMat);
-                TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
-
-                // Clone material non-destructively so source assets are NEVER modified
-                var clonedMat = new Material(srcMat);
-                clonedMat.name = srcMat.name + "_TexZero";
-
-                TexZeroMaterialReportEntry entry = TexZeroMaterialConverter.ConvertClonedMaterial(
-                    clonedMat,
-                    optimizer,
-                    rule,
-                    materialUsers[srcMat],
-                    meshReplacements,
-                    onReplaced,
-                    guard,
-                    isPreviewMode: false,
-                    resolvedFocalFaceMat: resolvedFocalFaceMat,
-                    sourceMaterialIdentity: srcMat);
-
-                report.Entries.Add(entry);
-                report.TotalOriginalBytes += entry.OriginalTextureBytes;
-                report.TotalFinalBytes += entry.FinalTextureBytes;
-                report.TotalAddedTriangles += entry.AddedTriangles;
-                if (entry.GuardTriggered) report.GuardedMaterials++;
-
-                bool changed = entry.AppliedMode != TexZeroMode.KeepTexture
-                            || entry.FoldedSecondarySlots > 0
-                            || entry.BakedSecondarySlots > 0
-                            || entry.ReducedOrStrippedSecondarySlots > 0;
-                if (changed)
-                {
-                    report.ConvertedMaterials++;
-                    materialClones[srcMat] = clonedMat;
-                    onReplaced(srcMat, clonedMat);
-                }
-                else
-                {
-                    UnityEngine.Object.DestroyImmediate(clonedMat);
-                }
-            }
-
-            // Rebind converted cloned materials onto renderers
-            if (materialClones.Count > 0)
-            {
-                for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
-                {
-                    Renderer r = renderers[rIdx];
-                    if (r == null) continue;
-                    Material[] mats = r.sharedMaterials;
-                    if (mats == null) continue;
-                    bool modified = false;
-                    for (int sm = 0; sm < mats.Length; sm++)
-                    {
-                        if (mats[sm] != null && materialClones.TryGetValue(mats[sm], out Material replacement))
+                        ObjectRegistry.RegisterReplacedObject(oldObj, newObj);
+                        if (context.AssetSaver != null)
                         {
-                            mats[sm] = replacement;
-                            modified = true;
+                            context.AssetSaver.SaveAsset(newObj);
                         }
                     }
-                    if (modified) r.sharedMaterials = mats;
-                }
-            }
+                };
 
-            report.UniqueAvatarFinalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out int finalTexCount);
-            LastBuildReport = report;
-            Debug.Log(
-                $"[TexZero] Processed {orderedMaterials.Count} lilToon material(s) ({report.ConvertedMaterials} converted, {report.GuardedMaterials} guarded across {report.ScannedAnimationClips} clips). " +
-                $"Avatar Unique Texture Memory: {VramEstimator.BytesToMegabytes(report.UniqueAvatarOriginalBytes):F2} MB -> {VramEstimator.BytesToMegabytes(report.UniqueAvatarFinalBytes):F2} MB " +
-                $"({finalTexCount} unique tex, Saved {VramEstimator.BytesToMegabytes(report.UniqueAvatarSavedBytes):F2} MB, +{report.TotalAddedTriangles} tris).");
+                // Pass 2: Convert materials and apply per-renderer isolated mesh clones
+                for (int i = 0; i < orderedMaterials.Count; i++)
+                {
+                    Material srcMat = orderedMaterials[i];
+                    TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(srcMat);
+                    TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
+
+                    // Clone material non-destructively so source assets are NEVER modified
+                    var clonedMat = new Material(srcMat);
+                    clonedMat.name = srcMat.name + "_TexZero";
+
+                    TexZeroMaterialReportEntry entry = TexZeroMaterialConverter.ConvertClonedMaterial(
+                        clonedMat,
+                        optimizer,
+                        rule,
+                        materialUsers[srcMat],
+                        meshReplacements,
+                        onReplaced,
+                        guard,
+                        isPreviewMode: false,
+                        resolvedFocalFaceMat: resolvedFocalFaceMat,
+                        sourceMaterialIdentity: srcMat,
+                        precomputedPlan: plans[i],
+                        rendererMeshClones: rendererMeshClones);
+
+                    report.Entries.Add(entry);
+                    report.TotalOriginalBytes += entry.OriginalTextureBytes;
+                    report.TotalFinalBytes += entry.FinalTextureBytes;
+                    report.TotalAddedTriangles += entry.AddedTriangles;
+                    if (entry.GuardTriggered) report.GuardedMaterials++;
+                    if (entry.UsedFallback) report.FallbackMaterials++;
+
+                    bool changed = entry.AppliedMode != TexZeroMode.KeepTexture
+                                || entry.FoldedSecondarySlots > 0
+                                || entry.BakedSecondarySlots > 0
+                                || entry.ReducedOrStrippedSecondarySlots > 0;
+                    if (changed)
+                    {
+                        report.ConvertedMaterials++;
+                        materialClones[srcMat] = clonedMat;
+                        onReplaced(srcMat, clonedMat);
+                    }
+                    else
+                    {
+                        UnityEngine.Object.DestroyImmediate(clonedMat);
+                    }
+                }
+
+                // Rebind converted cloned materials onto renderers (including inactive GameObjects)
+                Renderer[] renderers = avatarRoot.GetComponentsInChildren<Renderer>(true);
+                if (materialClones.Count > 0)
+                {
+                    for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
+                    {
+                        Renderer r = renderers[rIdx];
+                        if (r == null) continue;
+                        Material[] mats = r.sharedMaterials;
+                        if (mats == null) continue;
+                        bool modified = false;
+                        for (int sm = 0; sm < mats.Length; sm++)
+                        {
+                            if (mats[sm] != null && materialClones.TryGetValue(mats[sm], out Material replacement))
+                            {
+                                mats[sm] = replacement;
+                                modified = true;
+                            }
+                        }
+                        if (modified) r.sharedMaterials = mats;
+                    }
+                }
+
+                report.UniqueAvatarFinalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out int finalTexCount);
+                LastBuildReport = report;
+                Debug.Log(
+                    $"[TexZero] Processed {orderedMaterials.Count} lilToon material(s) ({report.ConvertedMaterials} converted, {report.GuardedMaterials} guarded, {report.FallbackMaterials} fallback, {report.SkippedNonLilToonMaterials.Count} non-lilToon skipped across {report.ScannedAnimationClips} clips). " +
+                    $"Avatar Unique Texture Memory: {VramEstimator.BytesToMegabytes(report.UniqueAvatarOriginalBytes):F2} MB -> {VramEstimator.BytesToMegabytes(report.UniqueAvatarFinalBytes):F2} MB " +
+                    $"({finalTexCount} unique tex, Saved {VramEstimator.BytesToMegabytes(report.UniqueAvatarSavedBytes):F2} MB, +{report.TotalAddedTriangles} tris).");
+            }
+            finally
+            {
+                TexZeroTextureReader.EndReadSession();
+            }
         }
     }
 }
