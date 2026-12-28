@@ -782,6 +782,118 @@ void TexZeroApplyPhase9PostFromStencil(
 }
 #endif
 
+//--------------------------------------------------------------------------------------------------
+// Phase 10 #3: UltraFastQuad (4-Tap Quad-Only Fast Path — 12~16 texels -> ONLY 4 texels!)
+// Completes C1 Hermite/Soft-Deblock, 0-fetch RCAS/Directional Edge/Fast5 SR-CNN & Micro-Normal
+// purely from the already-fetched 2x2 quad (c00, c10, c01, c11) with ZERO extra _TZ_Blob reads!
+//--------------------------------------------------------------------------------------------------
+#if TZ_GPU_PERF_TIER == 2
+void TexZeroApplyUltraFastQuadPost(
+    inout float3 colRgb,
+    float3 c00, float3 c10, float3 c01, float3 c11,
+    float tx, float ty, float fp,
+    float2 texCoord,
+    inout float2 outMicroGrad)
+{
+    float fpFadeAm = saturate((1.20 - fp) * 4.0);
+    float effAm = (TZ_EFFECTIVE_ANTI_MOSAIC != 0) ? (saturate(_TZ_AntiMosaicStrength) * fpFadeAm) : 0.0;
+    float fpFadeSr = saturate((1.20 - fp) * 3.5);
+    float effSr = (TZ_EFFECTIVE_SUPERRES > 0) ? (saturate(_TZ_SuperResStrength) * fpFadeSr) : 0.0;
+    float effMn = (TZ_EFFECTIVE_MICRO_NORMAL > 0) ? (saturate(_TZ_MicroNormalStrength) * fpFadeSr) : 0.0;
+
+    [branch] if (fp <= 1.20 && (effAm > 0.02 || effSr > 0.01 || effMn > 0.01))
+    {
+        float l00 = TexZeroLuma(c00), l10 = TexZeroLuma(c10), l01 = TexZeroLuma(c01), l11 = TexZeroLuma(c11);
+        float lMin = min(min(l00, l10), min(l01, l11));
+        float lMax = max(max(l00, l10), max(l01, l11));
+        float cRng = lMax - lMin;
+
+        #if TZ_EFFECTIVE_ANTI_MOSAIC
+        if (effAm > 0.02)
+        {
+            float proxX = TexZeroBlockEdgeProximity(texCoord.x);
+            float proxY = TexZeroBlockEdgeProximity(texCoord.y);
+            float maxProx = max(proxX, proxY);
+            float edgeW = smoothstep(0.06, 0.24, cRng);
+            float sx = tx * tx * (3.0 - 2.0 * tx);
+            float sy = ty * ty * (3.0 - 2.0 * ty);
+            float3 cHerm = lerp(lerp(c00, c10, sx), lerp(c01, c11, sx), sy);
+            float3 cAvg = 0.25 * (c00 + c10 + c01 + c11);
+            float3 cDeblk = lerp(colRgb, cAvg, saturate(effAm * maxProx * (1.0 - edgeW) * 0.42));
+            colRgb = lerp(cDeblk, cHerm, edgeW * effAm * 0.35);
+        }
+        #endif
+
+        [branch] if (cRng >= 0.015)
+        {
+            float dYdu = 0.5 * ((l10 + l11) - (l00 + l01));
+            float dYdv = 0.5 * ((l01 + l11) - (l00 + l10));
+
+            #if (TZ_EFFECTIVE_SUPERRES == 1) || (TZ_EFFECTIVE_SUPERRES == 2)
+            if (effSr > 0.01)
+            {
+                float coring = smoothstep(0.022, 0.075, cRng);
+                float3 rgbMin = min(min(c00, c10), min(c01, c11));
+                float3 rgbMax = max(max(c00, c10), max(c01, c11));
+                float3 cMean = 0.25 * (c00 + c10 + c01 + c11);
+
+                #if TZ_EFFECTIVE_SUPERRES == 2
+                    float gLenSq = dYdu * dYdu + dYdv * dYdv;
+                    if (gLenSq > 1e-5)
+                    {
+                        float2 nDir = float2(dYdu, dYdv) * rsqrt(gLenSq);
+                        float2 tDir = float2(-nDir.y, nDir.x);
+                        float2 p = float2(tx - 0.5, ty - 0.5);
+                        float pn = dot(p, nDir);
+                        float pt = dot(p, tDir);
+                        float aaHalf = clamp(fp * 0.55, 0.20, 0.48);
+                        float uNorm = saturate(pn / (2.0 * aaHalf) + 0.5);
+                        float pnSharp = (uNorm * uNorm * (3.0 - 2.0 * uNorm)) - 0.5;
+                        float2 uvW = saturate(nDir * pnSharp + tDir * pt + 0.5);
+                        float3 cDir = lerp(lerp(c00, c10, uvW.x), lerp(c01, c11, uvW.x), uvW.y);
+                        colRgb = lerp(colRgb, cDir, saturate(effSr * 0.55) * coring);
+                    }
+                #endif
+
+                float boost = saturate(effSr) * coring * 0.55;
+                colRgb = clamp(colRgb + (colRgb - cMean) * boost, rgbMin, rgbMax);
+            }
+            #elif (TZ_EFFECTIVE_SUPERRES == 3) && defined(TZ_HAS_SR_CNN_FAST5) && defined(UNITY_PASS_FORWARDBASE)
+            if (effSr > 0.01)
+            {
+                float gate = saturate((cRng - 0.015) * 18.0);
+                float lC = TexZeroLuma(colRgb);
+                float lN = lerp(l01, l11, tx);
+                float lS = lerp(l00, l10, tx);
+                float lW = lerp(l00, l01, ty);
+                float lE = lerp(l10, l11, ty);
+                float4 f = float4(lN - lC, lS - lC, lW - lC, lE - lC) * 1.65;
+                float4 h = float4(
+                    dot(_TZ_SrW5[0], f),
+                    dot(_TZ_SrW5[1], f),
+                    dot(_TZ_SrW5[2], f),
+                    dot(_TZ_SrW5[3], f)) + _TZ_SrW5[4];
+                h = max(h, h * 0.1);
+                float deltaY = clamp(dot(_TZ_SrW5[5], h) * gate, -0.22, 0.22) * saturate(effSr);
+                colRgb = saturate(colRgb + deltaY);
+            }
+            #endif
+
+            #if TZ_EFFECTIVE_MICRO_NORMAL > 0
+            if (effMn > 0.01)
+            {
+                float2 g = float2(dYdu, dYdv) * 1.85;
+                float mag = length(g);
+                float coringMn = smoothstep(0.015, 0.075, mag);
+                float2 gSat = g / (1.0 + abs(g) * 4.2);
+                outMicroGrad += gSat * (coringMn * saturate(effMn) * 1.45);
+            }
+            #endif
+        }
+    }
+}
+#endif
+
 #if TZ_EFFECTIVE_PROC_DETAIL > 0
 void TexZeroApplyProceduralDetail(float2 ruv, float2 duvdx, float2 duvdy, inout float3 colRgb, inout float2 outMicroGrad)
 {
@@ -1037,7 +1149,11 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
             float4 c11 = s2;
             col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
 
-            #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
+            #if TZ_GPU_PERF_TIER == 2
+                TexZeroApplyUltraFastQuadPost(
+                    col.rgb, c00.rgb, c10.rgb, c01.rgb, c11.rgb,
+                    tx, ty, fp, ruv * texRes, outMicroGrad);
+            #elif TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
             {
                 float fpFadeAm = saturate((1.20 - fp) * 4.0);
                 float effAm = (TZ_EFFECTIVE_ANTI_MOSAIC != 0) ? (saturate(_TZ_AntiMosaicStrength) * fpFadeAm) : 0.0;
@@ -1305,7 +1421,11 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
             float4 c11 = s2;
             col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
 
-            #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
+            #if TZ_GPU_PERF_TIER == 2
+                TexZeroApplyUltraFastQuadPost(
+                    col.rgb, c00.rgb, c10.rgb, c01.rgb, c11.rgb,
+                    tx, ty, fp, ruv * texRes, outMicroGrad);
+            #elif TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
             {
                 float fpFadeAm = saturate((1.20 - fp) * 4.0);
                 float effAm = (TZ_EFFECTIVE_ANTI_MOSAIC != 0) ? (saturate(_TZ_AntiMosaicStrength) * fpFadeAm) : 0.0;
@@ -1575,7 +1695,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
         float localV = saturate(ruv.y * 32.0 - (float)tyC);
 
         // Ultra-fast early out inside solid/unused Level 0 tiles (exact 24-bit RGB888!)
-        #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
+        #if (TZ_GPU_PERF_TIER < 2) && (TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0))
         if (lvlC == 0u && localU > 0.08 && localU < 0.92 && localV > 0.08 && localV < 0.92)
         #else
         if (lvlC == 0u && localU > 0.04 && localU < 0.96 && localV > 0.04 && localV < 0.96)
@@ -1655,7 +1775,11 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                 float4 c11 = s2;
                 col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
 
-                #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
+                #if TZ_GPU_PERF_TIER == 2
+                    TexZeroApplyUltraFastQuadPost(
+                        col.rgb, c00.rgb, c10.rgb, c01.rgb, c11.rgb,
+                        tx, ty, fp, ruv * effRes, outMicroGrad);
+                #elif TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
                 {
                     float fpFadeAm = saturate((1.20 - fp) * 4.0);
                     float effAm = (TZ_EFFECTIVE_ANTI_MOSAIC != 0) ? (saturate(_TZ_AntiMosaicStrength) * fpFadeAm) : 0.0;
@@ -1982,7 +2106,7 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
         float localV = saturate(ruv.y * 32.0 - (float)tyC);
 
         // Smooth Base-only Level 0 tiles skip Layer 2 completely (zero extra ALU -> 45-55+ dB, 0% mosaic!)
-        #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
+        #if (TZ_GPU_PERF_TIER < 2) && (TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0))
         if (lvlC == 0u && localU > 0.08 && localU < 0.92 && localV > 0.08 && localV < 0.92)
         #else
         if (lvlC == 0u && localU > 0.04 && localU < 0.96 && localV > 0.04 && localV < 0.96)
@@ -2058,7 +2182,11 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                 float3 c11 = saturate(baseRgb + s2);
                 rgb = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
 
-                #if TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
+                #if TZ_GPU_PERF_TIER == 2
+                    TexZeroApplyUltraFastQuadPost(
+                        rgb, c00, c10, c01, c11,
+                        tx, ty, fp, ruv * effRes, outMicroGrad);
+                #elif TZ_EFFECTIVE_ANTI_MOSAIC || (TZ_EFFECTIVE_SUPERRES > 0) || (TZ_EFFECTIVE_MICRO_NORMAL > 0)
                 {
                     float fpFadeAm = saturate((1.20 - fp) * 4.0);
                     float effAm = (TZ_EFFECTIVE_ANTI_MOSAIC != 0) ? (saturate(_TZ_AntiMosaicStrength) * fpFadeAm) : 0.0;
