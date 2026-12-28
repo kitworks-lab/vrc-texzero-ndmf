@@ -45,6 +45,10 @@
     #define TZ_GPU_PERF_TIER 0
 #endif
 
+#ifndef TZ_CRISP_BOUNDARY_ENABLED
+    #define TZ_CRISP_BOUNDARY_ENABLED 0
+#endif
+
 // Phase 6/7/9 Pass-Aware Effective Filter, Anti-Mosaic & High-Resolution Expression:
 // - SHADOW_CASTER always forces 1-sample (TZ_SHADOW_1SAMPLE) and disables Anti-Mosaic & Phase 9
 // - FORWARD_ADD downgrades expensive AA (RGSS/EdgeAA) to fast Bilinear and disables Anti-Mosaic & Phase 9
@@ -72,10 +76,12 @@
     #define TZ_EFFECTIVE_SUPERRES TZ_SUPERRES_MODE
     #define TZ_EFFECTIVE_MICRO_NORMAL TZ_MICRO_NORMAL_ENABLED
     #define TZ_EFFECTIVE_PROC_DETAIL TZ_PROC_DETAIL_MODE
+    #define TZ_EFFECTIVE_CRISP_BOUNDARY TZ_CRISP_BOUNDARY_ENABLED
 #else
     #define TZ_EFFECTIVE_SUPERRES 0
     #define TZ_EFFECTIVE_MICRO_NORMAL 0
     #define TZ_EFFECTIVE_PROC_DETAIL 0
+    #define TZ_EFFECTIVE_CRISP_BOUNDARY 0
 #endif
 
 // Diagonal 4 corner fetches (k=8..11) are ONLY needed in QualityFull (tier 0) with 3x3 Anime4K/2-layer SR-CNN!
@@ -898,6 +904,70 @@ void TexZeroApplyUltraFastQuadPost(
 }
 #endif
 
+//--------------------------------------------------------------------------------------------------
+// Phase 10 #6: CrispColorBoundary (Zero-Fetch Color-Diff Gated Continuous xBRZ-Style fwidth Edge Snap)
+// - ZERO extra _TZ_Blob fetches: operates purely on the already-fetched 2x2 quad (c00, c10, c01, c11).
+// - Color-difference gate protects smooth skin / cheek gradients (maxDiff < _TZ_CrispEdgeThreshold -> 0%).
+// - Snaps sharp H/V and 45-degree diagonal color boundaries (eyes, lashes, plaid, ribbons, logos) to
+//   a clean 1px screen-space width using fwidth footprint fp, auto-reverting to bilinear at distance.
+//--------------------------------------------------------------------------------------------------
+#if TZ_EFFECTIVE_CRISP_BOUNDARY > 0
+float3 TexZeroApplyCrispColorBoundary(
+    float3 colRgb,
+    float3 c00, float3 c10, float3 c01, float3 c11,
+    float tx, float ty, float fp)
+{
+    float fpFade = saturate((1.15 - fp) * 2.5);
+    float baseStr = saturate(_TZ_CrispEdgeStrength) * fpFade;
+    [branch] if (baseStr <= 0.002) return colRgb;
+
+    float dH0 = length(c10 - c00);
+    float dH1 = length(c11 - c01);
+    float dV0 = length(c01 - c00);
+    float dV1 = length(c11 - c10);
+    float dDiagA = length(c11 - c00);
+    float dDiagB = length(c01 - c10);
+    float maxDiff = max(max(max(dH0, dH1), max(dV0, dV1)), max(dDiagA, dDiagB));
+
+    float thr = clamp(_TZ_CrispEdgeThreshold, 0.02, 0.50);
+    float edgeGate = smoothstep(thr, thr * 2.2 + 0.04, maxDiff);
+    float effCrisp = baseStr * edgeGate;
+    [branch] if (effCrisp <= 0.002) return colRgb;
+
+    float aaHalf = clamp(fp * 0.55, 0.035, 0.45);
+
+    // A. Axis-aligned H/V snap (only sharpens axes with real color contrast)
+    float hContrast = max(dH0, dH1);
+    float vContrast = max(dV0, dV1);
+    float hSnapW = smoothstep(thr * 0.80, thr * 2.0 + 0.03, hContrast);
+    float vSnapW = smoothstep(thr * 0.80, thr * 2.0 + 0.03, vContrast);
+    float txSnap = lerp(tx, smoothstep(0.5 - aaHalf, 0.5 + aaHalf, tx), hSnapW);
+    float tySnap = lerp(ty, smoothstep(0.5 - aaHalf, 0.5 + aaHalf, ty), vSnapW);
+    float3 cAxis = lerp(lerp(c00, c10, txSnap), lerp(c01, c11, txSnap), tySnap);
+
+    // B. Continuous xBRZ-style diagonal boundary snap (razor-sharp 45-degree corners & thin diagonals)
+    float3 cDiag;
+    if (dDiagB < dDiagA)
+    {
+        float s = tx + ty - 1.0;
+        float3 cBridge = lerp(c01, c10, saturate(0.5 + 0.5 * (tx - ty)));
+        float w = smoothstep(0.5 - aaHalf, 0.5 + aaHalf, abs(s));
+        cDiag = lerp(cBridge, (s >= 0.0) ? c11 : c00, w);
+    }
+    else
+    {
+        float s = tx - ty;
+        float3 cBridge = lerp(c00, c11, saturate(0.5 * (tx + ty)));
+        float w = smoothstep(0.5 - aaHalf, 0.5 + aaHalf, abs(s));
+        cDiag = lerp(cBridge, (s >= 0.0) ? c10 : c01, w);
+    }
+
+    float diagDom = saturate((abs(dDiagA - dDiagB) - 0.12 * maxDiff) / max(0.35 * maxDiff, 1e-4));
+    float3 cCrisp = lerp(cAxis, cDiag, diagDom);
+    return lerp(colRgb, cCrisp, effCrisp);
+}
+#endif
+
 #if TZ_EFFECTIVE_PROC_DETAIL > 0
 #if TZ_PROC_DETAIL_APPROX > 0
 // Phase 10 #4: Zero-trig period-1 parabolic wave approximation (0 sin/cos instructions -> pure frac/abs/mad!)
@@ -1167,6 +1237,8 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
         #elif TZ_EFFECTIVE_FILTER == 3
             TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
             isRgss = (fp > 1.25);
+        #elif TZ_EFFECTIVE_CRISP_BOUNDARY > 0
+            fp = max(length(duvdx * texRes), length(duvdy * texRes));
         #endif
 
         float fx = ruv.x * texRes.x - 0.5;
@@ -1353,6 +1425,10 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                 }
             }
             #endif
+
+            #if TZ_EFFECTIVE_CRISP_BOUNDARY > 0
+                col.rgb = TexZeroApplyCrispColorBoundary(col.rgb, c00.rgb, c10.rgb, c01.rgb, c11.rgb, tx, ty, fp);
+            #endif
         }
     #endif
 
@@ -1439,6 +1515,8 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
         #elif TZ_EFFECTIVE_FILTER == 3
             TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
             isRgss = (fp > 1.25);
+        #elif TZ_EFFECTIVE_CRISP_BOUNDARY > 0
+            fp = max(length(duvdx * texRes), length(duvdy * texRes));
         #endif
 
         float fx = ruv.x * texRes.x - 0.5;
@@ -1625,6 +1703,10 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                 }
             }
             #endif
+
+            #if TZ_EFFECTIVE_CRISP_BOUNDARY > 0
+                col.rgb = TexZeroApplyCrispColorBoundary(col.rgb, c00.rgb, c10.rgb, c01.rgb, c11.rgb, tx, ty, fp);
+            #endif
         }
     #endif
 
@@ -1789,6 +1871,8 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
             #elif TZ_EFFECTIVE_FILTER == 3
                 TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
                 isRgss = (fp > 1.25);
+            #elif TZ_EFFECTIVE_CRISP_BOUNDARY > 0
+                fp = max(length(duvdx * texRes), length(duvdy * texRes));
             #endif
 
             float fx = ruv.x * effRes - 0.5;
@@ -1978,6 +2062,10 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                         }
                     }
                 }
+                #endif
+
+                #if TZ_EFFECTIVE_CRISP_BOUNDARY > 0
+                    col.rgb = TexZeroApplyCrispColorBoundary(col.rgb, c00.rgb, c10.rgb, c01.rgb, c11.rgb, tx, ty, fp);
                 #endif
             }
         }
@@ -2200,6 +2288,8 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
             #elif TZ_EFFECTIVE_FILTER == 3
                 TexZeroComputeRgssOffsets(duvdx, duvdy, texRes, fp, o0, o1, o2, o3);
                 isRgss = (fp > 1.25);
+            #elif TZ_EFFECTIVE_CRISP_BOUNDARY > 0
+                fp = max(length(duvdx * texRes), length(duvdy * texRes));
             #endif
 
             float fx = ruv.x * effRes - 0.5;
@@ -2385,6 +2475,10 @@ float4 TexZeroEvaluateMainBlobEx(float2 uv, float2 duvdx, float2 duvdy, out floa
                         }
                     }
                 }
+                #endif
+
+                #if TZ_EFFECTIVE_CRISP_BOUNDARY > 0
+                    rgb = TexZeroApplyCrispColorBoundary(rgb, c00, c10, c01, c11, tx, ty, fp);
                 #endif
             }
         }

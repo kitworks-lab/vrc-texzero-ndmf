@@ -75,9 +75,12 @@ namespace KitWorks.TexZero.Core
         public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
         public bool DisableTileHeaderCache = false; // Phase 10 #1 diagnostics/testing: verifies 0.0000 diff parity & GPU ablation
 
-        // Phase 10: GPU Perf Tier (#2 BalancedFast5 / #3 UltraFastQuad) & #4 Parabolic Wave Detail Approx
+        // Phase 10: GPU Perf Tier (#2 BalancedFast5 / #3 UltraFastQuad), #4 Parabolic Wave, #6 CrispColorBoundary
         public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
         public bool ProceduralDetailFastApprox = true;
+        public bool EnableCrispColorBoundary = false;
+        public float CrispEdgeStrength = 0.85f;
+        public float CrispEdgeThreshold = 0.12f;
 
         // Phase 9: High-Resolution Expression (+0.00 MB VRAM)
         public TexZeroSuperResMode SuperResMode = TexZeroSuperResMode.Off;
@@ -185,6 +188,12 @@ namespace KitWorks.TexZero.Core
             defines.AppendLine("        #define TZ_PROC_DETAIL_MODE " + effProcDetail);
             defines.AppendLine("        #define TZ_PROC_DETAIL_APPROX " + (payload.ProceduralDetailFastApprox ? "1" : "0"));
             defines.AppendLine("        #define TZ_GPU_PERF_TIER " + (int)payload.GpuPerfTier);
+            bool effCrispBoundary = payload.EnableCrispColorBoundary && payload.CrispEdgeStrength > 0.001f;
+            defines.AppendLine("        #define TZ_CRISP_BOUNDARY_ENABLED " + (effCrispBoundary ? "1" : "0"));
+            if (effCrispBoundary)
+            {
+                bakedSlots.Add("CrispBoundary");
+            }
             if (srCnnActive)
             {
                 if (payload.TinySrCnn.IsFast5)
@@ -698,6 +707,16 @@ namespace KitWorks.TexZero.Core
                 CultureInfo.InvariantCulture,
                 "        _TZ_MicroDetailParams (\"TexZero Micro-Detail Params\", Vector) = ({0:F4}, {1:F4}, {2:F2}, {3:F3})",
                 mdp.X, mdp.Y, mdp.Z, mdp.W));
+            float clampedCrispStr = effCrispBoundary ? Math.Max(0f, Math.Min(1f, payload.CrispEdgeStrength)) : 0f;
+            float clampedCrispThr = Math.Max(0.02f, Math.Min(0.50f, payload.CrispEdgeThreshold));
+            sb.AppendLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "        _TZ_CrispEdgeStrength (\"TexZero Crisp Boundary Strength\", Range(0, 1)) = {0:F3}",
+                clampedCrispStr));
+            sb.AppendLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "        _TZ_CrispEdgeThreshold (\"TexZero Crisp Boundary Threshold\", Range(0.02, 0.50)) = {0:F3}",
+                clampedCrispThr));
             sb.AppendLine("    }");
             sb.AppendLine();
             bool shadowNeedsBlob = lilRender > 0 || hasBakedOutlineWidth;
@@ -968,7 +987,7 @@ namespace KitWorks.TexZero.Core
             #pragma vertex vert
             #pragma fragment frag" + blobDef + @"
             " + pragmas + @"
-            " + extraPreInclude + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams;
+            " + extraPreInclude + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams; float _TZ_CrispEdgeStrength; float _TZ_CrispEdgeThreshold;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/" + passInclude + @"""
@@ -998,7 +1017,7 @@ namespace KitWorks.TexZero.Core
             #pragma multi_compile_shadowcaster
             #pragma multi_compile_instancing
             #define LIL_PASS_SHADOWCASTER" + olDef + blobDef + @"
-            " + preInc + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams;
+            " + preInc + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams; float _TZ_CrispEdgeStrength; float _TZ_CrispEdgeThreshold;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_shadowcaster.hlsl""
@@ -1023,7 +1042,7 @@ namespace KitWorks.TexZero.Core
             #pragma fragment frag
             #pragma shader_feature EDITOR_VISUALIZATION
             #define LIL_PASS_META" + blobDef + @"
-            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams;
+            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams; float _TZ_CrispEdgeStrength; float _TZ_CrispEdgeThreshold;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_meta.hlsl""

@@ -311,6 +311,81 @@ namespace KitWorks.TexZero.Core
             cosApprox = 2.0f * at - 1.0f;
         }
 
+        /// <summary>
+        /// Phase 10 #6: Exact C# parity helper for zero-fetch CrispColorBoundary (color-diff gated
+        /// continuous xBRZ-style fwidth edge snap) matching TexZeroApplyCrispColorBoundary in HLSL.
+        /// </summary>
+        public static Float3 EvaluateCrispColorBoundary(
+            Float3 colRgb,
+            Float3 c00, Float3 c10, Float3 c01, Float3 c11,
+            float tx, float ty, float fp,
+            float strength, float threshold)
+        {
+            float fpFade = Clamp01((1.15f - fp) * 2.5f);
+            float baseStr = Clamp01(strength) * fpFade;
+            if (baseStr <= 0.002f) return colRgb;
+
+            float dH0 = Dist3(c10, c00);
+            float dH1 = Dist3(c11, c01);
+            float dV0 = Dist3(c01, c00);
+            float dV1 = Dist3(c11, c10);
+            float dDiagA = Dist3(c11, c00);
+            float dDiagB = Dist3(c01, c10);
+            float maxDiff = Math.Max(Math.Max(Math.Max(dH0, dH1), Math.Max(dV0, dV1)), Math.Max(dDiagA, dDiagB));
+
+            float thr = Math.Max(0.02f, Math.Min(0.50f, threshold));
+            float edgeGate = SmoothStep(thr, thr * 2.2f + 0.04f, maxDiff);
+            float effCrisp = baseStr * edgeGate;
+            if (effCrisp <= 0.002f) return colRgb;
+
+            float aaHalf = Math.Max(0.035f, Math.Min(0.45f, fp * 0.55f));
+
+            float hContrast = Math.Max(dH0, dH1);
+            float vContrast = Math.Max(dV0, dV1);
+            float hSnapW = SmoothStep(thr * 0.80f, thr * 2.0f + 0.03f, hContrast);
+            float vSnapW = SmoothStep(thr * 0.80f, thr * 2.0f + 0.03f, vContrast);
+            float txSnap = tx + (SmoothStep(0.5f - aaHalf, 0.5f + aaHalf, tx) - tx) * hSnapW;
+            float tySnap = ty + (SmoothStep(0.5f - aaHalf, 0.5f + aaHalf, ty) - ty) * vSnapW;
+            Float3 cAxis = Lerp3(Lerp3(c00, c10, txSnap), Lerp3(c01, c11, txSnap), tySnap);
+
+            Float3 cDiag;
+            if (dDiagB < dDiagA)
+            {
+                float s = tx + ty - 1.0f;
+                Float3 cBridge = Lerp3(c01, c10, Clamp01(0.5f + 0.5f * (tx - ty)));
+                float w = SmoothStep(0.5f - aaHalf, 0.5f + aaHalf, Math.Abs(s));
+                cDiag = Lerp3(cBridge, s >= 0.0f ? c11 : c00, w);
+            }
+            else
+            {
+                float s = tx - ty;
+                Float3 cBridge = Lerp3(c00, c11, Clamp01(0.5f * (tx + ty)));
+                float w = SmoothStep(0.5f - aaHalf, 0.5f + aaHalf, Math.Abs(s));
+                cDiag = Lerp3(cBridge, s >= 0.0f ? c10 : c01, w);
+            }
+
+            float diagDom = Clamp01((Math.Abs(dDiagA - dDiagB) - 0.12f * maxDiff) / Math.Max(0.35f * maxDiff, 1e-4f));
+            Float3 cCrisp = Lerp3(cAxis, cDiag, diagDom);
+            return Lerp3(colRgb, cCrisp, effCrisp);
+        }
+
+        private static float Dist3(Float3 a, Float3 b)
+        {
+            float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
+            return (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        }
+
+        private static Float3 Lerp3(Float3 a, Float3 b, float t) =>
+            new Float3(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t, a.Z + (b.Z - a.Z) * t);
+
+        private static float Clamp01(float v) => v < 0f ? 0f : (v > 1f ? 1f : v);
+
+        private static float SmoothStep(float e0, float e1, float x)
+        {
+            float t = Clamp01((x - e0) / Math.Max(e1 - e0, 1e-6f));
+            return t * t * (3f - 2f * t);
+        }
+
         private static bool ContainsIgnoreCase(string text, string keyword)
         {
             return !string.IsNullOrEmpty(text) &&
