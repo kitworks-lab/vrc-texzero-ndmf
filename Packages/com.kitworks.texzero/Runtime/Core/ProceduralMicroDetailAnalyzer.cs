@@ -369,6 +369,143 @@ namespace KitWorks.TexZero.Core
             return Lerp3(colRgb, cCrisp, effCrisp);
         }
 
+        /// <summary>
+        /// Phase 11 CrispColorBoundary v2: Dual-Diagonal Subpixel Edge Snap + Continuous Arbitrary-Angle
+        /// Contour Reconstruction + Thin Dark Lineart Contrast Guard (exact 1:1 C# parity with HLSL).
+        /// </summary>
+        public static Float3 EvaluateCrispColorBoundaryV2(
+            Float3 colRgb,
+            Float3 c00, Float3 c10, Float3 c01, Float3 c11,
+            float tx, float ty, float fp,
+            float strength, float threshold)
+        {
+            float fpFade = Clamp01((1.35f - fp) * 2.2f);
+            float baseStr = Clamp01(strength) * fpFade;
+            if (baseStr <= 0.002f) return colRgb;
+
+            float dH0 = Dist3(c10, c00);
+            float dH1 = Dist3(c11, c01);
+            float dV0 = Dist3(c01, c00);
+            float dV1 = Dist3(c11, c10);
+            float dDiagA = Dist3(c11, c00);
+            float dDiagB = Dist3(c01, c10);
+            float maxDiff = Math.Max(Math.Max(Math.Max(dH0, dH1), Math.Max(dV0, dV1)), Math.Max(dDiagA, dDiagB));
+
+            float thr = Math.Max(0.02f, Math.Min(0.50f, threshold));
+            float edgeGate = SmoothStep(thr, thr * 2.2f + 0.04f, maxDiff);
+            float effCrisp = baseStr * edgeGate;
+            if (effCrisp <= 0.002f) return colRgb;
+
+            float aaHalf = Math.Max(0.032f, Math.Min(0.32f, fp * 0.36f));
+
+            // 1. Dominant perceptual color-gradient axis (handles luminance + isoluminant color edges)
+            Float3 gX3 = Scale3(Sub3(Add3(c10, c11), Add3(c00, c01)), 0.5f);
+            Float3 gY3 = Scale3(Sub3(Add3(c01, c11), Add3(c00, c10)), 0.5f);
+            Float3 sumG = Dot3(gX3, gY3) >= 0.0f ? Add3(gX3, gY3) : Sub3(gX3, gY3);
+            float sumGLenSq = Dot3(sumG, sumG);
+            Float3 fallbackAxis = (dDiagA >= dDiagB) ? Sub3(c11, c00) : Sub3(c01, c10);
+            Float3 domRaw = sumGLenSq > 1e-6f ? sumG : fallbackAxis;
+            float domInvLen = 1.0f / (float)Math.Sqrt(Math.Max(Dot3(domRaw, domRaw), 1e-8f));
+            Float3 domDir = Scale3(domRaw, domInvLen);
+            if (Luma3(domDir) < -1e-4f) domDir = Scale3(domDir, -1.0f);
+
+            float s00 = Dot3(c00, domDir);
+            float s10 = Dot3(c10, domDir);
+            float s01 = Dot3(c01, domDir);
+            float s11 = Dot3(c11, domDir);
+            float sMin = Math.Min(Math.Min(s00, s10), Math.Min(s01, s11));
+            float sMax = Math.Max(Math.Max(s00, s10), Math.Max(s01, s11));
+            float sHalf = Math.Max(0.5f * (sMax - sMin), 1e-4f);
+            float sMid = 0.5f * (sMin + sMax);
+
+            // 2. Thin dark lineart contrast guard
+            float l00 = Luma3(c00), l10 = Luma3(c10), l01 = Luma3(c01), l11 = Luma3(c11);
+            float lMin = Math.Min(Math.Min(l00, l10), Math.Min(l01, l11));
+            float lMax = Math.Max(Math.Max(l00, l10), Math.Max(l01, l11));
+            float lSpan = lMax - lMin;
+            float lAvg = 0.25f * (l00 + l10 + l01 + l11);
+            float darkAsym = Clamp01(((lAvg - lMin) / Math.Max(lSpan, 1e-4f) - 0.52f) * 3.5f);
+            float lineartConf = darkAsym * SmoothStep(thr, thr * 2.2f + 0.05f, lSpan);
+            float sThresh = sMid + sHalf * (0.16f * lineartConf);
+
+            // 3. Continuous arbitrary-angle subpixel contour snap
+            float sVal = (s00 * (1f - tx) + s10 * tx) * (1f - ty) + (s01 * (1f - tx) + s11 * tx) * ty;
+            float gx = 0.5f * ((s10 + s11) - (s00 + s01));
+            float gy = 0.5f * ((s01 + s11) - (s00 + s10));
+            float gradLen = (float)Math.Sqrt(gx * gx + gy * gy);
+            float distTexels = (sVal - sThresh) / Math.Max(gradLen, 0.25f * sHalf);
+            float tEdge = SmoothStep(-aaHalf, aaHalf, distTexels);
+
+            float bw00 = (1f - tx) * (1f - ty), bw10 = tx * (1f - ty), bw01 = (1f - tx) * ty, bw11 = tx * ty;
+            float invPart = 1.0f / Math.Max(sHalf * 0.40f, 1e-4f);
+            float sh00 = Clamp01((s00 - sMid) * invPart * 0.5f + 0.5f);
+            float sh10 = Clamp01((s10 - sMid) * invPart * 0.5f + 0.5f);
+            float sh01 = Clamp01((s01 - sMid) * invPart * 0.5f + 0.5f);
+            float sh11 = Clamp01((s11 - sMid) * invPart * 0.5f + 0.5f);
+
+            float wH00 = bw00 * sh00 + 1e-4f * sh00, wH10 = bw10 * sh10 + 1e-4f * sh10;
+            float wH01 = bw01 * sh01 + 1e-4f * sh01, wH11 = bw11 * sh11 + 1e-4f * sh11;
+            float sumWH = Math.Max(wH00 + wH10 + wH01 + wH11, 1e-4f);
+
+            float wL00 = bw00 * (1f - sh00) + 1e-4f * (1f - sh00), wL10 = bw10 * (1f - sh10) + 1e-4f * (1f - sh10);
+            float wL01 = bw01 * (1f - sh01) + 1e-4f * (1f - sh01), wL11 = bw11 * (1f - sh11) + 1e-4f * (1f - sh11);
+            float sumWL = Math.Max(wL00 + wL10 + wL01 + wL11, 1e-4f);
+
+            Float3 colHigh = new Float3(
+                (c00.X * wH00 + c10.X * wH10 + c01.X * wH01 + c11.X * wH11) / sumWH,
+                (c00.Y * wH00 + c10.Y * wH10 + c01.Y * wH01 + c11.Y * wH11) / sumWH,
+                (c00.Z * wH00 + c10.Z * wH10 + c01.Z * wH01 + c11.Z * wH11) / sumWH);
+            Float3 colLow = new Float3(
+                (c00.X * wL00 + c10.X * wL10 + c01.X * wL01 + c11.X * wL11) / sumWL,
+                (c00.Y * wL00 + c10.Y * wL10 + c01.Y * wL01 + c11.Y * wL11) / sumWL,
+                (c00.Z * wL00 + c10.Z * wL10 + c01.Z * wL01 + c11.Z * wL11) / sumWL);
+            Float3 cContour = Lerp3(colLow, colHigh, tEdge);
+
+            // 4. Dual-Diagonal Correlation Bridge (exact Euclidean 45-deg AA + 1-texel dark diagonal saddle preservation)
+            float saddleConf = Clamp01((maxDiff - Math.Max(dDiagA, dDiagB) * 1.4f - thr) / Math.Max(maxDiff, 1e-4f));
+            float lDiagA = 0.5f * (l00 + l11);
+            float lDiagB = 0.5f * (l01 + l10);
+            bool connectB = saddleConf > 0.25f ? (lDiagB <= lDiagA) : (dDiagB < dDiagA);
+
+            const float diagHalf = 0.35355339f;
+            float diagLineBias = 0.06f * lineartConf;
+            Float3 cDiag;
+            if (connectB)
+            {
+                float s = (tx + ty - 1.0f) * 0.70710678f;
+                Float3 cBridge = Lerp3(c01, c10, Clamp01(0.5f + 0.5f * (tx - ty)));
+                Float3 cOuter = s >= 0.0f ? c11 : c00;
+                float bridgeDark = Luma3(cBridge) <= Luma3(cOuter) - 0.05f ? 1.0f : 0.0f;
+                float splitD = diagHalf + diagLineBias * bridgeDark;
+                float w = SmoothStep(splitD - aaHalf, splitD + aaHalf, Math.Abs(s));
+                cDiag = Lerp3(cBridge, cOuter, w);
+            }
+            else
+            {
+                float s = (tx - ty) * 0.70710678f;
+                Float3 cBridge = Lerp3(c00, c11, Clamp01(0.5f * (tx + ty)));
+                Float3 cOuter = s >= 0.0f ? c10 : c01;
+                float bridgeDark = Luma3(cBridge) <= Luma3(cOuter) - 0.05f ? 1.0f : 0.0f;
+                float splitD = diagHalf + diagLineBias * bridgeDark;
+                float w = SmoothStep(splitD - aaHalf, splitD + aaHalf, Math.Abs(s));
+                cDiag = Lerp3(cBridge, cOuter, w);
+            }
+
+            float diagDom = Math.Max(
+                Clamp01((Math.Abs(dDiagA - dDiagB) - 0.10f * maxDiff) / Math.Max(0.32f * maxDiff, 1e-4f)),
+                saddleConf);
+            float saddleW = diagDom * Clamp01(1.0f - gradLen / Math.Max(maxDiff * 0.65f, 1e-4f));
+            float diagMix = Clamp01(Math.Max(saddleW, diagDom * 0.32f));
+            Float3 cCrisp = Lerp3(cContour, cDiag, diagMix);
+            return Lerp3(colRgb, cCrisp, effCrisp);
+        }
+
+        private static Float3 Add3(Float3 a, Float3 b) => new Float3(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+        private static Float3 Sub3(Float3 a, Float3 b) => new Float3(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+        private static Float3 Scale3(Float3 a, float s) => new Float3(a.X * s, a.Y * s, a.Z * s);
+        private static float Dot3(Float3 a, Float3 b) => a.X * b.X + a.Y * b.Y + a.Z * b.Z;
+        private static float Luma3(Float3 c) => c.X * 0.299f + c.Y * 0.587f + c.Z * 0.114f;
+
         private static float Dist3(Float3 a, Float3 b)
         {
             float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;

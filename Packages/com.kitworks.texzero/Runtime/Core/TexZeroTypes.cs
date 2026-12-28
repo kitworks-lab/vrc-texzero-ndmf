@@ -23,7 +23,27 @@ namespace KitWorks.TexZero.Core
         EdgeSplitSmoothBaked = 14,
         TiledGaussian2DBaked = 15,
         DiffusionCurvesFixed = 16,
-        DiffusionCurvesBaked = 17
+        DiffusionCurvesBaked = 17,
+        Tex2DCrispEdge = 18
+    }
+
+    /// <summary>
+    /// Phase 11 CrispColorBoundary algorithm version (selectable in Inspector).
+    /// </summary>
+    public enum TexZeroCrispBoundaryVersion
+    {
+        V1_AxisDiag = 0,
+        V2_DualDiagLineart = 1
+    }
+
+    /// <summary>
+    /// Phase 11 target resolution for zero-bake standalone Tex2DCrispEdge mode.
+    /// </summary>
+    public enum TexZeroTex2DTargetResolution
+    {
+        KeepOriginal = 0,
+        Max512 = 1,
+        Max256 = 2
     }
 
     public enum TexZeroUvRepackChannelMode
@@ -142,6 +162,7 @@ namespace KitWorks.TexZero.Core
         public const int VertexColorBake = 4;
         public const int EdgeSplitSmoothFixed = 5;
         public const int DiffusionCurvesFixed = 6;
+        public const int Tex2DCrispEdge = 7;
     }
 
     public readonly struct Float4
@@ -526,7 +547,7 @@ namespace KitWorks.TexZero.Core
 
         public static long EstimateModeRuntimeTextureBytes(TexZeroMode mode, int width, int height, TextureMemoryFormat format = TextureMemoryFormat.BC7_1Bpp, bool mipMaps = true)
         {
-            if (mode == TexZeroMode.KeepTexture)
+            if (mode == TexZeroMode.KeepTexture || mode == TexZeroMode.Tex2DCrispEdge)
                 return EstimateTextureBytes(width, height, format, mipMaps);
             return 0L;
         }

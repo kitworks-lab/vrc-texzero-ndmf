@@ -324,6 +324,15 @@ Shader "TexZero/lilToonTransparentOutline"
         [HideInInspector] _TZ_P61 ("P61", Vector) = (0,0,0,0)
         [HideInInspector] _TZ_P62 ("P62", Vector) = (0,0,0,0)
         [HideInInspector] _TZ_P63 ("P63", Vector) = (0,0,0,0)
+        // Phase 11: Standalone Tex2D CrispEdge Properties (0-Bake, Serializable)
+        _TZ_CrispVersion          ("TexZero Crisp Version (0=v1, 1=v2)", Float) = 1
+        _TZ_CrispEdgeStrength     ("TexZero Crisp Boundary Strength", Range(0, 1)) = 0.85
+        _TZ_CrispEdgeThreshold    ("TexZero Crisp Color-Diff Threshold", Range(0.02, 0.50)) = 0.12
+        _TZ_RcasStrength          ("TexZero 0-Fetch RCAS Strength", Range(0, 1)) = 0.0
+        _TZ_MicroNormalStrength   ("TexZero Micro-Normal Strength", Range(0, 1)) = 0.0
+        _TZ_ProcDetailMode        ("TexZero Procedural Detail Mode", Float) = 0
+        _TZ_ProcDetailStrength    ("TexZero Procedural Detail Strength", Range(0, 1)) = 0.0
+        _TZ_MicroDetailParams     ("TexZero Micro-Detail Params", Vector) = (0, 1, 96, 0.7)
     }
 
     HLSLINCLUDE

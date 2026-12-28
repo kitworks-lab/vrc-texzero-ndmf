@@ -1,6 +1,8 @@
 #ifndef TEXZERO_CUSTOM_INSERT_INCLUDED
 #define TEXZERO_CUSTOM_INSERT_INCLUDED
 
+#include "Packages/com.kitworks.texzero/Shaders/Includes/TexZeroCrispCommon.hlsl"
+
 // Converts perceptual sRGB [0,1] output into Unity active color space (Linear or Gamma)
 float4 TexZeroSrgbToActiveSpace(float4 srgbCol)
 {
@@ -9,6 +11,16 @@ float4 TexZeroSrgbToActiveSpace(float4 srgbCol)
         srgbCol.rgb = lilSRGBToLinear(srgbCol.rgb);
     #endif
     return srgbCol;
+}
+
+// Converts Unity active color space (Linear or Gamma) into perceptual sRGB [0,1]
+float3 TexZeroActiveSpaceToSrgb(float3 activeRgb)
+{
+    #if !defined(UNITY_COLORSPACE_GAMMA)
+        return lilLinearToSRGB(max(activeRgb, 1e-6));
+    #else
+        return saturate(activeRgb);
+    #endif
 }
 
 #define TZ_G2D_STEP(idx, pA, pB) \
@@ -288,22 +300,131 @@ float4 TexZeroEvaluateMainNoTex(float2 uv, float4 vcol, float fw)
     return float4(1.0, 1.0, 1.0, 1.0);
 }
 
-// Hook into lilToon's official OVERRIDE_MAIN macro (used across Forward, ForwardAdd, ShadowCaster, and Meta)
+#if defined(LIL_PASS_FORWARD) && !defined(LIL_OUTLINE)
+// Phase 11: Standalone Zero-Bake Tex2DCrispEdge Evaluator
+// Samples exact mip-0 texel centers (2x2 quad) to prevent double-blur, runs color-diff gated
+// CrispColorBoundary v1/v2 + optional 0-fetch RCAS, RNM MicroNormal & Parabolic MicroDetail.
+float4 TexZeroEvalTex2DCrispEdge(float2 uv, float2 duvdx, float2 duvdy, inout float2 outMicroGrad)
+{
+    float2 texRes = max(_MainTex_TexelSize.zw, float2(1.0, 1.0));
+    float2 invTex = 1.0 / texRes;
+    float fp = max(length(duvdx * texRes), length(duvdy * texRes));
+
+    float4 outCol;
+    [branch] if (fp >= 1.35)
+    {
+        // Distant/minified view: full hardware mipmapped / anisotropic sampling (0 shimmer, 1 fetch)
+        outCol = LIL_SAMPLE_2D_GRAD(_MainTex, sampler_MainTex, uv, duvdx, duvdy);
+    }
+    else
+    {
+        // Exact mip-0 texel-center 2x2 fetch (ZERO hardware bilinear double-blur!)
+        float2 texPos = uv * texRes - 0.5;
+        float2 baseTex = floor(texPos);
+        float2 f = texPos - baseTex;
+        float2 uv00 = (baseTex + 0.5) * invTex;
+        float2 uv10 = uv00 + float2(invTex.x, 0.0);
+        float2 uv01 = uv00 + float2(0.0, invTex.y);
+        float2 uv11 = uv00 + invTex;
+
+        float4 t00 = LIL_SAMPLE_2D_LOD(_MainTex, sampler_MainTex, uv00, 0.0);
+        float4 t10 = LIL_SAMPLE_2D_LOD(_MainTex, sampler_MainTex, uv10, 0.0);
+        float4 t01 = LIL_SAMPLE_2D_LOD(_MainTex, sampler_MainTex, uv01, 0.0);
+        float4 t11 = LIL_SAMPLE_2D_LOD(_MainTex, sampler_MainTex, uv11, 0.0);
+
+        float3 c00 = TexZeroActiveSpaceToSrgb(t00.rgb);
+        float3 c10 = TexZeroActiveSpaceToSrgb(t10.rgb);
+        float3 c01 = TexZeroActiveSpaceToSrgb(t01.rgb);
+        float3 c11 = TexZeroActiveSpaceToSrgb(t11.rgb);
+        float3 colSrgb = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+        float alpha = lerp(lerp(t00.a, t10.a, f.x), lerp(t01.a, t11.a, f.x), f.y);
+
+        [branch] if (_TZ_RcasStrength > 0.005)
+        {
+            colSrgb = TexZeroApplyQuadRcas(colSrgb, c00, c10, c01, c11, fp, _TZ_RcasStrength);
+        }
+
+        [branch] if (_TZ_CrispEdgeStrength > 0.005)
+        {
+            if (_TZ_CrispVersion >= 0.5)
+                colSrgb = TexZeroApplyCrispColorBoundaryV2(colSrgb, c00, c10, c01, c11, f.x, f.y, fp, _TZ_CrispEdgeStrength, _TZ_CrispEdgeThreshold);
+            else
+                colSrgb = TexZeroApplyCrispColorBoundaryV1(colSrgb, c00, c10, c01, c11, f.x, f.y, fp, _TZ_CrispEdgeStrength, _TZ_CrispEdgeThreshold);
+        }
+
+        [branch] if (_TZ_MicroNormalStrength > 0.005)
+        {
+            outMicroGrad += TexZeroComputeQuadMicroGrad(c00, c10, c01, c11, fp, _TZ_MicroNormalStrength);
+        }
+
+        outCol = TexZeroSrgbToActiveSpace(float4(colSrgb, alpha));
+    }
+
+    [branch] if (_TZ_ProcDetailMode >= 1.5 && _TZ_ProcDetailStrength > 0.005)
+    {
+        float3 srgbCol = TexZeroActiveSpaceToSrgb(outCol.rgb);
+        TexZeroApplyProceduralDetailRuntime(
+            frac(uv), duvdx, duvdy,
+            (uint)round(_TZ_ProcDetailMode), _TZ_ProcDetailStrength, _TZ_MicroDetailParams,
+            srgbCol, outMicroGrad);
+        outCol = TexZeroSrgbToActiveSpace(float4(srgbCol, outCol.a));
+    }
+
+    return outCol;
+}
+
+// Hook into lilToon's official OVERRIDE_MAIN macro (Forward main pass: supports Tex2DCrispEdge + MicroNormal RNM)
 // Compute ddx/ddy BEFORE any dynamic branch to guarantee 0 FXC X4121 warnings!
 #define OVERRIDE_MAIN \
+    float2 tzMicroNormalGrad = float2(0.0, 0.0); \
     { \
-        float tzFw = max(length(ddx(fd.uvMain)), length(ddy(fd.uvMain))); \
+        float2 tzDdx = ddx(fd.uvMain); \
+        float2 tzDdy = ddy(fd.uvMain); \
+        float tzFw = max(length(tzDdx), length(tzDdy)); \
         if (_TZ_Mode < 0.5) { LIL_GET_MAIN_TEX } \
+        else if (_TZ_Mode > 6.5) { fd.col = TexZeroEvalTex2DCrispEdge(fd.uvMain, tzDdx, tzDdy, tzMicroNormalGrad); } \
         else { fd.col = TexZeroEvaluateMainNoTex(fd.uvMain, input.tzVertColor, tzFw); } \
     } \
     LIL_APPLY_MAIN_TONECORRECTION \
     fd.col *= _Color;
 
-// When _OutlineTex originally referenced _MainTex (_TZ_Flags bit 1 set), reuse TexZero main evaluation so _OutlineTex can be nulled
+#if defined(LIL_FEATURE_BumpMap)
+    #define OVERRIDE_NORMAL_1ST \
+        if (_UseBumpMap) \
+        { \
+            float4 normalTex = LIL_SAMPLE_2D_ST(_BumpMap, sampler_MainTex, fd.uvMain); \
+            normalmap = lilUnpackNormalScale(normalTex, _BumpScale); \
+        } \
+        if (dot(tzMicroNormalGrad, tzMicroNormalGrad) > 1e-7) \
+        { \
+            float3 nMicro = normalize(float3(-tzMicroNormalGrad.x, -tzMicroNormalGrad.y, 1.0)); \
+            normalmap = TexZeroBlendNormalRnm(normalmap, nMicro); \
+        }
+#else
+    #define OVERRIDE_NORMAL_1ST \
+        if (dot(tzMicroNormalGrad, tzMicroNormalGrad) > 1e-7) \
+        { \
+            float3 nMicro = normalize(float3(-tzMicroNormalGrad.x, -tzMicroNormalGrad.y, 1.0)); \
+            normalmap = TexZeroBlendNormalRnm(normalmap, nMicro); \
+        }
+#endif
+#else
+// Non-main passes (ForwardAdd, Outline, ShadowCaster, Meta): fast hardware sampling for KeepTexture & Tex2DCrispEdge
+#define OVERRIDE_MAIN \
+    { \
+        float tzFw = max(length(ddx(fd.uvMain)), length(ddy(fd.uvMain))); \
+        if (_TZ_Mode < 0.5 || _TZ_Mode > 6.5) { LIL_GET_MAIN_TEX } \
+        else { fd.col = TexZeroEvaluateMainNoTex(fd.uvMain, input.tzVertColor, tzFw); } \
+    } \
+    LIL_APPLY_MAIN_TONECORRECTION \
+    fd.col *= _Color;
+#endif
+
+// When _OutlineTex originally referenced _MainTex (_TZ_Flags bit 1 set), reuse TexZero main evaluation for texture-free modes (1..6)
 #define OVERRIDE_OUTLINE_COLOR \
     { \
         float tzFw = max(length(ddx(fd.uvMain)), length(ddy(fd.uvMain))); \
-        if ((((uint)round(_TZ_Flags)) & 2u) != 0u && _TZ_Mode >= 0.5) { fd.col = TexZeroEvaluateMainNoTex(fd.uvMain, input.tzVertColor, tzFw); } \
+        if ((((uint)round(_TZ_Flags)) & 2u) != 0u && _TZ_Mode >= 0.5 && _TZ_Mode < 6.5) { fd.col = TexZeroEvaluateMainNoTex(fd.uvMain, input.tzVertColor, tzFw); } \
         else { LIL_GET_OUTLINE_TEX } \
     } \
     LIL_APPLY_OUTLINE_TONECORRECTION \

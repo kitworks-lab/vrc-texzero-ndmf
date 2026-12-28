@@ -29,6 +29,15 @@
     float4 _TZ_P48; float4 _TZ_P49; float4 _TZ_P50; float4 _TZ_P51; \
     float4 _TZ_P52; float4 _TZ_P53; float4 _TZ_P54; float4 _TZ_P55; \
     float4 _TZ_P56; float4 _TZ_P57; float4 _TZ_P58; float4 _TZ_P59; \
-    float4 _TZ_P60; float4 _TZ_P61; float4 _TZ_P62; float4 _TZ_P63;
+    float4 _TZ_P60; float4 _TZ_P61; float4 _TZ_P62; float4 _TZ_P63; \
+    float4 _MainTex_TexelSize; \
+    float _TZ_CrispVersion; \
+    float _TZ_CrispEdgeStrength; \
+    float _TZ_CrispEdgeThreshold; \
+    float _TZ_RcasStrength; \
+    float _TZ_MicroNormalStrength; \
+    float _TZ_ProcDetailMode; \
+    float _TZ_ProcDetailStrength; \
+    float4 _TZ_MicroDetailParams;
 
 #endif
