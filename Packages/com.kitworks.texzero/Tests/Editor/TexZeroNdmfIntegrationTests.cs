@@ -2438,6 +2438,241 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
+        [Test]
+        public void Phase12_AutoHybridZeroTex_And_HybridFaceTex2D_NdmfBuildAndPreview_E2E()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque, "lilToon shader must be present.");
+
+            // Build synthetic anonymous textures (zero filename hints!)
+            var faceImg = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+            {
+                for (int x = 0; x < 256; x++)
+                {
+                    float u = x / 255f, v = y / 255f;
+                    float r = 0.94f - 0.08f * v + 0.03f * Mathf.Sin(u * 3.14159f);
+                    float g = 0.80f - 0.09f * v;
+                    float b = 0.72f - 0.08f * v;
+                    if (u > 0.36f && u < 0.46f && v > 0.56f && v < 0.66f)
+                    {
+                        float dx = (u - 0.41f) / 0.045f, dy = (v - 0.61f) / 0.045f;
+                        float d2 = dx * dx + dy * dy;
+                        if (d2 < 0.85f) { r = 0.14f; g = 0.22f; b = 0.48f; }
+                        if (d2 > 0.70f && d2 < 1.05f && dy > 0.1f) { r = 0.06f; g = 0.04f; b = 0.05f; }
+                    }
+                    faceImg.SetPixel(x, y, new Float4(r, g, b, 1f));
+                }
+            }
+
+            Texture2D texA = CreateTexture(faceImg, "Tex_A_1024");
+            Texture2D texB = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(256), "Tex_B");
+            Texture2D texC = CreateTexture(ProceduralTextureFactory.CreateHairStrandsPattern(256), "Tex_C");
+            Texture2D texD = CreateTexture(ProceduralTextureFactory.CreatePlaidPattern(256), "Tex_D");
+
+            Material matA = CreateLilMaterial(lilOpaque, "Mat_0", texA);
+            Material matB = CreateLilMaterial(lilOpaque, "Mat_1", texB);
+            Material matC = CreateLilMaterial(lilOpaque, "Mat_2", texC);
+            Material matD = CreateLilMaterial(lilOpaque, "Mat_3", texD);
+
+            Mesh quad = CreateUnityQuadMesh(4, "P12HybridQuad");
+            Mesh faceMesh = UnityEngine.Object.Instantiate(quad);
+            faceMesh.name = "P12HybridFaceSkinnedMesh";
+            var dv = new Vector3[faceMesh.vertexCount];
+            var dn = new Vector3[faceMesh.vertexCount];
+            var dt = new Vector3[faceMesh.vertexCount];
+            for (int i = 0; i < dv.Length; i++) dv[i] = new Vector3(0f, 0.001f, 0f);
+            for (int bs = 0; bs < 50; bs++)
+                faceMesh.AddBlendShapeFrame("Expr_" + bs, 100f, dv, dn, dt);
+            _createdObjects.Add(faceMesh);
+
+            // 1. AutoHybridZeroTex (0.00 MB VRAM): Smooth (A, B) -> YCoCgResidual1024, HighFreq (C, D) -> AdaptiveVqBc1_1024
+            var avatarAuto = new GameObject("Phase12AutoHybridAvatar");
+            _createdObjects.Add(avatarAuto);
+            var faceGo = new GameObject("PartA");
+            faceGo.transform.SetParent(avatarAuto.transform, false);
+            var smrA = faceGo.AddComponent<SkinnedMeshRenderer>();
+            smrA.sharedMesh = faceMesh;
+            smrA.sharedMaterial = matA;
+            MeshRenderer rB = AddQuadChild(avatarAuto, "PartB", quad, matB);
+            MeshRenderer rC = AddQuadChild(avatarAuto, "PartC", quad, matC);
+            MeshRenderer rD = AddQuadChild(avatarAuto, "PartD", quad, matD);
+
+            var optAuto = avatarAuto.AddComponent<TexZeroAvatarOptimizer>();
+            optAuto.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optAuto.DefaultMainTexMode = TexZeroMode.AutoHybridZeroTex;
+            optAuto.GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
+            optAuto.EnableCrispColorBoundary = true;
+            optAuto.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+            optAuto.PreBakeOutputFolder = TempAssetDir + "/P12HybridCache";
+
+            TexZeroMaterialBakePlan pA = TexZeroMaterialConverter.BuildBakePlan(matA, optAuto, null, null);
+            TexZeroMaterialBakePlan pB = TexZeroMaterialConverter.BuildBakePlan(matB, optAuto, null, null);
+            TexZeroMaterialBakePlan pC = TexZeroMaterialConverter.BuildBakePlan(matC, optAuto, null, null);
+            TexZeroMaterialBakePlan pD = TexZeroMaterialConverter.BuildBakePlan(matD, optAuto, null, null);
+            Assert.AreEqual(TexZeroMode.YCoCgResidual1024, pA.EffectiveMainMode);
+            Assert.AreEqual(TexZeroMode.YCoCgResidual1024, pB.EffectiveMainMode);
+            Assert.AreEqual(TexZeroMode.AdaptiveVqBc1_1024, pC.EffectiveMainMode);
+            Assert.AreEqual(TexZeroMode.AdaptiveVqBc1_1024, pD.EffectiveMainMode);
+
+            // Per-material manual override must work cleanly
+            optAuto.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matB, MainTexMode = TexZeroMode.AdaptiveVqBc1_1024 });
+            TexZeroMaterialBakePlan pBOverride = TexZeroMaterialConverter.BuildBakePlan(matB, optAuto, optAuto.FindRuleForMaterial(matB), null);
+            Assert.AreEqual(TexZeroMode.AdaptiveVqBc1_1024, pBOverride.EffectiveMainMode);
+            optAuto.MaterialRules.Clear();
+
+            int bakedAuto = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(optAuto);
+            Assert.AreEqual(4, bakedAuto);
+
+            AvatarProcessor.ProcessAvatar(avatarAuto);
+            long autoFinalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarAuto, out int autoTexCount);
+            Assert.AreEqual(0L, autoFinalBytes, "AutoHybridZeroTex must achieve 0.00 MB VRAM!");
+            Assert.AreEqual(0, autoTexCount);
+            Assert.AreEqual(50, smrA.sharedMesh.blendShapeCount, "All 50 facial BlendShapes must be preserved!");
+            AssertZeroShaderErrorsAndWarnings(smrA.sharedMaterial.shader);
+            AssertZeroShaderErrorsAndWarnings(rB.sharedMaterial.shader);
+            AssertZeroShaderErrorsAndWarnings(rC.sharedMaterial.shader);
+            AssertZeroShaderErrorsAndWarnings(rD.sharedMaterial.shader);
+
+            // 2. HybridFaceTex2D_ZeroRest: auto-selects Mat_0 (face) as Tex2DCrispEdge, rest as 0.00 MB ZeroTex + Live Preview disposal
+            Texture2D texFaceHi = CreateTexture(faceImg.ResizeBilinear(1024, 1024), "Tex_FaceHi_1024");
+            Material matFaceHi = CreateLilMaterial(lilOpaque, "Mat_0_Hi", texFaceHi);
+
+            var avatarHybrid = new GameObject("Phase12HybridFaceAvatar");
+            _createdObjects.Add(avatarHybrid);
+            var hFaceGo = new GameObject("FacePart");
+            hFaceGo.transform.SetParent(avatarHybrid.transform, false);
+            var hSmrFace = hFaceGo.AddComponent<SkinnedMeshRenderer>();
+            hSmrFace.sharedMesh = faceMesh;
+            hSmrFace.sharedMaterial = matFaceHi;
+            MeshRenderer hB = AddQuadChild(avatarHybrid, "BodyPart", quad, matB);
+            MeshRenderer hC = AddQuadChild(avatarHybrid, "HairPart", quad, matC);
+            MeshRenderer hD = AddQuadChild(avatarHybrid, "CostumePart", quad, matD);
+
+            var optHyb = avatarHybrid.AddComponent<TexZeroAvatarOptimizer>();
+            optHyb.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optHyb.DefaultMainTexMode = TexZeroMode.HybridFaceTex2D_ZeroRest;
+            optHyb.HybridFocalTex2DResolution = TexZeroTex2DTargetResolution.Max512;
+            optHyb.GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
+            optHyb.EnableCrispColorBoundary = true;
+            optHyb.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+            optHyb.PreBakeOutputFolder = TempAssetDir + "/P12HybridCache";
+            optHyb.BakedShaderCache = optAuto.BakedShaderCache;
+
+            Material autoFocal = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(optHyb);
+            Assert.AreEqual(matFaceHi, autoFocal, "HybridFaceTex2D_ZeroRest must auto-select focal face material via image stats + BlendShapes!");
+
+            // Manual focal override check
+            optHyb.HybridFocalTex2DMaterial = matB;
+            Assert.AreEqual(matB, TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(optHyb));
+            optHyb.HybridFocalTex2DMaterial = null;
+
+            int bakedHyb = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(optHyb);
+            Assert.AreEqual(3, bakedHyb, "HybridFaceTex2D_ZeroRest should only require 3 ZeroTex pre-baked shaders (focal face uses 0-bake Tex2DCrispEdge)!");
+
+            // Live NDMF Preview check + zero leaked temp textures
+            var previewFilter = new TexZeroPreviewFilter();
+            var proxyGo = UnityEngine.Object.Instantiate(avatarHybrid);
+            _createdObjects.Add(proxyGo);
+            Renderer[] origRends = avatarHybrid.GetComponentsInChildren<Renderer>(true);
+            Renderer[] proxyRends = proxyGo.GetComponentsInChildren<Renderer>(true);
+            var pairs = new List<(Renderer, Renderer)>();
+            for (int i = 0; i < origRends.Length; i++) pairs.Add((origRends[i], proxyRends[i]));
+            var renderGroup = RenderGroup.For(origRends).WithData(optHyb, ReferenceEquals);
+            Task<IRenderFilterNode> nodeTask = previewFilter.Instantiate(renderGroup, pairs, ComputeContext.NullContext);
+            Assert.IsTrue(nodeTask.IsCompletedSuccessfully);
+            Texture2D prevFocalTex = proxyRends[0].sharedMaterial.GetTexture("_MainTex") as Texture2D;
+            Assert.IsNotNull(prevFocalTex, "Preview focal face should keep downscaled 512px Texture2D!");
+            Assert.AreEqual(512, prevFocalTex.width);
+            Assert.IsNull(proxyRends[1].sharedMaterial.GetTexture("_MainTex"), "Preview non-focal Body must be 0 MB ZeroTex!");
+            nodeTask.Result.Dispose();
+            Assert.IsTrue(prevFocalTex == null, "Preview teardown must dispose temporary focal face Texture2D!");
+
+            // Full NDMF Build check
+            AvatarProcessor.ProcessAvatar(avatarHybrid);
+            long hybFinalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarHybrid, out int hybTexCount);
+            Assert.AreEqual(1, hybTexCount, "HybridFaceTex2D_ZeroRest must retain exactly 1 unique texture (focal face)!");
+            Assert.Greater(hybFinalBytes, 0L);
+            Assert.AreEqual("TexZero/lilToon", hSmrFace.sharedMaterial.shader.name);
+            Assert.AreEqual(TexZeroShaderModeId.Tex2DCrispEdge, Mathf.RoundToInt(hSmrFace.sharedMaterial.GetFloat("_TZ_Mode")));
+            Assert.AreEqual(512, hSmrFace.sharedMaterial.GetTexture("_MainTex").width);
+            Assert.IsNull(hB.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(hC.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(hD.sharedMaterial.GetTexture("_MainTex"));
+            Assert.AreEqual(50, hSmrFace.sharedMesh.blendShapeCount, "All 50 facial BlendShapes must remain intact!");
+        }
+
+        [Test]
+        public void Phase12_Tex2DCrispEdge_WithRcasMicroNormalDetail_ZeroErrZeroWarn_AndSkinProtection()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            RgbaImage plaid1024 = ProceduralTextureFactory.CreatePlaidPattern(1024);
+            RgbaImage grad512 = ProceduralTextureFactory.CreateSmoothGradient(512);
+            RgbaImage hair512 = ProceduralTextureFactory.CreateHairStrandsPattern(512);
+
+            Texture2D texFace = CreateTexture(grad512, "Avatar_Face_Tex");
+            Texture2D texHair = CreateTexture(hair512, "Avatar_Hair_Tex");
+            Texture2D texCostume = CreateTexture(plaid1024, "Avatar_Costume_Tex");
+
+            Material matFace = CreateLilMaterial(lilOpaque, "Avatar_face", texFace);
+            Material matHair = CreateLilMaterial(lilOpaque, "Avatar_hair", texHair);
+            Material matCostume = CreateLilMaterial(lilOpaque, "Avatar_costume", texCostume);
+            Mesh quad = CreateUnityQuadMesh(4, "P12CrispQuad");
+
+            var avatar = new GameObject("Phase12Tex2DCrispEnhancedAvatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer rFace = AddQuadChild(avatar, "Face", quad, matFace);
+            MeshRenderer rHair = AddQuadChild(avatar, "Hair", quad, matHair);
+            MeshRenderer rCostume = AddQuadChild(avatar, "Costume", quad, matCostume);
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.DefaultMainTexMode = TexZeroMode.Tex2DCrispEdge;
+            opt.DefaultTex2DCrispTargetRes = TexZeroTex2DTargetResolution.Max512;
+            opt.EnableCrispColorBoundary = true;
+            opt.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+            opt.CrispEdgeStrength = 0.85f;
+            opt.CrispEdgeThreshold = 0.12f;
+            opt.SuperResMode = TexZeroSuperResMode.RcasOnly;
+            opt.SuperResStrength = 0.45f;
+            opt.MicroNormalStrength = 0.30f;
+            opt.ProceduralDetailMode = TexZeroProceduralDetailMode.AutoByMaterial;
+            opt.ProceduralDetailStrength = 0.40f;
+            // Test Max1024 per-material override on Costume
+            opt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = matCostume,
+                MainTexMode = TexZeroMode.Tex2DCrispEdge,
+                OverrideTex2DTargetResolution = true,
+                Tex2DTargetResolution = TexZeroTex2DTargetResolution.Max1024
+            });
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            AssertZeroShaderErrorsAndWarnings(rFace.sharedMaterial.shader);
+            AssertZeroShaderErrorsAndWarnings(rHair.sharedMaterial.shader);
+            AssertZeroShaderErrorsAndWarnings(rCostume.sharedMaterial.shader);
+
+            // Face must be auto-protected from ProceduralDetail (_TZ_ProcDetailMode == 0), Hair -> 2, Costume -> 3
+            Assert.AreEqual(0, Mathf.RoundToInt(rFace.sharedMaterial.GetFloat("_TZ_ProcDetailMode")), "Face must be protected from ProceduralDetail!");
+            Assert.AreEqual(2, Mathf.RoundToInt(rHair.sharedMaterial.GetFloat("_TZ_ProcDetailMode")), "Hair should receive HairStrands (2)!");
+            Assert.AreEqual(3, Mathf.RoundToInt(rCostume.sharedMaterial.GetFloat("_TZ_ProcDetailMode")), "Costume should receive FabricWeave (3)!");
+            Assert.AreEqual(0.45f, rHair.sharedMaterial.GetFloat("_TZ_RcasStrength"), 1e-4f);
+            Assert.AreEqual(0.30f, rHair.sharedMaterial.GetFloat("_TZ_MicroNormalStrength"), 1e-4f);
+            Assert.AreEqual(1024, rCostume.sharedMaterial.GetTexture("_MainTex").width, "Max1024 override must preserve 1024px resolution!");
+
+            // Smooth skin GPU check: enhanced Tex2DCrispEdge on smooth gradient Face must stay banding-free vs standard lilToon
+            Material matFaceStd = CreateLilMaterial(lilOpaque, "Avatar_face_std", texFace);
+            matFaceStd.SetFloat("_AsUnlit", 1f);
+            rFace.sharedMaterial.SetFloat("_AsUnlit", 1f);
+            RgbaImage gStd = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, matFaceStd, 256, Vector2.zero, 0.125f);
+            RgbaImage gEnh = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, rFace.sharedMaterial, 256, Vector2.zero, 0.125f);
+            QualityMetrics diff = ImageMetrics.Compute(gStd, gEnh);
+            Debug.Log($"[Phase12 Tex2DCrispEdge+RCAS/MN/PD Skin Guard] Smooth Grad PSNR={diff.PsnrRgbDb:F2} dB, MaxErr={diff.MaxAbsError:F4}");
+            Assert.Greater(diff.PsnrRgbDb, 42.0, $"Enhanced Tex2DCrispEdge must protect smooth face skin, got PSNR={diff.PsnrRgbDb:F2} dB");
+        }
+
         private static RgbaImage CreateNormalImage(int size)
         {
             var img = new RgbaImage(size, size);
