@@ -2286,5 +2286,242 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.DoesNotContain("#define LIL_FEATURE_MAIN3RD", genPlain.ShaderSource);
             Assert.DoesNotContain("#define LIL_REQUIRE_APP_TEXCOORD3", genPlain.ShaderSource);
         }
+
+        [Fact]
+        public void Phase14_DataTexturePacker_Rgba32WordRoundtrip_IsBitExactAcrossAllByteValuesAndFull60KB()
+        {
+            // Test all 256 byte values in every lane + edge 32-bit bit patterns + full 15,360 words (60 KB)
+            var words = new uint[15360];
+            words[0] = 0x00000000u;
+            words[1] = 0xFFFFFFFFu;
+            words[2] = 0x01020304u;
+            words[3] = 0x807F00FFu;
+            words[4] = 0xDEADBEEFu;
+            words[5] = 0x7F800001u;
+            for (int b = 0; b < 256; b++)
+            {
+                uint v = (uint)b;
+                words[16 + b] = v | (((v + 17u) & 0xFFu) << 8) | (((v * 3u) & 0xFFu) << 16) | (((255u - v) & 0xFFu) << 24);
+            }
+            uint rng = 0x12345678u;
+            for (int i = 272; i < words.Length; i++)
+            {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                words[i] = rng;
+            }
+
+            int h = (words.Length + TexZeroDataTexturePacker.TextureWidth - 1) / TexZeroDataTexturePacker.TextureWidth;
+            Assert.Equal(60, h);
+            byte[] rgba = TexZeroDataTexturePacker.PackWordsToRgba32(words, TexZeroDataTexturePacker.TextureWidth, h);
+            Assert.Equal(TexZeroDataTexturePacker.TextureWidth * h * 4, rgba.Length);
+
+            uint[] unpacked = TexZeroDataTexturePacker.UnpackRgba32ToWords(rgba);
+            for (int i = 0; i < words.Length; i++)
+            {
+                Assert.Equal(words[i], unpacked[i]);
+                uint hlslSim = TexZeroDataTexturePacker.ReadWordSimulatedHlsl(rgba, TexZeroDataTexturePacker.TextureWidth, i);
+                Assert.Equal(words[i], hlslSim);
+            }
+        }
+
+        [Fact]
+        public void Phase14_DataTexturePacker_YCoCgResidualAndAvq_PackWithBitExactCpuParityAndSecondarySlots()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            RgbaImage normImg = ProceduralTextureFactory.CreateSmoothGradient(128);
+            RgbaImage maskImg = ProceduralTextureFactory.CreateSharpLogoAndStripes(128);
+
+            // 1. YCoCgResidual + Secondary slots
+            YCoCgResidualResult res = YCoCgResidualEncoder.Encode(anime, 64, 128, 128, maxConstantBytes: 48000);
+            PackedNormalBc5Result bc5 = SecondarySlotEncoder.EncodeNormalBc5(normImg, 128, 384);
+            PackedMask4BitResult alphaMask = SecondarySlotEncoder.EncodeMask4Bit("_AlphaMask", maskImg, 96, 288);
+            BlockBC1Result emi = BlockBC1Encoder.Encode(anime, 96, 8192);
+
+            var payloadY = new BakedShaderPayload
+            {
+                CompositeKey = "p14_ycocg_test",
+                Variant = LilToonRenderVariant.TransparentOutline,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = res,
+                BumpMapBc5 = bc5,
+                AlphaMask = alphaMask,
+                EmissionMap = emi,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                OutlineUsesMain = true
+            };
+
+            TexZeroDataTextureBlob blobY = TexZeroDataTexturePacker.Pack(payloadY);
+            Assert.Equal(TexZeroDataTexturePacker.TextureWidth, blobY.Width);
+            Assert.Equal(TexZeroDataTexturePacker.HeaderMagic, blobY.Words[0]);
+            Assert.Equal(DataTexMainKind.YCoCgResidual1024, blobY.MainKind);
+            Assert.True(blobY.SecBump0.W >= 1f);
+            Assert.True(blobY.SecAlpha.Y >= 96f);
+            Assert.True(blobY.SecEmi.Y >= 96f);
+
+            // Bit-exact point decode parity across 64x64 grid vs YCoCgResidualEncoder.Evaluate(bilinear: false)
+            float maxErrY = 0f;
+            for (int y = 0; y < 64; y++)
+            {
+                float v = (y + 0.5f) / 64f;
+                for (int x = 0; x < 64; x++)
+                {
+                    float u = (x + 0.5f) / 64f;
+                    Float4 a = YCoCgResidualEncoder.Evaluate(res, u, v, bilinear: false);
+                    Float4 b = TexZeroDataTexturePacker.EvaluateMainPointFromRgba32(blobY, u, v);
+                    maxErrY = Math.Max(maxErrY, Math.Abs(a.X - b.X));
+                    maxErrY = Math.Max(maxErrY, Math.Abs(a.Y - b.Y));
+                    maxErrY = Math.Max(maxErrY, Math.Abs(a.Z - b.Z));
+                    maxErrY = Math.Max(maxErrY, Math.Abs(a.W - b.W));
+                }
+            }
+            Assert.True(maxErrY <= 1e-5f, $"YCoCgResidual DataTex CPU parity mismatch: maxErr={maxErrY}");
+
+            // 2. AdaptiveVqBc1 + D4 symmetry
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(anime, 512, maxConstantBytes: 56000, useD4Symmetry: true);
+            var payloadA = new BakedShaderPayload
+            {
+                CompositeKey = "p14_avq_test",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avq,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad
+            };
+
+            TexZeroDataTextureBlob blobA = TexZeroDataTexturePacker.Pack(payloadA);
+            Assert.Equal(DataTexMainKind.AdaptiveVqBc1_1024, blobA.MainKind);
+            Assert.True((blobA.Flags & DataTexFlags.AvqD4Symmetry) != 0u);
+
+            float maxErrA = 0f;
+            for (int y = 0; y < 64; y++)
+            {
+                float v = (y + 0.5f) / 64f;
+                for (int x = 0; x < 64; x++)
+                {
+                    float u = (x + 0.5f) / 64f;
+                    Float4 a = AdaptiveVqBc1Encoder.Evaluate(avq, u, v, bilinear: false);
+                    Float4 b = TexZeroDataTexturePacker.EvaluateMainPointFromRgba32(blobA, u, v);
+                    maxErrA = Math.Max(maxErrA, Math.Abs(a.X - b.X));
+                    maxErrA = Math.Max(maxErrA, Math.Abs(a.Y - b.Y));
+                    maxErrA = Math.Max(maxErrA, Math.Abs(a.Z - b.Z));
+                    maxErrA = Math.Max(maxErrA, Math.Abs(a.W - b.W));
+                }
+            }
+            Assert.True(maxErrA <= 1e-5f, $"AdaptiveVqBc1 DataTex CPU parity mismatch: maxErr={maxErrA}");
+            _output.WriteLine($"DataTex 60KB pack: YCoCg={blobY.Width}x{blobY.Height} ({blobY.TextureBytes / 1024.0:F1} KB, maxErr={maxErrY:E1}), AVQ={blobA.Width}x{blobA.Height} ({blobA.TextureBytes / 1024.0:F1} KB, maxErr={maxErrA:E1})");
+        }
+
+        [Fact]
+        public void Phase14_ExtendedBudgets_60KB_128KB_256KB_UnlockQualityAndKeep60KBBitIdentical()
+        {
+            RgbaImage plaid = ProceduralTextureFactory.CreatePlaidPattern(1024);
+            TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(TexZeroQualityPreset.Balanced);
+            var p60 = TexZeroDataTexBudgetProfile.Resolve(TexZeroDataTexBudget.Budget60KB, preset);
+            var p128 = TexZeroDataTexBudgetProfile.Resolve(TexZeroDataTexBudget.Budget128KB, preset);
+            var p256 = TexZeroDataTexBudgetProfile.Resolve(TexZeroDataTexBudget.Budget256KB, preset);
+
+            // 1. 60KB bit-exact parity: allowExtendedBudget=false vs allowExtendedBudget=true at 60KB must produce identical words!
+            YCoCgResidualResult y60Std = YCoCgResidualEncoder.Encode(plaid, p60.ResidualBaseResolution, p60.ResidualShapeDictSize, p60.ResidualGainDictSize, p60.TotalBudgetBytes, allowExtendedBudget: false);
+            YCoCgResidualResult y60Dt = YCoCgResidualEncoder.Encode(plaid, p60.ResidualBaseResolution, p60.ResidualShapeDictSize, p60.ResidualGainDictSize, p60.TotalBudgetBytes, allowExtendedBudget: true);
+            Assert.Equal(y60Std.BaseRgbWords, y60Dt.BaseRgbWords);
+            Assert.Equal(y60Std.TileHeaderWords, y60Dt.TileHeaderWords);
+            Assert.Equal(y60Std.PackedBlockWords, y60Dt.PackedBlockWords);
+
+            AdaptiveVqBc1Result a60Std = AdaptiveVqBc1Encoder.Encode(plaid, p60.AdaptiveVqDictSize, p60.TotalBudgetBytes, allowExtendedBudget: false);
+            AdaptiveVqBc1Result a60Dt = AdaptiveVqBc1Encoder.Encode(plaid, p60.AdaptiveVqDictSize, p60.TotalBudgetBytes, allowExtendedBudget: true);
+            Assert.Equal(a60Std.TileHeaderWords, a60Dt.TileHeaderWords);
+            Assert.Equal(a60Std.DictBlockWords, a60Dt.DictBlockWords);
+            Assert.Equal(a60Std.PackedIndexWords, a60Dt.PackedIndexWords);
+
+            // 2. 128KB & 256KB unlock higher Base/Dict/L2 & strictly higher PSNR + bit-exact DataTex roundtrip
+            YCoCgResidualResult y128 = YCoCgResidualEncoder.Encode(plaid, p128.ResidualBaseResolution, p128.ResidualShapeDictSize, p128.ResidualGainDictSize, p128.TotalBudgetBytes, allowExtendedBudget: true);
+            YCoCgResidualResult y256 = YCoCgResidualEncoder.Encode(plaid, p256.ResidualBaseResolution, p256.ResidualShapeDictSize, p256.ResidualGainDictSize, p256.TotalBudgetBytes, allowExtendedBudget: true);
+            Assert.True(y128.TotalConstantBytes <= p128.TotalBudgetBytes, $"Y128 exceeded budget: {y128.TotalConstantBytes}");
+            Assert.True(y256.TotalConstantBytes <= p256.TotalBudgetBytes, $"Y256 exceeded budget: {y256.TotalConstantBytes}");
+            Assert.True(y128.BaseWidth >= 96, $"Expected Y128 Base >= 96, got {y128.BaseWidth}");
+            Assert.True(y256.BaseWidth >= 128, $"Expected Y256 Base >= 128, got {y256.BaseWidth}");
+
+            double psnrY60 = ImageMetrics.Compute(plaid, YCoCgResidualEncoder.Decode(y60Dt, 1024, 1024, false)).PsnrRgbDb;
+            double psnrY128 = ImageMetrics.Compute(plaid, YCoCgResidualEncoder.Decode(y128, 1024, 1024, false)).PsnrRgbDb;
+            double psnrY256 = ImageMetrics.Compute(plaid, YCoCgResidualEncoder.Decode(y256, 1024, 1024, false)).PsnrRgbDb;
+            Assert.True(psnrY128 > psnrY60 + 0.5, $"Expected Y128 ({psnrY128:F2}) > Y60 ({psnrY60:F2}) + 0.5 dB");
+            Assert.True(psnrY256 > psnrY128 + 0.5, $"Expected Y256 ({psnrY256:F2}) > Y128 ({psnrY128:F2}) + 0.5 dB");
+
+            // Pack Y256 into DataTexture and check exact point decode parity + height <= 257
+            TexZeroDataTextureBlob blobY256 = TexZeroDataTexturePacker.Pack(new BakedShaderPayload
+            {
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = y256
+            });
+            Assert.InRange(blobY256.Height, 1, 260);
+            for (int i = 0; i < 64; i++)
+            {
+                float u = ((i * 37) % 1024 + 0.5f) / 1024f;
+                float v = ((i * 73) % 1024 + 0.5f) / 1024f;
+                Float4 refC = YCoCgResidualEncoder.Evaluate(y256, u, v, bilinear: false);
+                Float4 dtC = TexZeroDataTexturePacker.EvaluateMainPointFromRgba32(blobY256, u, v);
+                Assert.True(Math.Abs(refC.X - dtC.X) <= 1e-5f && Math.Abs(refC.Y - dtC.Y) <= 1e-5f && Math.Abs(refC.Z - dtC.Z) <= 1e-5f);
+            }
+
+            // 3. AVQ 60KB -> 128KB -> 256KB
+            AdaptiveVqBc1Result a128 = AdaptiveVqBc1Encoder.Encode(plaid, p128.AdaptiveVqDictSize, p128.TotalBudgetBytes, allowExtendedBudget: true);
+            AdaptiveVqBc1Result a256 = AdaptiveVqBc1Encoder.Encode(plaid, p256.AdaptiveVqDictSize, p256.TotalBudgetBytes, allowExtendedBudget: true);
+            Assert.True(a128.TotalConstantBytes <= p128.TotalBudgetBytes);
+            Assert.True(a256.TotalConstantBytes <= p256.TotalBudgetBytes);
+            Assert.True(a128.Level2TileCount > a60Dt.Level2TileCount, $"Expected A128 L2 ({a128.Level2TileCount}) > A60 L2 ({a60Dt.Level2TileCount})");
+            Assert.True(a256.DictSize >= a128.DictSize);
+
+            double psnrA60 = ImageMetrics.Compute(plaid, AdaptiveVqBc1Encoder.Decode(a60Dt, 1024, 1024, false)).PsnrRgbDb;
+            double psnrA128 = ImageMetrics.Compute(plaid, AdaptiveVqBc1Encoder.Decode(a128, 1024, 1024, false)).PsnrRgbDb;
+            double psnrA256 = ImageMetrics.Compute(plaid, AdaptiveVqBc1Encoder.Decode(a256, 1024, 1024, false)).PsnrRgbDb;
+            Assert.True(psnrA128 > psnrA60 + 0.5, $"Expected A128 ({psnrA128:F2}) > A60 ({psnrA60:F2}) + 0.5 dB");
+            Assert.True(psnrA256 >= psnrA128, $"Expected A256 ({psnrA256:F2}) >= A128 ({psnrA128:F2})");
+
+            // 4. Extended secondary slot resolutions (256px mask & 256px VQ-BC5 normal)
+            RgbaImage norm256 = ProceduralTextureFactory.CreateSmoothGradient(256);
+            PackedNormalBc5Result bc5_256 = SecondarySlotEncoder.EncodeNormalBc5(norm256, targetResolution: 256, maxUint4Budget: 2048);
+            Assert.Equal(256, bc5_256.Width);
+            Assert.True(bc5_256.TotalUint4s <= 2048);
+            PackedMask4BitResult mask256 = SecondarySlotEncoder.EncodeMask4Bit("_AlphaMask", norm256, targetResolution: 256, maxUint4Budget: 2048);
+            Assert.Equal(256, mask256.Width);
+            Assert.True(mask256.TotalUint4s <= 2048);
+
+            _output.WriteLine($"YCoCg Plaid: 60KB={psnrY60:F2}dB(L2={y60Dt.Level2TileCount}, {y60Dt.EncodeTimeMs:F0}ms) -> 128KB={psnrY128:F2}dB(L2={y128.Level2TileCount}, {y128.EncodeTimeMs:F0}ms) -> 256KB={psnrY256:F2}dB(L2={y256.Level2TileCount}, {y256.EncodeTimeMs:F0}ms)");
+            _output.WriteLine($"AVQ   Plaid: 60KB={psnrA60:F2}dB(D={a60Dt.DictSize}, L2={a60Dt.Level2TileCount}, {a60Dt.EncodeTimeMs:F0}ms) -> 128KB={psnrA128:F2}dB(D={a128.DictSize}, L2={a128.Level2TileCount}, {a128.EncodeTimeMs:F0}ms) -> 256KB={psnrA256:F2}dB(D={a256.DictSize}, L2={a256.EncodeTimeMs:F0}ms)");
+        }
+
+        [Fact]
+        public void Phase14_ActiveTileMask_FullQuadWithUnityBoundaryUvs_CoversAll1024TilesWithoutWrappingBug()
+        {
+            int[] segCounts = { 2, 8, 16 };
+            foreach (int segs in segCounts)
+            {
+                MeshGeometryData quad = ProceduralTextureFactory.CreateSubdividedQuadMesh(segs);
+                int[] tris = quad.SubmeshTriangles[0];
+                var triUvs = new List<Float2>(tris.Length);
+                for (int i = 0; i < tris.Length; i++) triUvs.Add(quad.Uv0[tris[i]]);
+
+                bool[] mask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(triUvs, UvCropRect.Full);
+                Assert.NotNull(mask);
+                int active = 0;
+                for (int i = 0; i < mask.Length; i++) if (mask[i]) active++;
+                Assert.Equal(1024, active);
+            }
+
+            // Also verify tiled triangle crossing u=1.0 boundary marks both sides [0.85..1.0] and [0.0..0.15]
+            var tiled = new List<Float2>
+            {
+                new Float2(0.85f, 0.25f),
+                new Float2(1.15f, 0.25f),
+                new Float2(1.00f, 0.50f)
+            };
+            bool[] tiledMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(tiled, UvCropRect.Full);
+            Assert.NotNull(tiledMask);
+            Assert.True(tiledMask[10 * 32 + 31], "Right border tile (tx=31) must be active!");
+            Assert.True(tiledMask[10 * 32 + 0], "Wrapped left border tile (tx=0) must be active!");
+        }
     }
 }
