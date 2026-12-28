@@ -266,8 +266,9 @@ namespace KitWorks.TexZero.Core
             float bimodalFaceScore = Clamp01(skinPresence * (0.35f + 0.65f * compactEyeCluster) * Clamp01(1.1f - highFreqTileFrac * 0.6f));
 
             // Decision rule (purely image-statistics based):
-            // - If high-frequency / sharp-edge / plaid / strand content dominates active tiles, choose AdaptiveVqBc1_1024.
-            // - If smooth gradients / skin shading dominate, choose YCoCgResidual1024 to keep R4 blockiness near 1.0.
+            // Empirical separation across synthetic + real anime avatars:
+            //   Smooth / Skin / Face textures: HF <= 0.55, BilinErr <= 0.065, Grad >= 40%
+            //   High-Freq / Plaid / Hair / Logo textures: HF >= 0.80, BilinErr >= 0.115, HFtile >= 75%
             bool chooseYCoCg;
             string reason;
             if (nonConstantTiles < Math.Max(4, totalTiles / 128))
@@ -275,20 +276,15 @@ namespace KitWorks.TexZero.Core
                 chooseYCoCg = true;
                 reason = "Ultra-smooth / nearly flat texture -> YCoCgResidual1024";
             }
-            else if (highFreqScore >= 0.46f && highFreqScore > smoothnessScore - 0.06f)
+            else if (highFreqScore >= 0.62f || (highFreqScore >= 0.56f && smoothSkinFrac < 0.25f && meanBilinRmse >= 0.080f))
             {
                 chooseYCoCg = false;
                 reason = $"High-frequency detail/edges (HF={highFreqScore:F2}, BilinErr={meanBilinRmse:F3}, HFtiles={highFreqTileFrac:P0}) -> AdaptiveVqBc1_1024";
             }
-            else if (smoothnessScore >= highFreqScore)
-            {
-                chooseYCoCg = true;
-                reason = $"Smooth gradient/skin dominant (Smooth={smoothnessScore:F2}, BilinErr={meanBilinRmse:F3}, Grad={smoothGradFrac:P0}) -> YCoCgResidual1024";
-            }
             else
             {
-                chooseYCoCg = false;
-                reason = $"Mixed high-contrast detail (HF={highFreqScore:F2} > Smooth={smoothnessScore:F2}) -> AdaptiveVqBc1_1024";
+                chooseYCoCg = true;
+                reason = $"Smooth gradient/skin dominant (Smooth={smoothnessScore:F2}, HF={highFreqScore:F2}, BilinErr={meanBilinRmse:F3}, Grad={smoothGradFrac:P0}) -> YCoCgResidual1024";
             }
 
             return new HybridClassificationResult

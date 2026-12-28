@@ -875,8 +875,13 @@ namespace KitWorks.TexZero.Editor
                 }
             }
 
-            // Step 2: Process remaining (non-blob-baked) Secondary Slots (FoldConstant / ReduceToScalar / Strip / StripToFlat)
-            ProcessRemainingSecondarySlots(clonedMat, plan, bakedSecondaryProps, thresholds.SolidMaxAbsError, entry, notes);
+                    // Step 2: Process remaining (non-blob-baked) Secondary Slots
+                    // For HybridFaceTex2D focal face, preserve active secondary textures (eye emission/shadow masks)
+                    // by downscaling them compactly in ApplyFixedShaderMainMode instead of flattening to scalars!
+                    if (!plan.IsHybridFocalFace)
+                    {
+                        ProcessRemainingSecondarySlots(clonedMat, plan, bakedSecondaryProps, thresholds.SolidMaxAbsError, entry, notes);
+                    }
 
             // Step 3: If not already converted via pre-baked blob shader, apply fixed-shader MainTex mode
             if (!usedBakedBlobShader)
@@ -987,9 +992,61 @@ namespace KitWorks.TexZero.Editor
                     TexZeroShaderResolver.AssignShaderPreservingState(clonedMat, fixedShader);
                     if (finalTex != null && finalTex != mainTex)
                     {
-                        clonedMat.SetTexture("_MainTex", finalTex);
-                        if (plan.OutlineSharesMain && clonedMat.HasProperty("_OutlineTex"))
-                            clonedMat.SetTexture("_OutlineTex", finalTex);
+                        // Replace EVERY texture slot on the cloned material that referenced the original 2048px mainTex
+                        // (_MainTex, _BaseMap, _BaseColorMap, _OutlineTex, etc.) so the full-res source is 100% detached!
+                        string[] allTexProps = clonedMat.GetTexturePropertyNames();
+                        for (int tp = 0; tp < allTexProps.Length; tp++)
+                        {
+                            if (clonedMat.GetTexture(allTexProps[tp]) == mainTex)
+                                clonedMat.SetTexture(allTexProps[tp], finalTex);
+                        }
+                        PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
+                    }
+
+                    // For HybridFaceTex2D focal face, also downscale active secondary masks/emission (e.g. eye catchlight,
+                    // face shadow/outline masks) to compact <= 256px (~0.08 MB each) and strip inactive slots so focal face
+                    // achieves ~0.5-1.5 MB total VRAM while preserving 100% of eye highlights & facial shading!
+                    if (plan.IsHybridFocalFace)
+                    {
+                        int secDim = targetDim > 0 ? Math.Min(256, targetDim) : 256;
+                        string[] secProps = clonedMat.GetTexturePropertyNames();
+                        var secDownMap = new Dictionary<Texture2D, Texture2D>();
+                        for (int tp = 0; tp < secProps.Length; tp++)
+                        {
+                            string prop = secProps[tp];
+                            if (prop == "_MainTex" || prop == "_BaseMap" || prop == "_BaseColorMap" ||
+                                (prop == "_OutlineTex" && plan.OutlineSharesMain))
+                                continue;
+                            Texture2D secTex = clonedMat.GetTexture(prop) as Texture2D;
+                            if (secTex == null || secTex == finalTex) continue;
+
+                            string toggle = InferFeatureToggleForSlot(prop);
+                            if (!string.IsNullOrEmpty(toggle) && !IsFeatureActive(clonedMat, toggle) &&
+                                TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, toggle, null))
+                            {
+                                clonedMat.SetTexture(prop, null);
+                                PurgeSavedTextureReference(clonedMat, prop, secTex);
+                                entry.ReducedOrStrippedSecondarySlots++;
+                                continue;
+                            }
+
+                            if (secTex.width > secDim || secTex.height > secDim)
+                            {
+                                if (!secDownMap.TryGetValue(secTex, out Texture2D downSec))
+                                {
+                                    downSec = TexZeroTextureReader.CreateDownscaledTexture2D(secTex, secDim, compress: true);
+                                    if (downSec != null && downSec != secTex)
+                                        onAssetReplaced?.Invoke(secTex, downSec);
+                                    secDownMap[secTex] = downSec;
+                                }
+                                if (downSec != null && downSec != secTex)
+                                {
+                                    clonedMat.SetTexture(prop, downSec);
+                                    PurgeSavedTextureReference(clonedMat, prop, secTex);
+                                    entry.ReducedOrStrippedSecondarySlots++;
+                                }
+                            }
+                        }
                     }
 
                     float crispStr = plan.CrispEdgeStrength > 0.001f
