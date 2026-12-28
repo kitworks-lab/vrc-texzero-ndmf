@@ -54,7 +54,9 @@ namespace KitWorks.TexZero.Core
         MetallicGlossMap = 1u << 27,
         ReflectionColorTex = 1u << 28,
         BumpMap = 1u << 29,
-        All = 0x3FFFFFFFu
+        Main2nd = 1u << 30,
+        Main3rd = 1u << 31,
+        All = 0xFFFFFFFFu
     }
 
     public sealed class BakedShaderPayload
@@ -925,7 +927,9 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine("        ENDHLSL");
             sb.AppendLine();
 
-            string extraPreInclude = hasBakedOutlineWidth ? "#define LIL_REQUIRE_APP_COLOR\n            " : "";
+            string extraPreInclude = string.Empty;
+            if (hasBakedOutlineWidth) extraPreInclude += "#define LIL_REQUIRE_APP_COLOR\n            ";
+            if (payload.UseRepackedUv && !payload.RepackedUvOnUv0) extraPreInclude += "#define LIL_REQUIRE_APP_TEXCOORD3\n            ";
             string addMultiCompile = payload.StripLowPriorityAddVariants
                 ? "#pragma multi_compile_fragment POINT DIRECTIONAL SPOT"
                 : "#pragma multi_compile_fragment POINT DIRECTIONAL SPOT POINT_COOKIE DIRECTIONAL_COOKIE";
@@ -998,6 +1002,29 @@ namespace KitWorks.TexZero.Core
             if ((f & BakedLilFeatureMask.AnimateMainUv) != 0) sb.AppendLine("            #define LIL_FEATURE_ANIMATE_MAIN_UV");
             if ((f & BakedLilFeatureMask.MainToneCorrection) != 0) sb.AppendLine("            #define LIL_FEATURE_MAIN_TONE_CORRECTION");
             if ((f & BakedLilFeatureMask.MainGradationMap) != 0) sb.AppendLine("            #define LIL_FEATURE_MAIN_GRADATION_MAP");
+            bool hasMain2nd = (f & BakedLilFeatureMask.Main2nd) != 0;
+            bool hasMain3rd = (f & BakedLilFeatureMask.Main3rd) != 0;
+            if (hasMain2nd || hasMain3rd)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_DECAL");
+                sb.AppendLine("            #define LIL_FEATURE_ANIMATE_DECAL");
+            }
+            if (hasMain2nd)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_MAIN2ND");
+                sb.AppendLine("            #define LIL_FEATURE_Main2ndTex");
+                sb.AppendLine("            #define LIL_FEATURE_Main2ndBlendMask");
+                sb.AppendLine("            #define LIL_FEATURE_Main2ndDissolveMask");
+                sb.AppendLine("            #define LIL_FEATURE_Main2ndDissolveNoiseMask");
+            }
+            if (hasMain3rd)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_MAIN3RD");
+                sb.AppendLine("            #define LIL_FEATURE_Main3rdTex");
+                sb.AppendLine("            #define LIL_FEATURE_Main3rdBlendMask");
+                sb.AppendLine("            #define LIL_FEATURE_Main3rdDissolveMask");
+                sb.AppendLine("            #define LIL_FEATURE_Main3rdDissolveNoiseMask");
+            }
             if ((f & BakedLilFeatureMask.AlphaMask) != 0)
             {
                 sb.AppendLine("            #define LIL_FEATURE_ALPHAMASK");

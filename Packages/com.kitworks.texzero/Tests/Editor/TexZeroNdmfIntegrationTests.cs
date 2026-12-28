@@ -3537,5 +3537,67 @@ namespace KitWorks.TexZero.Tests
             Assert.IsTrue(scan.GetGuardForMaterial(matAdditive)?.HasMaterialSwap == true, "Additive layer material swap must be detected!");
             Assert.IsTrue(scan.GetGuardForMaterial(matSwapAlt)?.HasMaterialSwap == true, "Swap target material must also be marked!");
         }
+
+        [Test]
+        public void Phase13_UnityMaterialVariant_WithMain2ndMain3rd_FlattensAndConvertsCleanlyWithoutWhiteFallback()
+        {
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Assert.IsNotNull(lilOutline);
+
+            Texture2D texBase = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(128), "P13VarBase");
+            Texture2D tex2nd = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(128), "P13Var2nd");
+
+            Material parentMat = CreateLilMaterial(lilOutline, "P13ParentMat", texBase);
+            parentMat.SetFloat("_UseShadow", 1f);
+            parentMat.SetFloat("_ShadowBorder", 0.48f);
+
+            var variantMat = new Material(lilOutline) { name = "P13KaihenVariantMat" };
+            _createdObjects.Add(variantMat);
+#if UNITY_2022_1_OR_NEWER
+            variantMat.parent = parentMat;
+            variantMat.RevertAllPropertyOverrides();
+            Assert.IsTrue(variantMat.isVariant, "Test requires a real Unity 2022 Material Variant.");
+            Assert.IsFalse(variantMat.IsPropertyOverriden("_ShadowBorder"), "Setup check: _ShadowBorder should be inherited from parent.");
+            Assert.AreEqual(0.48f, variantMat.GetFloat("_ShadowBorder"), 1e-4f, "Setup check: variant should inherit parent _ShadowBorder.");
+#endif
+            variantMat.SetTexture("_MainTex", texBase);
+            variantMat.SetFloat("_UseMain2ndTex", 1f);
+            variantMat.SetTexture("_Main2ndTex", tex2nd);
+            variantMat.SetColor("_Color2nd", new Color(1f, 0.75f, 0.85f, 1f));
+
+            Mesh quad = CreateMultiIslandSkinnedMeshWithBlendShape("P13VarMesh");
+            var avatar = new GameObject("P13VariantAvatar");
+            _createdObjects.Add(avatar);
+            var go = new GameObject("Hair");
+            go.transform.SetParent(avatar.transform, false);
+            var smr = go.AddComponent<SkinnedMeshRenderer>();
+            smr.sharedMesh = quad;
+            smr.sharedMaterial = variantMat;
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.BlockBC1Shader;
+            opt.EnableImportanceUvRepack = true;
+            opt.PreBakeOutputFolder = TempAssetDir + "/P13VariantCache";
+
+            int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(1, baked);
+            Assert.IsNotNull(opt.BakedShaderCache);
+            AssertZeroShaderErrorsAndWarnings(opt.BakedShaderCache.Entries[0].BakedShader);
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            Material outMat = smr.sharedMaterial;
+            Assert.IsNotNull(outMat);
+#if UNITY_2022_1_OR_NEWER
+            Assert.IsFalse(outMat.isVariant, "Converted clone of a Material Variant must be flattened (isVariant == false)!");
+#endif
+            Assert.IsTrue(outMat.shader.name.StartsWith("Hidden/TexZero/Baked_"),
+                "Flattened Material Variant must switch cleanly to the pre-baked shader without 'Trying to set shader on a Material Variant.'!");
+            Assert.IsNull(outMat.GetTexture("_MainTex"));
+            Assert.AreEqual(1f, outMat.GetFloat("_UseMain2ndTex"), 1e-4f);
+            Assert.IsNotNull(outMat.GetTexture("_Main2ndTex"));
+            Assert.AreEqual(0.48f, outMat.GetFloat("_ShadowBorder"), 1e-4f, "Inherited parent property must survive flattening!");
+        }
     }
 }

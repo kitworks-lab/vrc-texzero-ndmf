@@ -28,6 +28,64 @@ Shader "TexZero/lilToonCutout"
         _MainGradationStrength ("Gradation Strength", Range(0, 1)) = 0
         [NoScaleOffset] _MainGradationTex ("Gradation Map", 2D) = "white" {}
         [NoScaleOffset] _MainColorAdjustMask ("Adjust Mask", 2D) = "white" {}
+        // Main2nd
+        [lilToggleLeft] _UseMain2ndTex ("sMainColor2nd", Int) = 0
+        [lilHDR] _Color2nd ("sColor", Color) = (1,1,1,1)
+        _Main2ndTex ("Texture", 2D) = "white" {}
+        [lilAngle] _Main2ndTexAngle ("sAngle", Float) = 0
+        [lilUVAnim] _Main2ndTex_ScrollRotate ("sScrollRotates", Vector) = (0,0,0,0)
+        [lilEnum] _Main2ndTex_UVMode ("UV Mode|UV0|UV1|UV2|UV3|MatCap", Int) = 0
+        [lilEnum] _Main2ndTex_Cull ("sCullModes", Int) = 0
+        [lilDecalAnim] _Main2ndTexDecalAnimation ("sDecalAnimations", Vector) = (1,1,1,30)
+        [lilDecalSub] _Main2ndTexDecalSubParam ("sDecalSubParams", Vector) = (1,1,0,1)
+        [lilToggle] _Main2ndTexIsDecal ("sAsDecal", Int) = 0
+        [lilToggle] _Main2ndTexIsLeftOnly ("Left Only", Int) = 0
+        [lilToggle] _Main2ndTexIsRightOnly ("Right Only", Int) = 0
+        [lilToggle] _Main2ndTexShouldCopy ("Copy", Int) = 0
+        [lilToggle] _Main2ndTexShouldFlipMirror ("Flip Mirror", Int) = 0
+        [lilToggle] _Main2ndTexShouldFlipCopy ("Flip Copy", Int) = 0
+        [lilToggle] _Main2ndTexIsMSDF ("sAsMSDF", Int) = 0
+        [NoScaleOffset] _Main2ndBlendMask ("Mask", 2D) = "white" {}
+        [lilEnum] _Main2ndTexBlendMode ("sBlendModes", Int) = 0
+        [lilEnum] _Main2ndTexAlphaMode ("sAlphaModes", Int) = 0
+        _Main2ndEnableLighting ("sEnableLighting", Range(0, 1)) = 1
+        _Main2ndDissolveMask ("Dissolve Mask", 2D) = "white" {}
+        _Main2ndDissolveNoiseMask ("Dissolve Noise Mask", 2D) = "gray" {}
+        [lilUVAnim] _Main2ndDissolveNoiseMask_ScrollRotate ("Scroll", Vector) = (0,0,0,0)
+        _Main2ndDissolveNoiseStrength ("Dissolve Noise Strength", Float) = 0.1
+        [lilHDR] _Main2ndDissolveColor ("sColor", Color) = (1,1,1,1)
+        [lilDissolve] _Main2ndDissolveParams ("sDissolveParams", Vector) = (0,0,0.5,0.1)
+        [lilDissolveP] _Main2ndDissolvePos ("Dissolve Position", Vector) = (0,0,0,0)
+        [lilFFFB] _Main2ndDistanceFade ("sDistanceFadeSettings", Vector) = (0.1,0.01,0,0)
+        // Main3rd
+        [lilToggleLeft] _UseMain3rdTex ("sMainColor3rd", Int) = 0
+        [lilHDR] _Color3rd ("sColor", Color) = (1,1,1,1)
+        _Main3rdTex ("Texture", 2D) = "white" {}
+        [lilAngle] _Main3rdTexAngle ("sAngle", Float) = 0
+        [lilUVAnim] _Main3rdTex_ScrollRotate ("sScrollRotates", Vector) = (0,0,0,0)
+        [lilEnum] _Main3rdTex_UVMode ("UV Mode|UV0|UV1|UV2|UV3|MatCap", Int) = 0
+        [lilEnum] _Main3rdTex_Cull ("sCullModes", Int) = 0
+        [lilDecalAnim] _Main3rdTexDecalAnimation ("sDecalAnimations", Vector) = (1,1,1,30)
+        [lilDecalSub] _Main3rdTexDecalSubParam ("sDecalSubParams", Vector) = (1,1,0,1)
+        [lilToggle] _Main3rdTexIsDecal ("sAsDecal", Int) = 0
+        [lilToggle] _Main3rdTexIsLeftOnly ("Left Only", Int) = 0
+        [lilToggle] _Main3rdTexIsRightOnly ("Right Only", Int) = 0
+        [lilToggle] _Main3rdTexShouldCopy ("Copy", Int) = 0
+        [lilToggle] _Main3rdTexShouldFlipMirror ("Flip Mirror", Int) = 0
+        [lilToggle] _Main3rdTexShouldFlipCopy ("Flip Copy", Int) = 0
+        [lilToggle] _Main3rdTexIsMSDF ("sAsMSDF", Int) = 0
+        [NoScaleOffset] _Main3rdBlendMask ("Mask", 2D) = "white" {}
+        [lilEnum] _Main3rdTexBlendMode ("sBlendModes", Int) = 0
+        [lilEnum] _Main3rdTexAlphaMode ("sAlphaModes", Int) = 0
+        _Main3rdEnableLighting ("sEnableLighting", Range(0, 1)) = 1
+        _Main3rdDissolveMask ("Dissolve Mask", 2D) = "white" {}
+        _Main3rdDissolveNoiseMask ("Dissolve Noise Mask", 2D) = "gray" {}
+        [lilUVAnim] _Main3rdDissolveNoiseMask_ScrollRotate ("Scroll", Vector) = (0,0,0,0)
+        _Main3rdDissolveNoiseStrength ("Dissolve Noise Strength", Float) = 0.1
+        [lilHDR] _Main3rdDissolveColor ("sColor", Color) = (1,1,1,1)
+        [lilDissolve] _Main3rdDissolveParams ("sDissolveParams", Vector) = (0,0,0.5,0.1)
+        [lilDissolveP] _Main3rdDissolvePos ("Dissolve Position", Vector) = (0,0,0,0)
+        [lilFFFB] _Main3rdDistanceFade ("sDistanceFadeSettings", Vector) = (0.1,0.01,0,0)
         // Alpha Mask
         [lilEnumLabel] _AlphaMaskMode ("sAlphaMaskModes", Int) = 0
         _AlphaMask ("AlphaMask", 2D) = "white" {}
@@ -346,6 +404,18 @@ Shader "TexZero/lilToonCutout"
             #define LIL_FEATURE_ANIMATE_MAIN_UV
             #define LIL_FEATURE_MAIN_TONE_CORRECTION
             #define LIL_FEATURE_MAIN_GRADATION_MAP
+            #define LIL_FEATURE_DECAL
+            #define LIL_FEATURE_ANIMATE_DECAL
+            #define LIL_FEATURE_MAIN2ND
+            #define LIL_FEATURE_Main2ndTex
+            #define LIL_FEATURE_Main2ndBlendMask
+            #define LIL_FEATURE_Main2ndDissolveMask
+            #define LIL_FEATURE_Main2ndDissolveNoiseMask
+            #define LIL_FEATURE_MAIN3RD
+            #define LIL_FEATURE_Main3rdTex
+            #define LIL_FEATURE_Main3rdBlendMask
+            #define LIL_FEATURE_Main3rdDissolveMask
+            #define LIL_FEATURE_Main3rdDissolveNoiseMask
             #define LIL_FEATURE_ALPHAMASK
             #define LIL_FEATURE_SHADOW
             #define LIL_FEATURE_RECEIVE_SHADOW

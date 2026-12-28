@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using KitWorks.TexZero.Core;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace KitWorks.TexZero.Editor
 {
@@ -68,12 +70,109 @@ namespace KitWorks.TexZero.Editor
         }
 
         /// <summary>
+        /// Flattens a Unity 2022+ Material Variant in-place by snapshotting every effective
+        /// (inherited + overridden) shader property, keyword, renderQueue, and tag BEFORE detaching
+        /// <c>mat.parent = null</c>, then writing the resolved values back onto the standalone material.
+        /// Plain <c>mat.parent = null</c> resets un-overridden properties to shader defaults and loses
+        /// inherited parent values.
+        /// </summary>
+        public static void FlattenMaterialVariantInPlace(Material mat)
+        {
+            if (mat == null) return;
+#if UNITY_2022_1_OR_NEWER
+            if (!mat.isVariant) return;
+
+            Shader shader = mat.shader;
+            int prevQueue = mat.renderQueue;
+            string prevRenderType = mat.GetTag("RenderType", false, string.Empty);
+            string[] prevKeywords = mat.shaderKeywords;
+            bool prevInstancing = mat.enableInstancing;
+            bool prevDoubleSidedGI = mat.doubleSidedGI;
+            MaterialGlobalIlluminationFlags prevGiFlags = mat.globalIlluminationFlags;
+
+            var floats = new List<(int id, float value)>();
+            var ints = new List<(int id, int value)>();
+            var colors = new List<(int id, Color value)>();
+            var vectors = new List<(int id, Vector4 value)>();
+            var textures = new List<(int id, Texture tex, Vector2 scale, Vector2 offset)>();
+
+            if (shader != null)
+            {
+                int propCount = shader.GetPropertyCount();
+                for (int i = 0; i < propCount; i++)
+                {
+                    int propId = shader.GetPropertyNameId(i);
+                    ShaderPropertyType propType = shader.GetPropertyType(i);
+                    switch (propType)
+                    {
+                        case ShaderPropertyType.Float:
+                        case ShaderPropertyType.Range:
+                            floats.Add((propId, mat.GetFloat(propId)));
+                            break;
+                        case ShaderPropertyType.Int:
+                            ints.Add((propId, mat.GetInteger(propId)));
+                            break;
+                        case ShaderPropertyType.Color:
+                            colors.Add((propId, mat.GetColor(propId)));
+                            break;
+                        case ShaderPropertyType.Vector:
+                            vectors.Add((propId, mat.GetVector(propId)));
+                            break;
+                        case ShaderPropertyType.Texture:
+                            textures.Add((propId, mat.GetTexture(propId), mat.GetTextureScale(propId), mat.GetTextureOffset(propId)));
+                            break;
+                    }
+                }
+            }
+
+            // Detach variant parent so shader reassignment is legal.
+            mat.parent = null;
+
+            // Restore all effective (inherited + overridden) property values onto the flattened material.
+            for (int i = 0; i < floats.Count; i++) mat.SetFloat(floats[i].id, floats[i].value);
+            for (int i = 0; i < ints.Count; i++) mat.SetInteger(ints[i].id, ints[i].value);
+            for (int i = 0; i < colors.Count; i++) mat.SetColor(colors[i].id, colors[i].value);
+            for (int i = 0; i < vectors.Count; i++) mat.SetVector(vectors[i].id, vectors[i].value);
+            for (int i = 0; i < textures.Count; i++)
+            {
+                var t = textures[i];
+                mat.SetTexture(t.id, t.tex);
+                mat.SetTextureScale(t.id, t.scale);
+                mat.SetTextureOffset(t.id, t.offset);
+            }
+
+            if (prevKeywords != null) mat.shaderKeywords = prevKeywords;
+            mat.enableInstancing = prevInstancing;
+            mat.doubleSidedGI = prevDoubleSidedGI;
+            mat.globalIlluminationFlags = prevGiFlags;
+            if (prevQueue >= 0) mat.renderQueue = prevQueue;
+            if (!string.IsNullOrEmpty(prevRenderType)) mat.SetOverrideTag("RenderType", prevRenderType);
+#endif
+        }
+
+        /// <summary>
+        /// Safely clones a source Material non-destructively and flattens Unity 2022+ Material Variants
+        /// while preserving all inherited and overridden properties so shader assignment succeeds cleanly.
+        /// </summary>
+        public static Material CloneMaterialForConversion(Material srcMat, string newName)
+        {
+            if (srcMat == null) return null;
+            var cloned = new Material(srcMat);
+            FlattenMaterialVariantInPlace(cloned);
+            if (!string.IsNullOrEmpty(newName))
+                cloned.name = newName;
+            return cloned;
+        }
+
+        /// <summary>
         /// Safely assigns a TexZero lilCustomShader to a cloned material while preserving RenderQueue,
         /// RenderType tag, and Blend/ZWrite settings from the original lilToon material.
+        /// Automatically flattens Unity 2022+ Material Variants before switching shaders.
         /// </summary>
         public static void AssignShaderPreservingState(Material mat, Shader targetShader)
         {
             if (mat == null || targetShader == null) return;
+            FlattenMaterialVariantInPlace(mat);
             int prevQueue = mat.renderQueue;
             string prevRenderType = mat.GetTag("RenderType", false, string.Empty);
 

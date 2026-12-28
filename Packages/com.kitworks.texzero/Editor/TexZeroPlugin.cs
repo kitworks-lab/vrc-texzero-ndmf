@@ -176,9 +176,8 @@ namespace KitWorks.TexZero.Editor
                     TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(srcMat);
                     TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
 
-                    // Clone material non-destructively so source assets are NEVER modified
-                    var clonedMat = new Material(srcMat);
-                    clonedMat.name = srcMat.name + "_TexZero";
+                    // Clone material non-destructively (flattening Unity 2022+ Material Variants so shader swap succeeds!)
+                    Material clonedMat = TexZeroShaderResolver.CloneMaterialForConversion(srcMat, srcMat.name + "_TexZero");
 
                     TexZeroMaterialReportEntry entry = TexZeroMaterialConverter.ConvertClonedMaterial(
                         clonedMat,

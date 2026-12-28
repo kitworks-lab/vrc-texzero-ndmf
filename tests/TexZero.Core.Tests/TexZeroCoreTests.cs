@@ -2247,5 +2247,44 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Equal(TexZeroMobileExecutionAction.DownscaleTexturesOnly,
                 TexZeroGuardPolicy.ResolveMobileExecutionAction(TexZeroTargetPlatformKind.MobileIos, TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile));
         }
+
+        [Fact]
+        public void Phase13_BakedShaderGenerator_EmitsMain2ndMain3rdAndTexcoord3_OnlyWhenNeeded()
+        {
+            RgbaImage img = ProceduralTextureFactory.CreateAnimeCostumePattern(128);
+            BlockBC1Result bc1 = BlockBC1Encoder.Encode(img, targetResolution: 64);
+
+            var payloadWith2nd3rd = new BakedShaderPayload
+            {
+                CompositeKey = "p13m23test000001",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.BlockBC1,
+                MainBlockBc1 = bc1,
+                UseRepackedUv = true,
+                RepackedUvOnUv0 = false,
+                ActiveFeatures = BakedLilFeatureMask.Shadow | BakedLilFeatureMask.Main2nd | BakedLilFeatureMask.Main3rd
+            };
+            GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(payloadWith2nd3rd);
+            Assert.Contains("#define LIL_FEATURE_MAIN2ND", gen.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_MAIN3RD", gen.ShaderSource);
+            Assert.Contains("#define LIL_REQUIRE_APP_TEXCOORD3", gen.ShaderSource);
+            Assert.Contains("_UseMain2ndTex", gen.ShaderSource);
+            Assert.Contains("_UseMain3rdTex", gen.ShaderSource);
+
+            var payloadPlain = new BakedShaderPayload
+            {
+                CompositeKey = "p13m23test000002",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.BlockBC1,
+                MainBlockBc1 = bc1,
+                UseRepackedUv = true,
+                RepackedUvOnUv0 = true,
+                ActiveFeatures = BakedLilFeatureMask.Shadow
+            };
+            GeneratedBlobShaderInfo genPlain = TexZeroBakedShaderGenerator.Generate(payloadPlain);
+            Assert.DoesNotContain("#define LIL_FEATURE_MAIN2ND", genPlain.ShaderSource);
+            Assert.DoesNotContain("#define LIL_FEATURE_MAIN3RD", genPlain.ShaderSource);
+            Assert.DoesNotContain("#define LIL_REQUIRE_APP_TEXCOORD3", genPlain.ShaderSource);
+        }
     }
 }

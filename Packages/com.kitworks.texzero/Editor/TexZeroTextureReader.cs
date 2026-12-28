@@ -443,7 +443,26 @@ namespace KitWorks.TexZero.Editor
                 }
             }
 
+            EnableStreamingMipmapsOnTexture(downTex);
             return downTex;
+        }
+
+        private static void EnableStreamingMipmapsOnTexture(Texture2D tex)
+        {
+            if (tex == null) return;
+            try
+            {
+                using (var so = new SerializedObject(tex))
+                {
+                    SerializedProperty prop = so.FindProperty("m_StreamingMipmaps");
+                    if (prop != null && !prop.boolValue)
+                    {
+                        prop.boolValue = true;
+                        so.ApplyModifiedPropertiesWithoutUndo();
+                    }
+                }
+            }
+            catch { }
         }
 
         /// <summary>
@@ -536,6 +555,7 @@ namespace KitWorks.TexZero.Editor
                 }
             }
 
+            EnableStreamingMipmapsOnTexture(downTex);
             return downTex;
         }
 

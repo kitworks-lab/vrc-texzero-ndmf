@@ -149,11 +149,8 @@ namespace KitWorks.TexZero.Editor
                     TexZeroMaterialRule rule = opt.FindRuleForMaterial(srcMat);
                     TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
 
-                    var clonedMat = new Material(srcMat)
-                    {
-                        name = srcMat.name + "_TexZeroPreview",
-                        hideFlags = HideFlags.HideAndDontSave
-                    };
+                    Material clonedMat = TexZeroShaderResolver.CloneMaterialForConversion(srcMat, srcMat.name + "_TexZeroPreview");
+                    clonedMat.hideFlags = HideFlags.HideAndDontSave;
 
                     TexZeroMaterialReportEntry entry = TexZeroMaterialConverter.ConvertClonedMaterial(
                         clonedMat,

@@ -697,6 +697,11 @@ namespace KitWorks.TexZero.Editor
             if ((mat.HasProperty("_MainGradationStrength") && mat.GetFloat("_MainGradationStrength") > 1e-4f) || anim("_MainGradationStrength"))
                 f |= BakedLilFeatureMask.MainGradationMap;
 
+            if (IsFeatureActive(mat, "_UseMain2ndTex") || anim("_UseMain2ndTex") || anim("_Color2nd"))
+                f |= BakedLilFeatureMask.Main2nd;
+            if (IsFeatureActive(mat, "_UseMain3rdTex") || anim("_UseMain3rdTex") || anim("_Color3rd"))
+                f |= BakedLilFeatureMask.Main3rd;
+
             if (IsFeatureActive(mat, "_AlphaMaskMode") || isBaked("_AlphaMask") ||
                 anim("_AlphaMaskMode") || anim("_AlphaMaskValue") || anim("_AlphaMaskScale") ||
                 anim("_AlphaMask_ST") || anim("_AlphaMaskScaleOffset"))
