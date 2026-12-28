@@ -127,8 +127,14 @@ namespace KitWorks.TexZero
         [Range(0.02f, 0.50f)]
         [Tooltip("Minimum RGB color difference required to trigger CrispColorBoundary (protects smooth skin/cheeks below threshold).")]
         public float CrispEdgeThreshold = 0.12f;
-        [Tooltip("Phase 11: Target resolution when using zero-bake standalone Tex2DCrispEdge mode (KeepOriginal / Max512 / Max256).")]
+        [Tooltip("Phase 11/12: Target resolution when using zero-bake standalone Tex2DCrispEdge mode (KeepOriginal / Max1024 / Max512 / Max256).")]
         public TexZeroTex2DTargetResolution DefaultTex2DCrispTargetRes = TexZeroTex2DTargetResolution.Max512;
+
+        [Header("Phase 12: Part-Optimal Hybrid ZeroTex")]
+        [Tooltip("Optional manual override for the single focal Face/Eye material kept as zero-bake Tex2D CrispEdge in HybridFaceTex2D_ZeroRest mode. Leave null for automatic image-statistics + BlendShape selection.")]
+        public Material HybridFocalTex2DMaterial;
+        [Tooltip("Target texture resolution for the focal Face/Eye material in HybridFaceTex2D_ZeroRest mode (Max512 or Max1024 recommended).")]
+        public TexZeroTex2DTargetResolution HybridFocalTex2DResolution = TexZeroTex2DTargetResolution.Max512;
 
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
@@ -244,6 +250,13 @@ namespace KitWorks.TexZero
             if (rule != null && rule.OverrideTex2DTargetResolution)
                 return rule.Tex2DTargetResolution;
             return DefaultTex2DCrispTargetRes;
+        }
+
+        public TexZeroTex2DTargetResolution ResolveHybridFocalTex2DResolution(TexZeroMaterialRule rule)
+        {
+            if (rule != null && rule.OverrideTex2DTargetResolution)
+                return rule.Tex2DTargetResolution;
+            return HybridFocalTex2DResolution;
         }
 
         public TexZeroProceduralDetailMode ResolveProceduralDetail(

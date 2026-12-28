@@ -719,6 +719,8 @@ namespace KitWorks.TexZero.Editor
                 int alreadyCachedCount = 0;
                 var pendingList = new List<PendingBakedShader>(orderedMaterials.Count);
                 var queuedKeys = new HashSet<string>(StringComparer.Ordinal);
+                Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
+                    optimizer, orderedMaterials, materialUsers);
 
                 for (int i = 0; i < orderedMaterials.Count; i++)
                 {
@@ -726,7 +728,8 @@ namespace KitWorks.TexZero.Editor
                     TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(m);
                     TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(m);
                     List<(Renderer, int)> users = materialUsers[m];
-                    TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(m, optimizer, rule, users, guard);
+                    TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(
+                        m, optimizer, rule, users, guard, resolvedFocalFaceMat, m);
                     if (!plan.NeedsBakedBlobShader) continue;
 
                     if (optimizer.BakedShaderCache != null &&

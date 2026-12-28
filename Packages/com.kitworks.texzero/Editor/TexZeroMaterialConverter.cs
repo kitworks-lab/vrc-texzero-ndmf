@@ -107,6 +107,8 @@ namespace KitWorks.TexZero.Editor
         public bool RespectGuard;
         public string GuardNote;
         public string AutoReason;
+        public HybridClassificationResult HybridClassification;
+        public bool IsHybridFocalFace;
         public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
         public readonly List<TexZeroSecondarySlotPlan> BakedSecondarySlots = new List<TexZeroSecondarySlotPlan>();
         public string CompositeBakeHash;
@@ -241,15 +243,111 @@ namespace KitWorks.TexZero.Editor
         };
 
         /// <summary>
+        /// Phase 12 deterministic single-threaded focal Face/Eye material selector for HybridFaceTex2D_ZeroRest.
+        /// Uses image statistics (bimodal smooth-skin + compact dark eye/lash cluster) and BlendShape count as primary axes.
+        /// </summary>
+        public static Material ResolveAvatarFocalFaceMaterial(
+            TexZeroAvatarOptimizer optimizer,
+            IReadOnlyList<Material> orderedMaterials = null,
+            Dictionary<Material, List<(Renderer renderer, int submeshIndex)>> materialUsers = null)
+        {
+            if (optimizer == null) return null;
+            if (optimizer.HybridFocalTex2DMaterial != null)
+                return optimizer.HybridFocalTex2DMaterial;
+
+            List<Material> mats;
+            Dictionary<Material, List<(Renderer renderer, int submeshIndex)>> usersMap = materialUsers;
+
+            if (orderedMaterials != null && orderedMaterials.Count > 0)
+            {
+                mats = new List<Material>(orderedMaterials);
+            }
+            else
+            {
+                mats = new List<Material>();
+                usersMap = new Dictionary<Material, List<(Renderer renderer, int submeshIndex)>>();
+                Renderer[] renderers = optimizer.GetComponentsInChildren<Renderer>(true);
+                for (int r = 0; r < renderers.Length; r++)
+                {
+                    Renderer rend = renderers[r];
+                    if (rend == null) continue;
+                    Material[] shared = rend.sharedMaterials;
+                    if (shared == null) continue;
+                    for (int sm = 0; sm < shared.Length; sm++)
+                    {
+                        Material m = shared[sm];
+                        if (m == null || !TexZeroShaderResolver.IsLilToonCompatible(m.shader)) continue;
+                        if (!usersMap.TryGetValue(m, out var list))
+                        {
+                            list = new List<(Renderer, int)>();
+                            usersMap[m] = list;
+                            mats.Add(m);
+                        }
+                        list.Add((rend, sm));
+                    }
+                }
+            }
+
+            if (mats.Count == 0) return null;
+
+            var candidates = new List<HybridFocalCandidate>(mats.Count);
+            for (int i = 0; i < mats.Count; i++)
+            {
+                Material m = mats[i];
+                Texture2D mainTex = m != null && m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") as Texture2D : null;
+                RgbaImage analysisImg = mainTex != null ? TexZeroTextureReader.ReadRgbaImage(mainTex, 256) : null;
+                int maxBlendShapes = 0;
+                if (m != null && usersMap != null && usersMap.TryGetValue(m, out var uList))
+                {
+                    for (int u = 0; u < uList.Count; u++)
+                    {
+                        if (uList[u].renderer is SkinnedMeshRenderer smr && smr.sharedMesh != null)
+                        {
+                            if (smr.sharedMesh.blendShapeCount > maxBlendShapes)
+                                maxBlendShapes = smr.sharedMesh.blendShapeCount;
+                        }
+                    }
+                }
+                candidates.Add(new HybridFocalCandidate(
+                    m != null ? m.name : string.Empty,
+                    mainTex != null ? mainTex.name : string.Empty,
+                    analysisImg,
+                    maxBlendShapes));
+            }
+
+            int idx = HybridMaterialClassifier.SelectFocalFaceMaterialIndex(candidates);
+            return (idx >= 0 && idx < mats.Count) ? mats[idx] : null;
+        }
+
+        private static bool MatchesFocalMaterial(Material candidateIdentity, Material focalMat)
+        {
+            if (candidateIdentity == null || focalMat == null) return false;
+            if (candidateIdentity == focalMat) return true;
+
+            // Handle NDMF cloned materials ("<orig>_TexZero" / "<orig>_TexZeroPreview")
+            string cName = candidateIdentity.name ?? string.Empty;
+            string fName = focalMat.name ?? string.Empty;
+            if (cName == fName + "_TexZero" || cName == fName + "_TexZeroPreview")
+            {
+                Texture cTex = candidateIdentity.HasProperty("_MainTex") ? candidateIdentity.GetTexture("_MainTex") : null;
+                Texture fTex = focalMat.HasProperty("_MainTex") ? focalMat.GetTexture("_MainTex") : null;
+                if (cTex == fTex) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Builds the deterministic pre-bake / conversion plan for a material, incorporating
-        /// Auto mode analysis, Active-UV tight crop, Secondary slot policies, and FX Animator Guards.
+        /// Auto mode analysis, Phase 12 Hybrid classification, Active-UV tight crop, Secondary slot policies, and FX Animator Guards.
         /// </summary>
         public static TexZeroMaterialBakePlan BuildBakePlan(
             Material srcMat,
             TexZeroAvatarOptimizer optimizer,
             TexZeroMaterialRule rule,
             List<(Renderer renderer, int submeshIndex)> users,
-            TexZeroMaterialGuardInfo guard = null)
+            TexZeroMaterialGuardInfo guard = null,
+            Material resolvedFocalFaceMat = null,
+            Material sourceMaterialIdentity = null)
         {
             var plan = new TexZeroMaterialBakePlan
             {
@@ -317,6 +415,39 @@ namespace KitWorks.TexZero.Editor
                                 TexZeroTextureReader.InferMemoryFormat(mainTex), mainTex.mipmapCount > 1);
                             effectiveMain = dec.RecommendedMode;
                             plan.AutoReason = "Auto -> " + effectiveMain + " (" + dec.Reason + ")";
+                        }
+                    }
+                    else if (effectiveMain == TexZeroMode.AutoHybridZeroTex)
+                    {
+                        plan.HybridClassification = HybridMaterialClassifier.ClassifyZeroTex(analysisImg);
+                        effectiveMain = plan.HybridClassification.RecommendedZeroTexMode;
+                        plan.AutoReason = "AutoHybridZeroTex -> " + effectiveMain + " [" + plan.HybridClassification.BuildSummary() + "]";
+                    }
+                    else if (effectiveMain == TexZeroMode.HybridFaceTex2D_ZeroRest)
+                    {
+                        plan.HybridClassification = HybridMaterialClassifier.ClassifyZeroTex(analysisImg);
+                        Material focalMat = resolvedFocalFaceMat != null
+                            ? resolvedFocalFaceMat
+                            : ResolveAvatarFocalFaceMaterial(optimizer);
+                        Material identityMat = sourceMaterialIdentity != null ? sourceMaterialIdentity : srcMat;
+                        if (MatchesFocalMaterial(identityMat, focalMat))
+                        {
+                            plan.IsHybridFocalFace = true;
+                            effectiveMain = TexZeroMode.Tex2DCrispEdge;
+                            plan.Tex2DTargetResolution = optimizer.ResolveHybridFocalTex2DResolution(rule);
+                            if (rule == null || !rule.OverrideCrispColorBoundary)
+                            {
+                                plan.EnableCrispColorBoundary = true;
+                                plan.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+                                if (plan.CrispEdgeStrength <= 0.001f)
+                                    plan.CrispEdgeStrength = optimizer.CrispEdgeStrength > 0.001f ? optimizer.CrispEdgeStrength : 0.85f;
+                            }
+                            plan.AutoReason = $"HybridFocalFace -> Tex2DCrispEdge({plan.Tex2DTargetResolution}) [{plan.HybridClassification.BuildSummary()}]";
+                        }
+                        else
+                        {
+                            effectiveMain = plan.HybridClassification.RecommendedZeroTexMode;
+                            plan.AutoReason = $"HybridZeroRest -> {effectiveMain} [{plan.HybridClassification.BuildSummary()}]";
                         }
                     }
                 }
@@ -595,7 +726,9 @@ namespace KitWorks.TexZero.Editor
             Dictionary<Mesh, Mesh> meshReplacements,
             Action<UnityEngine.Object, UnityEngine.Object> onAssetReplaced,
             TexZeroMaterialGuardInfo guard = null,
-            bool isPreviewMode = false)
+            bool isPreviewMode = false,
+            Material resolvedFocalFaceMat = null,
+            Material sourceMaterialIdentity = null)
         {
             var entry = new TexZeroMaterialReportEntry
             {
@@ -605,7 +738,8 @@ namespace KitWorks.TexZero.Editor
                 OriginalTextureBytes = MeasureMaterialTextureBytes(clonedMat)
             };
 
-            TexZeroMaterialBakePlan plan = BuildBakePlan(clonedMat, optimizer, rule, users, guard);
+            TexZeroMaterialBakePlan plan = BuildBakePlan(
+                clonedMat, optimizer, rule, users, guard, resolvedFocalFaceMat, sourceMaterialIdentity);
             entry.RequestedMode = plan.RequestedMainMode;
             entry.UsedActiveUvCrop = plan.MainUvCrop.IsCropped;
 
@@ -723,6 +857,7 @@ namespace KitWorks.TexZero.Editor
                         fb == TexZeroMode.AdaptiveVqBc1_1024 || fb == TexZeroMode.AdaptiveDct_1024 ||
                         fb == TexZeroMode.YCoCgResidual1024 || fb == TexZeroMode.EdgeSplitSmoothBaked ||
                         fb == TexZeroMode.TiledGaussian2DBaked || fb == TexZeroMode.DiffusionCurvesBaked ||
+                        fb == TexZeroMode.AutoHybridZeroTex || fb == TexZeroMode.HybridFaceTex2D_ZeroRest ||
                         fb == TexZeroMode.Auto)
                     {
                         fb = TexZeroMode.Parametric2DGS;
@@ -836,7 +971,8 @@ namespace KitWorks.TexZero.Editor
                 {
                     var sw = System.Diagnostics.Stopwatch.StartNew();
                     int targetDim = plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max256 ? 256
-                                  : (plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max512 ? 512 : 0);
+                                  : (plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max512 ? 512
+                                  : (plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max1024 ? 1024 : 0));
 
                     Texture2D finalTex = mainTex;
                     if (targetDim > 0 && (mainTex.width > targetDim || mainTex.height > targetDim))

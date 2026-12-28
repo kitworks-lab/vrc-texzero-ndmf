@@ -12,6 +12,8 @@ namespace KitWorks.TexZero.Editor
         private static readonly TexZeroMode[] AllModeValues =
         {
             TexZeroMode.Auto,
+            TexZeroMode.AutoHybridZeroTex,
+            TexZeroMode.HybridFaceTex2D_ZeroRest,
             TexZeroMode.KeepTexture,
             TexZeroMode.Tex2DCrispEdge,
             TexZeroMode.SolidColor,
@@ -35,6 +37,8 @@ namespace KitWorks.TexZero.Editor
         private static readonly string[] AllModeLabels =
         {
             "Auto (自動最適)",
+            "AutoHybridZeroTex [0.00MB・肌=YCoCgRes / 高周波=AVQ 自動選択]",
+            "HybridFaceTex2D_ZeroRest [顔のみTex2D CrispEdge + 他0MB ZeroTex]",
             "KeepTexture (元テクスチャ維持)",
             "Tex2D + CrispEdge [事前ベイクなし・通常Tex2Dクッキリ化]",
             "SolidColor [事前ベイクなし・0KB]",
@@ -91,9 +95,11 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 11 — 通常Tex2D単体CrispEdge(v1/v2) + 全方式UltraFastQuad高速化 + 0 MB VRAM", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 12 — 高速FXC(品質ゼロ劣化) + 部位別最適ハイブリッド + Tex2D CrispEdge v2", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
+            EditorGUILayout.Space(4);
+            DrawPhase12HybridBar(optimizer);
             EditorGUILayout.Space(4);
             DrawPhase9HighResBar(optimizer);
             EditorGUILayout.Space(4);
@@ -137,12 +143,17 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailFastApprox)), new GUIContent("④ Parabolic Wave Fast Approx (0 sin/cos)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableCrispColorBoundary)), new GUIContent("⑥ CrispColorBoundary (色境界クッキリ・0追加フェッチ)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispBoundaryVersion)), new GUIContent("  Crisp Algorithm (v1 AxisDiag / v2 DualDiag+Lineart)"));
-            if (optimizer.EnableCrispColorBoundary || optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge)
+            if (optimizer.EnableCrispColorBoundary || optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge || optimizer.DefaultMainTexMode == TexZeroMode.HybridFaceTex2D_ZeroRest)
             {
                 EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeStrength)), new GUIContent("  Crisp Boundary Strength (0.0 - 1.0)"));
                 EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeThreshold)), new GUIContent("  Crisp Color-Diff Threshold (肌保護: 0.02 - 0.50)"));
             }
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultTex2DCrispTargetRes)), new GUIContent("Tex2D CrispEdge Target Res (Keep / 512 / 256)"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultTex2DCrispTargetRes)), new GUIContent("Tex2D CrispEdge Target Res (Keep / 1024 / 512 / 256)"));
+
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField("Phase 12: 部位別最適ハイブリッド自動選択 (画像統計量ベース + 手動上書き可)", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DMaterial)), new GUIContent("Focal Face Material (空=自動判定)"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DResolution)), new GUIContent("Focal Face Target Res (512 / 1024)"));
             EditorGUILayout.Space(2);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableImportanceUvRepack)), new GUIContent("Importance UV Repack (0 GPU Cost)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.UvRepackChannelMode)), new GUIContent("UV Repack Channel (Auto UV0 / UV3)"));
@@ -256,6 +267,46 @@ namespace KitWorks.TexZero.Editor
                 SceneView.RepaintAll();
             }
             EditorGUILayout.EndHorizontal();
+        }
+
+        private void DrawPhase12HybridBar(TexZeroAvatarOptimizer optimizer)
+        {
+            EditorGUILayout.BeginVertical("box");
+            EditorGUILayout.LabelField("Phase 12 部位別最適ハイブリッド & Tex2D 強化プリセット", EditorStyles.miniBoldLabel);
+            EditorGUILayout.BeginHorizontal();
+            if (DrawPresetButton("AutoHybrid ZeroTex (0.00 MB)", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridZeroTex))
+                ApplyPhase12HybridPreset(optimizer, TexZeroMode.AutoHybridZeroTex, TexZeroTex2DTargetResolution.Max512);
+            if (DrawPresetButton("Hybrid Face 512 + ZeroRest", optimizer.DefaultMainTexMode == TexZeroMode.HybridFaceTex2D_ZeroRest && optimizer.HybridFocalTex2DResolution == TexZeroTex2DTargetResolution.Max512))
+                ApplyPhase12HybridPreset(optimizer, TexZeroMode.HybridFaceTex2D_ZeroRest, TexZeroTex2DTargetResolution.Max512);
+            if (DrawPresetButton("Hybrid Face 1024 + ZeroRest", optimizer.DefaultMainTexMode == TexZeroMode.HybridFaceTex2D_ZeroRest && optimizer.HybridFocalTex2DResolution == TexZeroTex2DTargetResolution.Max1024))
+                ApplyPhase12HybridPreset(optimizer, TexZeroMode.HybridFaceTex2D_ZeroRest, TexZeroTex2DTargetResolution.Max1024);
+            EditorGUILayout.EndHorizontal();
+            EditorGUILayout.EndVertical();
+        }
+
+        private void ApplyPhase12HybridPreset(TexZeroAvatarOptimizer optimizer, TexZeroMode hybridMode, TexZeroTex2DTargetResolution focalRes)
+        {
+            Undo.RecordObject(optimizer, "Apply Phase 12 Hybrid Preset");
+            optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optimizer.DefaultMainTexMode = hybridMode;
+            optimizer.HybridFocalTex2DResolution = focalRes;
+            optimizer.GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
+            optimizer.EnableCrispColorBoundary = true;
+            optimizer.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+            optimizer.CrispEdgeStrength = 0.85f;
+            optimizer.CrispEdgeThreshold = 0.12f;
+            optimizer.ProceduralDetailFastApprox = true;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                TexZeroMaterialRule rule = optimizer.GetOrCreateRule(_rows[i].Material);
+                rule.MainTexMode = hybridMode;
+                rule.OverrideGpuPerfTier = false;
+                rule.OverrideCrispColorBoundary = false;
+                rule.OverrideTex2DTargetResolution = false;
+            }
+            EditorUtility.SetDirty(optimizer);
+            ScanAvatar(optimizer);
+            SceneView.RepaintAll();
         }
 
         private void DrawPhase9HighResBar(TexZeroAvatarOptimizer optimizer)
@@ -607,6 +658,19 @@ namespace KitWorks.TexZero.Editor
                 EditorGUILayout.LabelField(
                     $"  {texDesc}  |  削減目安: -{estSavedMb:F2} MB  |  Blob: ~{estBlobKb:F1} KB  |  {tag}",
                     EditorStyles.miniLabel);
+
+                // Display Phase 12 Hybrid auto-classification stats & focal face badge right in the material row!
+                if (plan != null && plan.HybridClassification != null)
+                {
+                    string focalBadge = plan.IsHybridFocalFace
+                        ? $"[Focal Face -> Tex2D CrispEdge {plan.Tex2DTargetResolution}] "
+                        : (currentMode == TexZeroMode.AutoHybridZeroTex || currentMode == TexZeroMode.HybridFaceTex2D_ZeroRest
+                            ? $"[Auto -> {effectiveMode}] "
+                            : string.Empty);
+                    EditorGUILayout.LabelField(
+                        $"  Hybrid Stats: {focalBadge}{plan.HybridClassification.BuildSummary()}",
+                        EditorStyles.miniBoldLabel);
+                }
 
                 // Display Adaptive 1024px tile distribution and UV Repack density multiplier right in the material row!
                 if (cacheEntry != null && !string.IsNullOrEmpty(cacheEntry.TileStatsSummary))
@@ -1125,13 +1189,17 @@ namespace KitWorks.TexZero.Editor
                 }
             }
 
+            Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
+                optimizer, ordered, materialUsers);
+
             for (int i = 0; i < ordered.Count; i++)
             {
                 Material m = ordered[i];
                 Texture2D mainTex = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") as Texture2D : null;
                 TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(m);
                 TexZeroMaterialGuardInfo guard = _lastGuardScan.GetGuardForMaterial(m);
-                TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(m, optimizer, rule, materialUsers[m], guard);
+                TexZeroMaterialBakePlan plan = TexZeroMaterialConverter.BuildBakePlan(
+                    m, optimizer, rule, materialUsers[m], guard, resolvedFocalFaceMat, m);
 
                 _rows.Add(new MaterialScanRow
                 {

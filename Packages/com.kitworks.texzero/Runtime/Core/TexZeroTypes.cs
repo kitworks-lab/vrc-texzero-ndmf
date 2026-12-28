@@ -24,7 +24,9 @@ namespace KitWorks.TexZero.Core
         TiledGaussian2DBaked = 15,
         DiffusionCurvesFixed = 16,
         DiffusionCurvesBaked = 17,
-        Tex2DCrispEdge = 18
+        Tex2DCrispEdge = 18,
+        AutoHybridZeroTex = 19,
+        HybridFaceTex2D_ZeroRest = 20
     }
 
     /// <summary>
@@ -43,7 +45,8 @@ namespace KitWorks.TexZero.Core
     {
         KeepOriginal = 0,
         Max512 = 1,
-        Max256 = 2
+        Max256 = 2,
+        Max1024 = 3
     }
 
     public enum TexZeroUvRepackChannelMode

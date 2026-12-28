@@ -118,6 +118,8 @@ namespace KitWorks.TexZero.Editor
             var node = new TexZeroPreviewNode();
             var materialClones = new Dictionary<Material, Material>();
             var meshReplacements = new Dictionary<Mesh, Mesh>();
+            Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
+                opt, orderedMaterials, materialUsers);
 
             for (int i = 0; i < orderedMaterials.Count; i++)
             {
@@ -151,7 +153,9 @@ namespace KitWorks.TexZero.Editor
                         }
                     },
                     guard,
-                    isPreviewMode: true);
+                    isPreviewMode: true,
+                    resolvedFocalFaceMat: resolvedFocalFaceMat,
+                    sourceMaterialIdentity: srcMat);
 
                 bool changed = entry.AppliedMode != TexZeroMode.KeepTexture
                             || entry.FoldedSecondarySlots > 0
@@ -255,6 +259,8 @@ namespace KitWorks.TexZero.Editor
               .Append(Mathf.RoundToInt(opt.CrispEdgeStrength * 100f)).Append('|')
               .Append(Mathf.RoundToInt(opt.CrispEdgeThreshold * 100f)).Append('|')
               .Append((int)opt.DefaultTex2DCrispTargetRes).Append('|')
+              .Append(opt.HybridFocalTex2DMaterial != null ? opt.HybridFocalTex2DMaterial.GetInstanceID() : 0).Append('|')
+              .Append((int)opt.HybridFocalTex2DResolution).Append('|')
               .Append((int)opt.DefaultSecondaryMaskPolicy).Append('|')
               .Append((int)opt.DefaultEmissionPolicy).Append('|')
               .Append((int)opt.DefaultNormalPolicy).Append('|')

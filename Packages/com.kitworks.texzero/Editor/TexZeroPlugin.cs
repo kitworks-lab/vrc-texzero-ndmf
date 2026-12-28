@@ -75,6 +75,8 @@ namespace KitWorks.TexZero.Editor
 
             var materialClones = new Dictionary<Material, Material>();
             var meshReplacements = new Dictionary<Mesh, Mesh>();
+            Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
+                optimizer, orderedMaterials, materialUsers);
 
             Action<UnityEngine.Object, UnityEngine.Object> onReplaced = (oldObj, newObj) =>
             {
@@ -106,7 +108,9 @@ namespace KitWorks.TexZero.Editor
                     meshReplacements,
                     onReplaced,
                     guard,
-                    isPreviewMode: false);
+                    isPreviewMode: false,
+                    resolvedFocalFaceMat: resolvedFocalFaceMat,
+                    sourceMaterialIdentity: srcMat);
 
                 report.Entries.Add(entry);
                 report.TotalOriginalBytes += entry.OriginalTextureBytes;

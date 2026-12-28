@@ -2048,5 +2048,81 @@ namespace KitWorks.TexZero.Core.Tests
             _output.WriteLine($"[P12 YCoCgRes A/B] Mean PSNR Delta across 5x 1024px patterns: {avgDelta:+0.00;-0.00} dB");
             Assert.True(avgDelta >= 0.0, $"Adaptive high-contrast precision must not regress average PSNR, got {avgDelta:+0.00;-0.00} dB");
         }
+
+        [Fact]
+        public void Phase12_HybridMaterialClassifier_ClassifiesSmoothVsHighFreq_AndFocalFace_Deterministically()
+        {
+            RgbaImage grad = ProceduralTextureFactory.CreateSmoothGradient(256);
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(256);
+            RgbaImage plaid = ProceduralTextureFactory.CreatePlaidPattern(256);
+            RgbaImage hair = ProceduralTextureFactory.CreateHairStrandsPattern(256);
+            RgbaImage logo = ProceduralTextureFactory.CreateSharpLogoAndStripes(256);
+
+            // Synthetic smooth skin-like face texture (large peach skin gradient + localized dark eye cluster)
+            var synthFace = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+            {
+                for (int x = 0; x < 256; x++)
+                {
+                    float u = x / 255f, v = y / 255f;
+                    float r = 0.94f - 0.08f * v + 0.03f * (float)Math.Sin(u * 3.14f);
+                    float g = 0.80f - 0.09f * v;
+                    float b = 0.72f - 0.08f * v;
+                    // Localized dark eyelash / iris detail inside [0.35..0.65, 0.55..0.70]
+                    if (u > 0.36f && u < 0.46f && v > 0.56f && v < 0.66f)
+                    {
+                        float dx = (u - 0.41f) / 0.045f, dy = (v - 0.61f) / 0.045f;
+                        float d2 = dx * dx + dy * dy;
+                        if (d2 < 0.85f) { r = 0.14f; g = 0.22f; b = 0.48f; }
+                        if (d2 > 0.70f && d2 < 1.05f && dy > 0.1f) { r = 0.06f; g = 0.04f; b = 0.05f; }
+                    }
+                    synthFace.SetPixel(x, y, new Float4(r, g, b, 1f));
+                }
+            }
+
+            // Image-statistics-only classification (ZERO reliance on texture names!)
+            HybridClassificationResult cGrad = HybridMaterialClassifier.ClassifyZeroTex(grad);
+            HybridClassificationResult cGrad2 = HybridMaterialClassifier.ClassifyZeroTex(grad);
+            HybridClassificationResult cFace = HybridMaterialClassifier.ClassifyZeroTex(synthFace);
+            HybridClassificationResult cAnime = HybridMaterialClassifier.ClassifyZeroTex(anime);
+            HybridClassificationResult cPlaid = HybridMaterialClassifier.ClassifyZeroTex(plaid);
+            HybridClassificationResult cHair = HybridMaterialClassifier.ClassifyZeroTex(hair);
+            HybridClassificationResult cLogo = HybridMaterialClassifier.ClassifyZeroTex(logo);
+
+            // Determinism check
+            Assert.Equal(cGrad.RecommendedZeroTexMode, cGrad2.RecommendedZeroTexMode);
+            Assert.Equal(cGrad.SmoothnessScore, cGrad2.SmoothnessScore);
+            Assert.Equal(cGrad.HighFreqScore, cGrad2.HighFreqScore);
+
+            // Smooth gradients / skin / face -> YCoCgResidual1024; high-freq plaid / hair / logo -> AdaptiveVqBc1_1024
+            Assert.Equal(TexZeroMode.YCoCgResidual1024, cGrad.RecommendedZeroTexMode);
+            Assert.Equal(TexZeroMode.YCoCgResidual1024, cFace.RecommendedZeroTexMode);
+            Assert.Equal(TexZeroMode.AdaptiveVqBc1_1024, cPlaid.RecommendedZeroTexMode);
+            Assert.Equal(TexZeroMode.AdaptiveVqBc1_1024, cHair.RecommendedZeroTexMode);
+            Assert.Equal(TexZeroMode.AdaptiveVqBc1_1024, cLogo.RecommendedZeroTexMode);
+
+            // Focal face selection among 4 anonymous materials (no filename hints!) must pick synthFace over grad/plaid/hair
+            var candidates = new[]
+            {
+                new HybridFocalCandidate("Mat_A", "", grad, 0),
+                new HybridFocalCandidate("Mat_B", "", synthFace, 120),
+                new HybridFocalCandidate("Mat_C", "", hair, 0),
+                new HybridFocalCandidate("Mat_D", "", plaid, 0)
+            };
+            int focalIdx = HybridMaterialClassifier.SelectFocalFaceMaterialIndex(candidates);
+            Assert.Equal(1, focalIdx);
+
+            // Even with ZERO BlendShapes and anonymous names, bimodal skin+eye cluster still identifies synthFace!
+            var anonCandidates = new[]
+            {
+                new HybridFocalCandidate("M0", "", grad, 0),
+                new HybridFocalCandidate("M1", "", synthFace, 0),
+                new HybridFocalCandidate("M2", "", hair, 0),
+                new HybridFocalCandidate("M3", "", plaid, 0)
+            };
+            Assert.Equal(1, HybridMaterialClassifier.SelectFocalFaceMaterialIndex(anonCandidates));
+
+            _output.WriteLine($"[P12 Hybrid] Grad={cGrad.BuildSummary()} | Face={cFace.BuildSummary()} | Anime={cAnime.BuildSummary()} | Plaid={cPlaid.BuildSummary()} | Hair={cHair.BuildSummary()} | Logo={cLogo.BuildSummary()}");
+        }
     }
 }
