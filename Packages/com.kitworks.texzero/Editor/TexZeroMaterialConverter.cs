@@ -638,7 +638,7 @@ namespace KitWorks.TexZero.Editor
             {
                 bool canOverwriteUv0 =
                     optimizer.UvRepackChannelMode == TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures &&
-                    CanSafelyOverwriteUv0(srcMat, plan, thresholds.SolidMaxAbsError);
+                    CanSafelyOverwriteUv0(srcMat, plan, users, thresholds.SolidMaxAbsError);
                 if (canOverwriteUv0)
                 {
                     plan.UseUv0Overwrite = true;
@@ -1739,7 +1739,11 @@ namespace KitWorks.TexZero.Editor
             return mat.GetFloat(toggleProp) > 0.5f;
         }
 
-        private static bool CanSafelyOverwriteUv0(Material mat, TexZeroMaterialBakePlan plan, float constantTol)
+        private static bool CanSafelyOverwriteUv0(
+            Material mat,
+            TexZeroMaterialBakePlan plan,
+            List<(Renderer renderer, int submeshIndex)> users,
+            float constantTol)
         {
             if (mat == null || plan == null || !plan.UseRepackedUv || plan.RepackLayout == null || plan.RepackLayout.WasSkipped)
                 return false;
@@ -1747,6 +1751,17 @@ namespace KitWorks.TexZero.Editor
                 return false;
             if (plan.RepackSourceMeshes == null || plan.RepackSourceMeshes.Count == 0 || plan.RepackSubmeshInputs == null)
                 return false;
+
+            // Phase 13 AAO compatibility: if any referencing Renderer has AAO RemoveMeshByMask or RemoveMeshByUVTile,
+            // keep UV0 100% untouched (use UV3 fallback) so AAO reads the original UV layout after TexZero runs!
+            if (users != null)
+            {
+                for (int u = 0; u < users.Count; u++)
+                {
+                    if (TexZeroPlugin.HasAaoUvDependentComponent(users[u].renderer))
+                        return false;
+                }
+            }
 
             // 1. Verify every baked secondary slot has identity ST & UV0 so resampling into repacked UV0 space is 100% exact
             var bakedSet = new HashSet<string>(StringComparer.Ordinal);

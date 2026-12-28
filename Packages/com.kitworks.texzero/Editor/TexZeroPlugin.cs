@@ -14,14 +14,42 @@ namespace KitWorks.TexZero.Editor
         public override string DisplayName => "TexZero NDMF";
         public override Color? ThemeColor => new Color(0.18f, 0.62f, 0.86f, 1f);
 
+        public const string ModularAvatarPluginName = "nadena.dev.modular-avatar";
+        public const string AvatarOptimizerPluginName = "com.anatawa12.avatar-optimizer";
+
         public static TexZeroBuildReport LastBuildReport { get; private set; }
 
         protected override void Configure()
         {
             InPhase(BuildPhase.Optimizing)
-                .BeforePlugin("com.anatawa12.avatar-optimizer")
+                .AfterPlugin(ModularAvatarPluginName)
+                .BeforePlugin(AvatarOptimizerPluginName)
                 .Run("TexZero Texture-to-Shader Optimization", Execute)
                 .PreviewingWith(new TexZeroPreviewFilter());
+        }
+
+        /// <summary>
+        /// Checks via safe reflection whether a Renderer has an AAO (Avatar Optimizer) component
+        /// that reads original UV0 coordinates in BuildPhase.Optimizing after TexZero runs
+        /// (RemoveMeshByMask / RemoveMeshByUVTile). When true, TexZero preserves UV0 untouched and
+        /// places repacked UVs into UV3 so AAO deletes the exact intended polygons.
+        /// </summary>
+        public static bool HasAaoUvDependentComponent(Renderer renderer)
+        {
+            if (renderer == null) return false;
+            Component[] comps = renderer.GetComponents<Component>();
+            for (int i = 0; i < comps.Length; i++)
+            {
+                Component c = comps[i];
+                if (c == null) continue;
+                string fullName = c.GetType().FullName ?? string.Empty;
+                if (fullName == "Anatawa12.AvatarOptimizer.RemoveMeshByMask" ||
+                    fullName == "Anatawa12.AvatarOptimizer.RemoveMeshByUVTile")
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static void Execute(BuildContext context)
