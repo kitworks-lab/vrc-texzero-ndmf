@@ -67,6 +67,9 @@ namespace KitWorks.TexZero
         public bool OverrideDataTexBudget = false;
         public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
 
+        // Phase 15: Optional per-material override to force conversion even when unsupported special lilToon features are active
+        public bool IgnoreUnsupportedFeatureGuard = false;
+
         public List<TexZeroSlotRule> ExtraSlotOverrides = new List<TexZeroSlotRule>();
     }
 
@@ -159,6 +162,8 @@ namespace KitWorks.TexZero
         [Header("Protection & High-Fidelity Options")]
         [Tooltip("Protect FX/Gesture/Action Animator material swaps, UV animations, and animated properties.")]
         public bool RespectAnimatorGuards = true;
+        [Tooltip("Phase 15: Automatically skip materials with active unsupported special lilToon features (AudioLink, Dissolve, Glitter, Parallax, Anisotropy, EmissionGradation, ShadowLUT, Dither, DistanceFade, IDMask, UDIMDiscard, MatCapCustomNormal) to prevent gimmick breakage.")]
+        public bool ProtectUnsupportedLilToonFeatures = true;
         [Tooltip("In PracticalAuto / HighCompression profiles, automatically keep _MainTex on delicate face/eye materials.")]
         public bool ProtectDelicatePartsInAuto = true;
         public string[] DelicatePartKeywords = { "face", "eye", "iris", "lash", "brow", "mouth", "cheek", "option" };

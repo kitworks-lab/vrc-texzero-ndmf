@@ -123,6 +123,9 @@ namespace KitWorks.TexZero.Editor
         public TexZeroMaterialGuardInfo Guard;
         public bool RespectGuard;
         public string GuardNote;
+        public TexZeroLilToonFeatureSnapshot FeatureSnapshot;
+        public TexZeroFeatureCompatibilityResult FeatureCompatibility;
+        public bool UnsupportedFeatureBlocked;
         public string AutoReason;
         public HybridClassificationResult HybridClassification;
         public bool IsHybridFocalFace;
@@ -461,6 +464,24 @@ namespace KitWorks.TexZero.Editor
                 RespectGuard = optimizer.RespectAnimatorGuards && (rule == null || !rule.IgnoreAnimatorGuard),
                 MainUvCrop = UvCropRect.Full
             };
+
+            plan.Guard = guard;
+            plan.RespectGuard = optimizer.RespectAnimatorGuards && (rule == null || !rule.IgnoreAnimatorGuard);
+            plan.FeatureSnapshot = TexZeroShaderResolver.BuildFeatureSnapshot(srcMat, plan.RespectGuard ? guard : null);
+            plan.FeatureCompatibility = TexZeroLilToonPolicy.EvaluateFeatureCompatibility(plan.FeatureSnapshot);
+            bool respectFeatureGuard = optimizer.ProtectUnsupportedLilToonFeatures && (rule == null || !rule.IgnoreUnsupportedFeatureGuard);
+            if (respectFeatureGuard && !plan.FeatureCompatibility.IsFullySupported)
+            {
+                plan.UnsupportedFeatureBlocked = true;
+                plan.RequestedMainMode = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
+                plan.EffectiveMainMode = TexZeroMode.KeepTexture;
+                plan.BakedMainKind = BakedMainEncodingKind.KeepTexture;
+                plan.UsesDataTexture = false;
+                plan.UseRepackedUv = false;
+                plan.GuardNote = plan.FeatureCompatibility.SkipCode;
+                plan.AutoReason = plan.FeatureCompatibility.Reason;
+                return plan;
+            }
 
             optimizer.ResolveSecondaryPoliciesForMaterial(rule, out plan.MaskPolicy, out plan.EmissionPolicy, out plan.NormalPolicy);
             TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(optimizer.QualityPreset);
@@ -842,6 +863,12 @@ namespace KitWorks.TexZero.Editor
                 if (hasTex("_MatCapTex")) f |= BakedLilFeatureMask.MatCapTex;
                 if (hasTex("_MatCapBlendMask") || isBaked("_MatCapBlendMask")) f |= BakedLilFeatureMask.MatCapBlendMask;
             }
+            if (IsFeatureActive(mat, "_UseMatCap2nd") || anim("_UseMatCap2nd") || anim("_MatCap2ndBlend"))
+            {
+                f |= BakedLilFeatureMask.MatCap2nd;
+                if (hasTex("_MatCap2ndTex")) f |= BakedLilFeatureMask.MatCap2ndTex;
+                if (hasTex("_MatCap2ndBlendMask")) f |= BakedLilFeatureMask.MatCap2ndBlendMask;
+            }
 
             if (IsFeatureActive(mat, "_UseRim") || anim("_UseRim") || anim("_RimColor"))
             {
@@ -857,6 +884,24 @@ namespace KitWorks.TexZero.Editor
                 f |= BakedLilFeatureMask.Emission1st;
                 if (hasTex("_EmissionMap") || isBaked("_EmissionMap")) f |= BakedLilFeatureMask.EmissionMap;
                 if (hasTex("_EmissionBlendMask") || isBaked("_EmissionBlendMask")) f |= BakedLilFeatureMask.EmissionBlendMask;
+                if ((mat.HasProperty("_EmissionMap_ScrollRotate") && mat.GetVector("_EmissionMap_ScrollRotate").sqrMagnitude > 1e-6f) || anim("_EmissionMap_ScrollRotate"))
+                    f |= BakedLilFeatureMask.AnimateEmissionUv;
+                if ((mat.HasProperty("_EmissionBlendMask_ScrollRotate") && mat.GetVector("_EmissionBlendMask_ScrollRotate").sqrMagnitude > 1e-6f) || anim("_EmissionBlendMask_ScrollRotate"))
+                    f |= BakedLilFeatureMask.AnimateEmissionMaskUv;
+            }
+
+            bool willStripEmission2nd = plan.EmissionPolicy == TexZeroEmissionPolicy.Strip &&
+                TexZeroGuardPolicy.CanStripOrFoldEmission(g, plan.RespectGuard, "_Emission2ndMap", "_UseEmission2nd", "_Emission2ndColor", isSecondaryEmission: true);
+            if (!willStripEmission2nd && (IsFeatureActive(mat, "_UseEmission2nd") || anim("_UseEmission2nd") ||
+                anim("_Emission2ndColor") || anim("_Emission2ndBlend")))
+            {
+                f |= BakedLilFeatureMask.Emission2nd;
+                if (hasTex("_Emission2ndMap")) f |= BakedLilFeatureMask.Emission2ndMap;
+                if (hasTex("_Emission2ndBlendMask")) f |= BakedLilFeatureMask.Emission2ndBlendMask;
+                if ((mat.HasProperty("_Emission2ndMap_ScrollRotate") && mat.GetVector("_Emission2ndMap_ScrollRotate").sqrMagnitude > 1e-6f) || anim("_Emission2ndMap_ScrollRotate"))
+                    f |= BakedLilFeatureMask.AnimateEmissionUv;
+                if ((mat.HasProperty("_Emission2ndBlendMask_ScrollRotate") && mat.GetVector("_Emission2ndBlendMask_ScrollRotate").sqrMagnitude > 1e-6f) || anim("_Emission2ndBlendMask_ScrollRotate"))
+                    f |= BakedLilFeatureMask.AnimateEmissionMaskUv;
             }
 
             bool willStripBump = plan.NormalPolicy == TexZeroNormalPolicy.StripToFlat &&
@@ -865,6 +910,14 @@ namespace KitWorks.TexZero.Editor
             if (!willStripBump && (IsFeatureActive(mat, "_UseBumpMap") || anim("_UseBumpMap") || anim("_BumpScale")) && (hasTex("_BumpMap") || isBaked("_BumpMap")))
             {
                 f |= BakedLilFeatureMask.Normal1st | BakedLilFeatureMask.BumpMap;
+            }
+            bool willStripBump2nd = plan.NormalPolicy == TexZeroNormalPolicy.StripToFlat &&
+                TexZeroGuardPolicy.CanStripFeatureToggle(g, plan.RespectGuard, "_UseBump2ndMap", "_Bump2ndScale") &&
+                TexZeroGuardPolicy.CanBakeSecondarySlot(g, plan.RespectGuard, "_Bump2ndMap");
+            if (!willStripBump2nd && (IsFeatureActive(mat, "_UseBump2ndMap") || anim("_UseBump2ndMap") || anim("_Bump2ndScale")) && hasTex("_Bump2ndMap"))
+            {
+                f |= BakedLilFeatureMask.Normal2nd | BakedLilFeatureMask.Bump2ndMap;
+                if (hasTex("_Bump2ndScaleMask")) f |= BakedLilFeatureMask.Bump2ndScaleMask;
             }
             if (plan.MicroNormalStrength > 0.001f || plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
             {
@@ -877,6 +930,8 @@ namespace KitWorks.TexZero.Editor
             if (hasOutline)
             {
                 if (hasTex("_OutlineTex") || plan.OutlineSharesMain) f |= BakedLilFeatureMask.OutlineTex;
+                if ((mat.HasProperty("_OutlineTex_ScrollRotate") && mat.GetVector("_OutlineTex_ScrollRotate").sqrMagnitude > 1e-6f) || anim("_OutlineTex_ScrollRotate"))
+                    f |= BakedLilFeatureMask.AnimateOutlineUv;
                 if (mat.HasProperty("_OutlineTexHSVG"))
                 {
                     Vector4 hsvg = mat.GetVector("_OutlineTexHSVG");
@@ -924,6 +979,17 @@ namespace KitWorks.TexZero.Editor
             {
                 entry.GuardTriggered = true;
                 entry.GuardSummary = plan.Guard.BuildSummaryLabel();
+            }
+
+            if (plan.UnsupportedFeatureBlocked && plan.FeatureCompatibility != null)
+            {
+                entry.GuardTriggered = true;
+                entry.GuardSummary = plan.FeatureCompatibility.SkipCode;
+                entry.AppliedMode = TexZeroMode.KeepTexture;
+                entry.ResultShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>";
+                entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
+                entry.Note = plan.FeatureCompatibility.Reason;
+                return entry;
             }
 
             if (plan.RespectGuard && plan.Guard != null && plan.Guard.HasMaterialSwap)
@@ -2155,6 +2221,17 @@ namespace KitWorks.TexZero.Editor
 
         private static void CleanupInactiveTextureSlots(Material mat, TexZeroMaterialBakePlan plan, TexZeroMaterialReportEntry entry)
         {
+            if (plan.UnsupportedFeatureBlocked && plan.FeatureCompatibility != null)
+            {
+                entry.GuardTriggered = true;
+                entry.GuardSummary = plan.FeatureCompatibility.SkipCode;
+                entry.AppliedMode = TexZeroMode.KeepTexture;
+                entry.ResultShaderName = clonedMat.shader != null ? clonedMat.shader.name : "<null>";
+                entry.FinalTextureBytes = MeasureMaterialTextureBytes(clonedMat);
+                entry.Note = plan.FeatureCompatibility.Reason;
+                return entry;
+            }
+
             if (plan.RespectGuard && plan.Guard != null && plan.Guard.HasMaterialSwap) return;
             string[] props = mat.GetTexturePropertyNames();
             for (int i = 0; i < props.Length; i++)
@@ -2210,6 +2287,11 @@ namespace KitWorks.TexZero.Editor
             if (plan.BakedMainKind == BakedMainEncodingKind.KeepTexture)
                 return false;
             if (plan.RepackSourceMeshes == null || plan.RepackSourceMeshes.Count == 0 || plan.RepackSubmeshInputs == null)
+                return false;
+            if (plan.FeatureSnapshot != null &&
+                (plan.FeatureSnapshot.HasEmissionScrollRotate ||
+                 plan.FeatureSnapshot.HasEmissionMaskScrollRotate ||
+                 plan.FeatureSnapshot.HasOutlineScrollRotate))
                 return false;
 
             // Phase 13 AAO compatibility: if any referencing Renderer has AAO RemoveMeshByMask or RemoveMeshByUVTile,
@@ -2389,7 +2471,7 @@ namespace KitWorks.TexZero.Editor
               .Append('|').Append(plan.UseRepackedUv && plan.RepackLayout != null
                   ? ((plan.UseUv0Overwrite ? "UVR0:" : "UVR3:") + plan.RepackLayout.LayoutHash)
                   : "UV0")
-              .Append('|').Append(((uint)plan.ActiveFeatures).ToString("X8"))
+              .Append('|').Append(((ulong)plan.ActiveFeatures).ToString("X12"))
               .Append(plan.UsesDataTexture ? ("|DT" + (int)plan.DataTexBudget) : "")
               .Append('|').Append(plan.MainUvCrop.ToHashTag());
             for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
@@ -2403,15 +2485,7 @@ namespace KitWorks.TexZero.Editor
         private static bool IsMaterialUsingUv3(Material mat)
         {
             if (mat == null) return false;
-            if (IsFeatureActive(mat, "_UseEmission") && mat.HasProperty("_EmissionMap_UVMode") && Mathf.RoundToInt(mat.GetFloat("_EmissionMap_UVMode")) == 3)
-                return true;
-            if (IsFeatureActive(mat, "_UseEmission2nd") && mat.HasProperty("_Emission2ndMap_UVMode") && Mathf.RoundToInt(mat.GetFloat("_Emission2ndMap_UVMode")) == 3)
-                return true;
-            if (IsFeatureActive(mat, "_UseMain2ndTex") && mat.HasProperty("_Main2ndTex_UVMode") && Mathf.RoundToInt(mat.GetFloat("_Main2ndTex_UVMode")) == 3)
-                return true;
-            if (IsFeatureActive(mat, "_UseMain3rdTex") && mat.HasProperty("_Main3rdTex_UVMode") && Mathf.RoundToInt(mat.GetFloat("_Main3rdTex_UVMode")) == 3)
-                return true;
-            return false;
+            return TexZeroShaderResolver.BuildFeatureSnapshot(mat).UsesUv3Channel;
         }
 
         private static string BuildRepackCacheKey(string mainTexHash, List<UvSubmeshInput> inputs, int targetRes, int pad)

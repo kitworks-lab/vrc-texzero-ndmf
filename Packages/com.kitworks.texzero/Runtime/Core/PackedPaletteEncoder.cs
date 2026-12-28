@@ -574,6 +574,12 @@ namespace KitWorks.TexZero.Core
         [lilToggleLeft] _UseBumpMap (""sNormalMap"", Int) = 0
         [Normal] _BumpMap (""Normal Map"", 2D) = ""bump"" {}
         _BumpScale (""Scale"", Range(-10,10)) = 1
+        // NormalMap 2nd
+        [lilToggleLeft] _UseBump2ndMap (""sNormalMap2nd"", Int) = 0
+        [Normal] _Bump2ndMap (""Normal Map"", 2D) = ""bump"" {}
+        [lilEnum] _Bump2ndMap_UVMode (""UV Mode|UV0|UV1|UV2|UV3"", Int) = 0
+        _Bump2ndScale (""Scale"", Range(-10,10)) = 1
+        [NoScaleOffset] _Bump2ndScaleMask (""Mask"", 2D) = ""white"" {}
         // Shadow
         [lilToggleLeft] _UseShadow (""sShadow"", Int) = 0
         _ShadowStrength (""sStrength"", Range(0, 1)) = 1
@@ -671,6 +677,23 @@ namespace KitWorks.TexZero.Core
         [lilEnum] _MatCapBlendMode (""sBlendModes"", Int) = 1
         [lilToggle] _MatCapApplyTransparency (""sApplyTransparency"", Int) = 1
         _MatCapNormalStrength (""sNormalStrength"", Range(0, 1)) = 1.0
+        [lilToggleLeft] _UseMatCap2nd (""sMatCap2nd"", Int) = 0
+        [lilHDR] _MatCap2ndColor (""sColor"", Color) = (1,1,1,1)
+        _MatCap2ndTex (""Texture"", 2D) = ""white"" {}
+        _MatCap2ndMainStrength (""sMainColorPower"", Range(0, 1)) = 0
+        [lilVec2R] _MatCap2ndBlendUV1 (""sBlendUV1"", Vector) = (0,0,0,0)
+        [lilToggle] _MatCap2ndZRotCancel (""sMatCapZRotCancel"", Int) = 1
+        [lilToggle] _MatCap2ndPerspective (""sFixPerspective"", Int) = 1
+        _MatCap2ndVRParallaxStrength (""sVRParallaxStrength"", Range(0, 1)) = 1
+        _MatCap2ndBlend (""Blend"", Range(0, 1)) = 1
+        [NoScaleOffset] _MatCap2ndBlendMask (""Mask"", 2D) = ""white"" {}
+        _MatCap2ndEnableLighting (""sEnableLighting"", Range(0, 1)) = 1
+        _MatCap2ndShadowMask (""sShadowMask"", Range(0, 1)) = 0
+        [lilToggle] _MatCap2ndBackfaceMask (""sBackfaceMask"", Int) = 0
+        _MatCap2ndLod (""sBlur"", Range(0, 10)) = 0
+        [lilEnum] _MatCap2ndBlendMode (""sBlendModes"", Int) = 1
+        [lilToggle] _MatCap2ndApplyTransparency (""sApplyTransparency"", Int) = 1
+        _MatCap2ndNormalStrength (""sNormalStrength"", Range(0, 1)) = 1.0
         [lilToggleLeft] _UseRim (""sRimLight"", Int) = 0
         [lilHDR] _RimColor (""sColor"", Color) = (0.66,0.5,0.48,1)
         [NoScaleOffset] _RimColorTex (""Texture"", 2D) = ""white"" {}
@@ -707,6 +730,19 @@ namespace KitWorks.TexZero.Core
         _EmissionGradSpeed (""Gradation Speed"", Float) = 1
         _EmissionParallaxDepth (""sParallaxDepth"", float) = 0
         _EmissionFluorescence (""sFluorescence"", Range(0,1)) = 0
+        [lilToggleLeft] _UseEmission2nd (""sEmission2nd"", Int) = 0
+        [HDR][lilHDR] _Emission2ndColor (""sColor"", Color) = (1,1,1,1)
+        _Emission2ndMap (""Texture"", 2D) = ""white"" {}
+        [lilUVAnim] _Emission2ndMap_ScrollRotate (""sScrollRotates"", Vector) = (0,0,0,0)
+        [lilEnum] _Emission2ndMap_UVMode (""UV Mode|UV0|UV1|UV2|UV3|Rim"", Int) = 0
+        _Emission2ndMainStrength (""sMainColorPower"", Range(0, 1)) = 0
+        _Emission2ndBlend (""Blend"", Range(0,1)) = 1
+        _Emission2ndBlendMask (""Mask"", 2D) = ""white"" {}
+        [lilUVAnim] _Emission2ndBlendMask_ScrollRotate (""sScrollRotates"", Vector) = (0,0,0,0)
+        [lilEnum] _Emission2ndBlendMode (""sBlendModes"", Int) = 1
+        [lilBlink] _Emission2ndBlink (""sBlinkSettings"", Vector) = (0,0,3.141593,0)
+        _Emission2ndParallaxDepth (""sParallaxDepth"", float) = 0
+        _Emission2ndFluorescence (""sFluorescence"", Range(0,1)) = 0
         // Outline
         [lilHDR] _OutlineColor (""sColor"", Color) = (0.6,0.56,0.73,1)
         _OutlineTex (""Texture"", 2D) = ""white"" {}

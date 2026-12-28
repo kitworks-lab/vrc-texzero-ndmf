@@ -1233,7 +1233,11 @@ void TexZeroDtLilEmission(inout lilFragData fd)
         if (_EmissionMap_UVMode == 3) emissionUV = fd.uv3;
         if (_EmissionMap_UVMode == 4) emissionUV = fd.uvRim;
         float2 emiUv = emissionUV + _EmissionParallaxDepth * fd.parallaxOffset;
-        emiUv = emiUv * _EmissionMap_ST.xy + _EmissionMap_ST.zw;
+        #if defined(LIL_FEATURE_ANIMATE_EMISSION_UV)
+            emiUv = lilCalcUV(emiUv, _EmissionMap_ST, _EmissionMap_ScrollRotate);
+        #else
+            emiUv = emiUv * _EmissionMap_ST.xy + _EmissionMap_ST.zw;
+        #endif
 
         [branch] if (_TZ_DT_SecEmi.y > 0.5)
         {
@@ -1244,14 +1248,18 @@ void TexZeroDtLilEmission(inout lilFragData fd)
             emissionColor *= LIL_SAMPLE_2D(_EmissionMap, sampler_EmissionMap, emiUv);
         }
 
+        #if defined(LIL_FEATURE_ANIMATE_EMISSION_MASK_UV)
+            float2 emiMaskUv = lilCalcUV(fd.uv0, _EmissionBlendMask_ST, _EmissionBlendMask_ScrollRotate);
+        #else
+            float2 emiMaskUv = fd.uvMain * _EmissionBlendMask_ST.xy + _EmissionBlendMask_ST.zw;
+        #endif
         [branch] if (_TZ_DT_SecEmiMask.y > 0.5)
         {
-            float2 emiMaskUv = fd.uvMain * _EmissionBlendMask_ST.xy + _EmissionBlendMask_ST.zw;
             emissionColor *= TexZeroDtSampleMask4BitBilinear((uint)round(_TZ_DT_SecEmiMask.x), (uint)round(_TZ_DT_SecEmiMask.y), (uint)round(_TZ_DT_SecEmiMask.z), emiMaskUv, flags);
         }
         else
         {
-            emissionColor *= LIL_SAMPLE_2D_ST(_EmissionBlendMask, sampler_MainTex, fd.uvMain);
+            emissionColor *= LIL_SAMPLE_2D(_EmissionBlendMask, sampler_MainTex, emiMaskUv);
         }
 
         emissionColor.rgb = lerp(emissionColor.rgb, emissionColor.rgb * fd.invLighting, _EmissionFluorescence);

@@ -294,6 +294,7 @@ namespace KitWorks.TexZero.Editor
               .Append((int)opt.DefaultEmissionPolicy).Append('|')
               .Append((int)opt.DefaultNormalPolicy).Append('|')
               .Append(opt.RespectAnimatorGuards).Append('|')
+              .Append(opt.ProtectUnsupportedLilToonFeatures).Append('|')
               .Append(opt.ProtectDelicatePartsInAuto).Append('|')
               .Append(opt.EnableActiveUvCrop).Append('|')
               .Append(opt.AllowBlockShadersInAuto).Append('|')
@@ -327,7 +328,8 @@ namespace KitWorks.TexZero.Editor
                       .Append(':').Append(r.OverrideCrispColorBoundary).Append(':').Append(r.EnableCrispColorBoundary).Append(':').Append((int)r.CrispBoundaryVersion).Append(':').Append(Mathf.RoundToInt(r.CrispEdgeStrength * 100f)).Append(':').Append(Mathf.RoundToInt(r.CrispEdgeThreshold * 100f))
                       .Append(':').Append(r.OverrideTex2DTargetResolution).Append(':').Append((int)r.Tex2DTargetResolution)
                       .Append(':').Append(r.OverrideDataTexBudget).Append(':').Append((int)r.DataTexBudget)
-                      .Append(':').Append(r.IgnoreAnimatorGuard);
+                      .Append(':').Append(r.IgnoreAnimatorGuard)
+                      .Append(':').Append(r.IgnoreUnsupportedFeatureGuard);
                 }
             }
             return sb.ToString();

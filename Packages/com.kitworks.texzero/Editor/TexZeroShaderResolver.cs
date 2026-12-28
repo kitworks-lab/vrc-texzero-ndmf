@@ -46,6 +46,124 @@ namespace KitWorks.TexZero.Editor
             return TexZeroLilToonPolicy.EvaluateShaderEligibility(name, multiState);
         }
 
+        private static readonly string[] UdimDiscardRowProps =
+        {
+            "_UDIMDiscardRow0_0", "_UDIMDiscardRow0_1", "_UDIMDiscardRow0_2", "_UDIMDiscardRow0_3",
+            "_UDIMDiscardRow1_0", "_UDIMDiscardRow1_1", "_UDIMDiscardRow1_2", "_UDIMDiscardRow1_3",
+            "_UDIMDiscardRow2_0", "_UDIMDiscardRow2_1", "_UDIMDiscardRow2_2", "_UDIMDiscardRow2_3",
+            "_UDIMDiscardRow3_0", "_UDIMDiscardRow3_1", "_UDIMDiscardRow3_2", "_UDIMDiscardRow3_3"
+        };
+
+        private static readonly string[] IdMaskProps =
+        {
+            "_IDMask1", "_IDMask2", "_IDMask3", "_IDMask4",
+            "_IDMask5", "_IDMask6", "_IDMask7", "_IDMask8"
+        };
+
+        /// <summary>
+        /// Inspects a Unity lilToon Material and optional Animator Guard to build a pure-C#
+        /// <see cref="TexZeroLilToonFeatureSnapshot"/> for compatibility auditing &amp; auto-protection.
+        /// </summary>
+        public static TexZeroLilToonFeatureSnapshot BuildFeatureSnapshot(Material mat, TexZeroMaterialGuardInfo guard = null)
+        {
+            var snap = new TexZeroLilToonFeatureSnapshot();
+            if (mat == null) return snap;
+
+            bool flagOn(string p) => mat.HasProperty(p) && mat.GetFloat(p) > 0.5f;
+            bool vecNonZero(string p) => mat.HasProperty(p) && mat.GetVector(p).sqrMagnitude > 1e-6f;
+            bool anim(string p) => guard != null && guard.IsPropertyAnimated(p);
+
+            snap.UseAudioLink = flagOn("_UseAudioLink");
+            snap.AudioLinkAnimated = anim("_UseAudioLink") || anim("_AudioLinkDefaultValue");
+
+            snap.UseDissolve = mat.HasProperty("_DissolveParams") && mat.GetVector("_DissolveParams").x > 0.5f;
+            snap.UseMain2ndDissolve = flagOn("_UseMain2ndTex") && mat.HasProperty("_Main2ndDissolveParams") && mat.GetVector("_Main2ndDissolveParams").x > 0.5f;
+            snap.UseMain3rdDissolve = flagOn("_UseMain3rdTex") && mat.HasProperty("_Main3rdDissolveParams") && mat.GetVector("_Main3rdDissolveParams").x > 0.5f;
+            snap.DissolveAnimated = anim("_DissolveParams") || anim("_Main2ndDissolveParams") || anim("_Main3rdDissolveParams");
+
+            snap.UseGlitter = flagOn("_UseGlitter");
+            snap.GlitterAnimated = anim("_UseGlitter") || anim("_GlitterColor");
+
+            snap.UseParallax = flagOn("_UseParallax");
+            snap.ParallaxAnimated = anim("_UseParallax") || anim("_Parallax");
+
+            snap.UseAnisotropy = flagOn("_UseAnisotropy");
+            snap.AnisotropyAnimated = anim("_UseAnisotropy");
+
+            snap.UseMatCapCustomNormal =
+                (flagOn("_UseMatCap") && flagOn("_MatCapCustomNormal")) ||
+                (flagOn("_UseMatCap2nd") && flagOn("_MatCap2ndCustomNormal"));
+
+            snap.UseEmissionGradation = flagOn("_UseEmission") && flagOn("_EmissionUseGrad");
+            snap.UseEmission2ndGradation = flagOn("_UseEmission2nd") && flagOn("_Emission2ndUseGrad");
+
+            snap.UseShadowLut = flagOn("_UseShadow") && mat.HasProperty("_ShadowColorType") && Mathf.RoundToInt(mat.GetFloat("_ShadowColorType")) == 2;
+
+            snap.UseDither = flagOn("_UseDither");
+            snap.DitherAnimated = anim("_UseDither");
+
+            snap.UseDistanceFade = mat.HasProperty("_DistanceFade") && mat.GetVector("_DistanceFade").z > 1e-4f;
+            snap.DistanceFadeAnimated = anim("_DistanceFade");
+
+            bool idMaskOn = flagOn("_IDMaskCompile");
+            if (!idMaskOn)
+            {
+                for (int i = 0; i < IdMaskProps.Length; i++)
+                {
+                    if (flagOn(IdMaskProps[i])) { idMaskOn = true; break; }
+                }
+            }
+            snap.UseIdMask = idMaskOn;
+
+            bool udimOn = flagOn("_UDIMDiscardCompile");
+            if (!udimOn)
+            {
+                for (int i = 0; i < UdimDiscardRowProps.Length; i++)
+                {
+                    if (flagOn(UdimDiscardRowProps[i])) { udimOn = true; break; }
+                }
+            }
+            snap.UseUdimDiscard = udimOn;
+
+            // Natively supported features (diagnostics & UV safety)
+            snap.UseBump2ndMap = flagOn("_UseBump2ndMap");
+            snap.UseEmission2nd = flagOn("_UseEmission2nd");
+            snap.UseMatCap2nd = flagOn("_UseMatCap2nd");
+            snap.HasMainTexScrollRotate = vecNonZero("_MainTex_ScrollRotate");
+            snap.HasEmissionScrollRotate = (flagOn("_UseEmission") && vecNonZero("_EmissionMap_ScrollRotate")) ||
+                                           (flagOn("_UseEmission2nd") && vecNonZero("_Emission2ndMap_ScrollRotate"));
+            snap.HasEmissionMaskScrollRotate = (flagOn("_UseEmission") && vecNonZero("_EmissionBlendMask_ScrollRotate")) ||
+                                               (flagOn("_UseEmission2nd") && vecNonZero("_Emission2ndBlendMask_ScrollRotate"));
+            snap.HasOutlineScrollRotate = vecNonZero("_OutlineTex_ScrollRotate");
+
+            snap.UsesUv3Channel =
+                (flagOn("_UseEmission") && mat.HasProperty("_EmissionMap_UVMode") && Mathf.RoundToInt(mat.GetFloat("_EmissionMap_UVMode")) == 3) ||
+                (flagOn("_UseEmission2nd") && mat.HasProperty("_Emission2ndMap_UVMode") && Mathf.RoundToInt(mat.GetFloat("_Emission2ndMap_UVMode")) == 3) ||
+                (flagOn("_UseMain2ndTex") && mat.HasProperty("_Main2ndTex_UVMode") && Mathf.RoundToInt(mat.GetFloat("_Main2ndTex_UVMode")) == 3) ||
+                (flagOn("_UseMain3rdTex") && mat.HasProperty("_Main3rdTex_UVMode") && Mathf.RoundToInt(mat.GetFloat("_Main3rdTex_UVMode")) == 3) ||
+                (flagOn("_UseBump2ndMap") && mat.HasProperty("_Bump2ndMap_UVMode") && Mathf.RoundToInt(mat.GetFloat("_Bump2ndMap_UVMode")) == 3) ||
+                (mat.HasProperty("_OutlineVectorTex") && mat.GetTexture("_OutlineVectorTex") != null &&
+                 mat.HasProperty("_OutlineVectorUVMode") && Mathf.RoundToInt(mat.GetFloat("_OutlineVectorUVMode")) == 3) ||
+                (flagOn("_UseAudioLink") && mat.HasProperty("_AudioLinkMask_UVMode") && Mathf.RoundToInt(mat.GetFloat("_AudioLinkMask_UVMode")) == 3) ||
+                (flagOn("_UseGlitter") && mat.HasProperty("_GlitterColorTex_UVMode") && Mathf.RoundToInt(mat.GetFloat("_GlitterColorTex_UVMode")) == 3) ||
+                (snap.UseUdimDiscard && mat.HasProperty("_UDIMDiscardUV") && Mathf.RoundToInt(mat.GetFloat("_UDIMDiscardUV")) == 3) ||
+                (snap.UseIdMask && mat.HasProperty("_IDMaskFrom") && Mathf.RoundToInt(mat.GetFloat("_IDMaskFrom")) == 3);
+
+            bool customStencil =
+                (mat.HasProperty("_StencilRef") && Mathf.RoundToInt(mat.GetFloat("_StencilRef")) != 0) ||
+                (mat.HasProperty("_StencilComp") && Mathf.RoundToInt(mat.GetFloat("_StencilComp")) != 8) ||
+                (mat.HasProperty("_StencilPass") && Mathf.RoundToInt(mat.GetFloat("_StencilPass")) != 0);
+            snap.HasCustomStencil = customStencil;
+
+            bool customCullOrBlend =
+                (mat.HasProperty("_Cull") && Mathf.RoundToInt(mat.GetFloat("_Cull")) != 2) ||
+                (mat.HasProperty("_SrcBlend") && Mathf.RoundToInt(mat.GetFloat("_SrcBlend")) != 1) ||
+                (mat.HasProperty("_DstBlend") && Mathf.RoundToInt(mat.GetFloat("_DstBlend")) != 0 && Mathf.RoundToInt(mat.GetFloat("_DstBlend")) != 10);
+            snap.HasCustomBlendOrCull = customCullOrBlend;
+
+            return snap;
+        }
+
         public static LilToonRenderVariant ClassifyVariant(Material material)
         {
             if (material == null || material.shader == null) return LilToonRenderVariant.Opaque;

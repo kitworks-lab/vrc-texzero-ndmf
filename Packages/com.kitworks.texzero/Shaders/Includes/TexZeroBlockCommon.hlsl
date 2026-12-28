@@ -3827,7 +3827,11 @@ void TexZeroLilEmission(inout lilFragData fd)
         if (_EmissionMap_UVMode == 3) emissionUV = fd.uv3;
         if (_EmissionMap_UVMode == 4) emissionUV = fd.uvRim;
         float2 emiUv = emissionUV + _EmissionParallaxDepth * fd.parallaxOffset;
-        emiUv = emiUv * _EmissionMap_ST.xy + _EmissionMap_ST.zw;
+        #if defined(LIL_FEATURE_ANIMATE_EMISSION_UV)
+            emiUv = lilCalcUV(emiUv, _EmissionMap_ST, _EmissionMap_ScrollRotate);
+        #else
+            emiUv = emiUv * _EmissionMap_ST.xy + _EmissionMap_ST.zw;
+        #endif
 
         #if defined(TZ_HAS_SEC_EMISSION)
             emissionColor *= TexZeroSampleBc1Grid(TZ_SEC_EMI_U4_OFF, TZ_SEC_EMI_W, TZ_SEC_EMI_H, TZ_SEC_EMI_BX, emiUv, true);
@@ -3837,14 +3841,22 @@ void TexZeroLilEmission(inout lilFragData fd)
 
         #if defined(TZ_HAS_SEC_EMISSION_MASK)
             #if defined(LIL_PASS_FORWARD) || defined(LIL_PASS_FORWARDADD)
-                float2 emiMaskUv = fd.uvMain * _EmissionBlendMask_ST.xy + _EmissionBlendMask_ST.zw;
+                #if defined(LIL_FEATURE_ANIMATE_EMISSION_MASK_UV)
+                    float2 emiMaskUv = lilCalcUV(fd.uv0, _EmissionBlendMask_ST, _EmissionBlendMask_ScrollRotate);
+                #else
+                    float2 emiMaskUv = fd.uvMain * _EmissionBlendMask_ST.xy + _EmissionBlendMask_ST.zw;
+                #endif
             #else
                 float2 emiMaskUv = fd.uvMain;
             #endif
             float emiMask = TexZeroSampleMask4BitBilinear(TZ_SEC_EMIMASK_WORD_OFF, TZ_SEC_EMIMASK_W, TZ_SEC_EMIMASK_H, emiMaskUv);
             emissionColor *= emiMask;
         #elif defined(LIL_FEATURE_EmissionBlendMask) && (defined(LIL_PASS_FORWARD) || defined(LIL_PASS_FORWARDADD))
-            emissionColor *= LIL_SAMPLE_2D_ST(_EmissionBlendMask, sampler_MainTex, fd.uvMain);
+            #if defined(LIL_FEATURE_ANIMATE_EMISSION_MASK_UV)
+                emissionColor *= LIL_SAMPLE_2D(_EmissionBlendMask, sampler_MainTex, lilCalcUV(fd.uv0, _EmissionBlendMask_ST, _EmissionBlendMask_ScrollRotate));
+            #else
+                emissionColor *= LIL_SAMPLE_2D_ST(_EmissionBlendMask, sampler_MainTex, fd.uvMain);
+            #endif
         #endif
 
         emissionColor.rgb = lerp(emissionColor.rgb, emissionColor.rgb * fd.invLighting, _EmissionFluorescence);

@@ -201,6 +201,18 @@ namespace KitWorks.TexZero.Editor
                     report.TotalAddedTriangles += entry.AddedTriangles;
                     if (entry.GuardTriggered) report.GuardedMaterials++;
                     if (entry.UsedFallback) report.FallbackMaterials++;
+                    if (plans[i].UnsupportedFeatureBlocked && plans[i].FeatureCompatibility != null)
+                    {
+                        report.SkippedMaterials.Add(new TexZeroSkippedMaterialEntry
+                        {
+                            Material = srcMat,
+                            MaterialName = srcMat.name,
+                            ShaderName = srcMat.shader != null ? srcMat.shader.name : "<null>",
+                            Category = TexZeroSkipCategory.UnsupportedLilToonFeature,
+                            SkipCode = plans[i].FeatureCompatibility.SkipCode,
+                            Reason = plans[i].FeatureCompatibility.Reason
+                        });
+                    }
 
                     bool changed = entry.AppliedMode != TexZeroMode.KeepTexture
                                 || entry.FoldedSecondarySlots > 0

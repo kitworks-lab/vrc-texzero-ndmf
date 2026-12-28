@@ -191,6 +191,7 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.FastForwardAdd)), new GUIContent("Fast ForwardAdd Filter (Lightweight Point Lights)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultDctPreset)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.RespectAnimatorGuards)));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectUnsupportedLilToonFeatures)), new GUIContent("Auto-Protect Special lilToon Features (AudioLink/Dissolve/Glitter/etc.)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectDelicatePartsInAuto)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableActiveUvCrop)));
 
@@ -781,6 +782,27 @@ namespace KitWorks.TexZero.Editor
                 }
 
                 DrawInlineModeOptions(optimizer, row, rule, effectiveMode);
+
+                if (plan != null && plan.FeatureCompatibility != null && !plan.FeatureCompatibility.IsFullySupported)
+                {
+                    EditorGUILayout.BeginHorizontal();
+                    MessageType msgType = plan.UnsupportedFeatureBlocked ? MessageType.Warning : MessageType.Info;
+                    string prefix = plan.UnsupportedFeatureBlocked ? "[AUTO-PROTECTED] " : "[OVERRIDE ACTIVE] ";
+                    EditorGUILayout.HelpBox($"{prefix}{plan.FeatureCompatibility.SkipCode}: {plan.FeatureCompatibility.Reason}", msgType);
+                    bool curIgnoreFeat = rule != null && rule.IgnoreUnsupportedFeatureGuard;
+                    EditorGUI.BeginChangeCheck();
+                    bool nextIgnoreFeat = GUILayout.Toggle(curIgnoreFeat, "Force Convert", GUILayout.Width(104));
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        Undo.RecordObject(optimizer, "Toggle Ignore Unsupported Feature Guard");
+                        TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
+                        mutable.IgnoreUnsupportedFeatureGuard = nextIgnoreFeat;
+                        EditorUtility.SetDirty(optimizer);
+                        ScanAvatar(optimizer);
+                        SceneView.RepaintAll();
+                    }
+                    EditorGUILayout.EndHorizontal();
+                }
 
                 if (row.Guard != null && row.Guard.HasAnyGuard)
                 {

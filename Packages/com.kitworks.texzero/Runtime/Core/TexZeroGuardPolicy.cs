@@ -140,24 +140,33 @@ namespace KitWorks.TexZero.Core
                 info.AddReason("MainTex UV anim (" + baseProp + ")");
             }
             else if (baseProp == "_EmissionMap_ST" || baseProp == "_EmissionMap_ScrollRotate" ||
-                     baseProp == "_EmissionBlendMask_ST" || baseProp == "_EmissionBlendMask_ScrollRotate")
+                     baseProp == "_EmissionBlendMask_ST" || baseProp == "_EmissionBlendMask_ScrollRotate" ||
+                     baseProp == "_Emission2ndMap_ST" || baseProp == "_Emission2ndMap_ScrollRotate" ||
+                     baseProp == "_Emission2ndBlendMask_ST" || baseProp == "_Emission2ndBlendMask_ScrollRotate")
             {
                 info.HasEmissionUvAnimation = true;
                 info.AddReason("Emission UV anim (" + baseProp + ")");
             }
             else if (baseProp == "_AlphaMask_ST" || baseProp == "_AlphaMask_ScrollRotate" || baseProp == "_AlphaMaskScaleOffset" ||
-                     baseProp == "_BumpMap_ST" || baseProp == "_OutlineTex_ST")
+                     baseProp == "_BumpMap_ST" || baseProp == "_Bump2ndMap_ST" ||
+                     baseProp == "_OutlineTex_ST" || baseProp == "_OutlineTex_ScrollRotate")
             {
                 info.AddReason("Secondary UV anim (" + baseProp + ")");
             }
             else if (baseProp == "_Color" || baseProp == "_EmissionColor" || baseProp == "_EmissionStrength" ||
                      baseProp == "_EmissionMainStrength" || baseProp == "_Emission2ndColor" || baseProp == "_Emission2ndBlend" ||
                      baseProp == "_Cutoff" || baseProp == "_ShadowColor" || baseProp == "_MainTexHSVG" ||
-                     baseProp == "_UseBumpMap" || baseProp == "_UseBump2ndMap" || baseProp == "_BumpScale" ||
+                     baseProp == "_UseBumpMap" || baseProp == "_UseBump2ndMap" || baseProp == "_BumpScale" || baseProp == "_Bump2ndScale" ||
                      baseProp == "_UseEmission" || baseProp == "_UseEmission2nd" || baseProp == "_EmissionBlend" ||
-                     baseProp == "_MatCapBlend" || baseProp == "_ShadowStrength" || baseProp == "_RimColor" ||
+                     baseProp == "_UseMatCap" || baseProp == "_MatCapBlend" || baseProp == "_UseMatCap2nd" || baseProp == "_MatCap2ndBlend" ||
+                     baseProp == "_ShadowStrength" || baseProp == "_RimColor" ||
                      baseProp == "_OutlineWidth" || baseProp == "_OutlineColor" || baseProp == "_AlphaMaskMode" ||
-                     baseProp == "_AlphaMaskValue" || baseProp == "_AlphaMaskScale")
+                     baseProp == "_AlphaMaskValue" || baseProp == "_AlphaMaskScale" ||
+                     baseProp == "_UseAudioLink" || baseProp == "_AudioLinkDefaultValue" ||
+                     baseProp == "_DissolveParams" || baseProp == "_Main2ndDissolveParams" || baseProp == "_Main3rdDissolveParams" ||
+                     baseProp == "_UseGlitter" || baseProp == "_GlitterColor" ||
+                     baseProp == "_UseParallax" || baseProp == "_Parallax" ||
+                     baseProp == "_UseAnisotropy" || baseProp == "_UseDither" || baseProp == "_DistanceFade")
             {
                 info.AddReason("Animated prop (" + baseProp + ")");
             }

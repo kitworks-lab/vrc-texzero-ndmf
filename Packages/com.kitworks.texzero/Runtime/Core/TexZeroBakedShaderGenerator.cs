@@ -21,42 +21,54 @@ namespace KitWorks.TexZero.Core
     }
 
     [Flags]
-    public enum BakedLilFeatureMask : uint
+    public enum BakedLilFeatureMask : ulong
     {
-        None = 0,
-        Shadow = 1u << 0,
-        Shadow3rd = 1u << 1,
-        RimShade = 1u << 2,
-        Backlight = 1u << 3,
-        Reflection = 1u << 4,
-        MatCap = 1u << 5,
-        RimLight = 1u << 6,
-        Emission1st = 1u << 7,
-        Normal1st = 1u << 8,
-        AlphaMask = 1u << 9,
-        MainToneCorrection = 1u << 10,
-        MainGradationMap = 1u << 11,
-        AnimateMainUv = 1u << 12,
-        OutlineToneCorrection = 1u << 13,
-        OutlineTex = 1u << 14,
-        OutlineWidthMask = 1u << 15,
-        ShadowStrengthMask = 1u << 16,
-        ShadowBorderMask = 1u << 17,
-        ShadowBlurMask = 1u << 18,
-        ShadowColorTex = 1u << 19,
-        RimColorTex = 1u << 20,
-        BacklightColorTex = 1u << 21,
-        MatCapTex = 1u << 22,
-        MatCapBlendMask = 1u << 23,
-        EmissionMap = 1u << 24,
-        EmissionBlendMask = 1u << 25,
-        SmoothnessTex = 1u << 26,
-        MetallicGlossMap = 1u << 27,
-        ReflectionColorTex = 1u << 28,
-        BumpMap = 1u << 29,
-        Main2nd = 1u << 30,
-        Main3rd = 1u << 31,
-        All = 0xFFFFFFFFu
+        None = 0UL,
+        Shadow = 1UL << 0,
+        Shadow3rd = 1UL << 1,
+        RimShade = 1UL << 2,
+        Backlight = 1UL << 3,
+        Reflection = 1UL << 4,
+        MatCap = 1UL << 5,
+        RimLight = 1UL << 6,
+        Emission1st = 1UL << 7,
+        Normal1st = 1UL << 8,
+        AlphaMask = 1UL << 9,
+        MainToneCorrection = 1UL << 10,
+        MainGradationMap = 1UL << 11,
+        AnimateMainUv = 1UL << 12,
+        OutlineToneCorrection = 1UL << 13,
+        OutlineTex = 1UL << 14,
+        OutlineWidthMask = 1UL << 15,
+        ShadowStrengthMask = 1UL << 16,
+        ShadowBorderMask = 1UL << 17,
+        ShadowBlurMask = 1UL << 18,
+        ShadowColorTex = 1UL << 19,
+        RimColorTex = 1UL << 20,
+        BacklightColorTex = 1UL << 21,
+        MatCapTex = 1UL << 22,
+        MatCapBlendMask = 1UL << 23,
+        EmissionMap = 1UL << 24,
+        EmissionBlendMask = 1UL << 25,
+        SmoothnessTex = 1UL << 26,
+        MetallicGlossMap = 1UL << 27,
+        ReflectionColorTex = 1UL << 28,
+        BumpMap = 1UL << 29,
+        Main2nd = 1UL << 30,
+        Main3rd = 1UL << 31,
+        AnimateEmissionUv = 1UL << 32,
+        AnimateEmissionMaskUv = 1UL << 33,
+        AnimateOutlineUv = 1UL << 34,
+        Normal2nd = 1UL << 35,
+        Bump2ndMap = 1UL << 36,
+        Bump2ndScaleMask = 1UL << 37,
+        MatCap2nd = 1UL << 38,
+        MatCap2ndTex = 1UL << 39,
+        MatCap2ndBlendMask = 1UL << 40,
+        Emission2nd = 1UL << 41,
+        Emission2ndMap = 1UL << 42,
+        Emission2ndBlendMask = 1UL << 43,
+        All = 0x00000FFFFFFFFFFFUL
     }
 
     public sealed class BakedShaderPayload
@@ -1055,11 +1067,27 @@ namespace KitWorks.TexZero.Core
                 sb.AppendLine("            #define LIL_FEATURE_EMISSION_1ST");
                 if ((f & BakedLilFeatureMask.EmissionMap) != 0) sb.AppendLine("            #define LIL_FEATURE_EmissionMap");
                 if ((f & BakedLilFeatureMask.EmissionBlendMask) != 0) sb.AppendLine("            #define LIL_FEATURE_EmissionBlendMask");
+                if ((f & BakedLilFeatureMask.AnimateEmissionUv) != 0) sb.AppendLine("            #define LIL_FEATURE_ANIMATE_EMISSION_UV");
+                if ((f & BakedLilFeatureMask.AnimateEmissionMaskUv) != 0) sb.AppendLine("            #define LIL_FEATURE_ANIMATE_EMISSION_MASK_UV");
+            }
+            if ((f & BakedLilFeatureMask.Emission2nd) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_EMISSION_2ND");
+                if ((f & BakedLilFeatureMask.Emission2ndMap) != 0) sb.AppendLine("            #define LIL_FEATURE_Emission2ndMap");
+                if ((f & BakedLilFeatureMask.Emission2ndBlendMask) != 0) sb.AppendLine("            #define LIL_FEATURE_Emission2ndBlendMask");
+                if ((f & BakedLilFeatureMask.AnimateEmissionUv) != 0) sb.AppendLine("            #define LIL_FEATURE_ANIMATE_EMISSION_UV");
+                if ((f & BakedLilFeatureMask.AnimateEmissionMaskUv) != 0) sb.AppendLine("            #define LIL_FEATURE_ANIMATE_EMISSION_MASK_UV");
             }
             if ((f & BakedLilFeatureMask.Normal1st) != 0)
             {
                 sb.AppendLine("            #define LIL_FEATURE_NORMAL_1ST");
                 if ((f & BakedLilFeatureMask.BumpMap) != 0) sb.AppendLine("            #define LIL_FEATURE_BumpMap");
+            }
+            if ((f & BakedLilFeatureMask.Normal2nd) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_NORMAL_2ND");
+                if ((f & BakedLilFeatureMask.Bump2ndMap) != 0) sb.AppendLine("            #define LIL_FEATURE_Bump2ndMap");
+                if ((f & BakedLilFeatureMask.Bump2ndScaleMask) != 0) sb.AppendLine("            #define LIL_FEATURE_Bump2ndScaleMask");
             }
             if ((f & BakedLilFeatureMask.Reflection) != 0)
             {
@@ -1074,6 +1102,12 @@ namespace KitWorks.TexZero.Core
                 if ((f & BakedLilFeatureMask.MatCapTex) != 0) sb.AppendLine("            #define LIL_FEATURE_MatCapTex");
                 if ((f & BakedLilFeatureMask.MatCapBlendMask) != 0) sb.AppendLine("            #define LIL_FEATURE_MatCapBlendMask");
             }
+            if ((f & BakedLilFeatureMask.MatCap2nd) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_MATCAP_2ND");
+                if ((f & BakedLilFeatureMask.MatCap2ndTex) != 0) sb.AppendLine("            #define LIL_FEATURE_MatCap2ndTex");
+                if ((f & BakedLilFeatureMask.MatCap2ndBlendMask) != 0) sb.AppendLine("            #define LIL_FEATURE_MatCap2ndBlendMask");
+            }
             if ((f & BakedLilFeatureMask.RimLight) != 0)
             {
                 sb.AppendLine("            #define LIL_FEATURE_RIMLIGHT");
@@ -1087,6 +1121,7 @@ namespace KitWorks.TexZero.Core
             if (hasOutline)
             {
                 if ((f & BakedLilFeatureMask.OutlineToneCorrection) != 0) sb.AppendLine("            #define LIL_FEATURE_OUTLINE_TONE_CORRECTION");
+                if ((f & BakedLilFeatureMask.AnimateOutlineUv) != 0) sb.AppendLine("            #define LIL_FEATURE_ANIMATE_OUTLINE_UV");
                 sb.AppendLine("            #define LIL_FEATURE_OUTLINE_RECEIVE_SHADOW");
                 if ((f & BakedLilFeatureMask.OutlineTex) != 0) sb.AppendLine("            #define LIL_FEATURE_OutlineTex");
                 if (!omitOutlineWidthMaskFeature && (f & BakedLilFeatureMask.OutlineWidthMask) != 0)
