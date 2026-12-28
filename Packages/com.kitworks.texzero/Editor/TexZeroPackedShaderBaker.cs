@@ -17,6 +17,8 @@ namespace KitWorks.TexZero.Editor
     /// </summary>
     public static class TexZeroPackedShaderBaker
     {
+        /// <summary>Diagnostics/benchmarking only: disables #1 tile header cache for A/B GPU ablation.</summary>
+        public static bool DiagnosticDisableTileHeaderCache = false;
         private sealed class PendingBakedShader
         {
             public TexZeroMaterialBakePlan Plan;
@@ -154,6 +156,7 @@ namespace KitWorks.TexZero.Editor
                 EnableCrispColorBoundary = plan.EnableCrispColorBoundary,
                 CrispEdgeStrength = plan.CrispEdgeStrength,
                 CrispEdgeThreshold = plan.CrispEdgeThreshold,
+                DisableTileHeaderCache = DiagnosticDisableTileHeaderCache,
                 ActiveFeatures = plan.ActiveFeatures,
                 MainUvCrop = useRepack ? UvCropRect.Full : plan.MainUvCrop
             };

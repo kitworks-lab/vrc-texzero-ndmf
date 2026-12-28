@@ -1548,6 +1548,7 @@ namespace KitWorks.TexZero.Editor
               .Append("|PDA").Append(plan.ProceduralDetailFastApprox ? "1" : "0")
               .Append("|GPT").Append((int)plan.GpuPerfTier)
               .Append("|CB").Append(plan.EnableCrispColorBoundary ? "1" : "0")
+              .Append(TexZeroPackedShaderBaker.DiagnosticDisableTileHeaderCache ? "|TH0" : "")
               .Append('|').Append(optimizer.StripUnusedShaderVariantsOnBuild ? "S1" : "S0")
               .Append('|').Append(optimizer.StripLowPriorityAddVariants ? "LA1" : "LA0")
               .Append('|').Append(optimizer.FastForwardAdd ? "FFA1" : "FFA0")

@@ -1608,5 +1608,181 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Contains("static const float4 _TZ_SrW[31] = {", g2.ShaderSource);
             Assert.Contains("#if defined(UNITY_PASS_FORWARDBASE)", g2.ShaderSource);
         }
+
+        [Fact]
+        public void Phase10_TinySrCnnTrainer_TrainFast5_ConvergesDeterministically_96Bytes_ImprovesPsnr_AndFallsBackOnSolid()
+        {
+            RgbaImage teacher = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(teacher, 512, maxConstantBytes: 40000, useD4Symmetry: true, boundaryContinuityWeight: 0.45f);
+            RgbaImage decoded = AdaptiveVqBc1Encoder.Decode(avq, 512, 512, bilinear: true);
+            RgbaImage softened = TinySrCnnTrainer.ApplyAntiMosaicSimulation(decoded, 0.85f);
+
+            TinySrCnnResult r1 = TinySrCnnTrainer.TrainFast5(teacher, decoded, totalPatches: 4096, epochs: 80, simulateAntiMosaicOnStudent: true, antiMosaicStrength: 0.85f);
+            TinySrCnnResult r2 = TinySrCnnTrainer.TrainFast5(teacher, decoded, totalPatches: 4096, epochs: 80, simulateAntiMosaicOnStudent: true, antiMosaicStrength: 0.85f);
+
+            Assert.True(r1.IsFast5);
+            Assert.Equal(TinySrCnnResult.Fast5PackedFloat4Count, r1.PackedWeights.Length);
+            Assert.Equal(96, r1.ConstantBytes);
+            Assert.Equal(r1.ValPsnrBeforeDb, r2.ValPsnrBeforeDb);
+            Assert.Equal(r1.ValPsnrAfterDb, r2.ValPsnrAfterDb);
+            for (int i = 0; i < r1.PackedWeights.Length; i++)
+            {
+                Assert.Equal(r1.PackedWeights[i].X, r2.PackedWeights[i].X);
+                Assert.Equal(r1.PackedWeights[i].Y, r2.PackedWeights[i].Y);
+                Assert.Equal(r1.PackedWeights[i].Z, r2.PackedWeights[i].Z);
+                Assert.Equal(r1.PackedWeights[i].W, r2.PackedWeights[i].W);
+            }
+
+            Assert.False(r1.FallbackTriggered, "Expected TinySrCnnFast5 to converge without fallback on anime pattern.");
+            Assert.True(r1.ValPsnrAfterDb > r1.ValPsnrBeforeDb + 0.10,
+                $"Expected Fast5 validation PSNR gain > +0.10 dB, got {r1.ValPsnrBeforeDb:F2} -> {r1.ValPsnrAfterDb:F2} dB");
+
+            RgbaImage srOut = TinySrCnnTrainer.ApplyCpu(softened, r1, strength: 1.0f);
+            QualityMetrics qBefore = ImageMetrics.Compute(teacher, softened);
+            QualityMetrics qAfter = ImageMetrics.Compute(teacher, srOut);
+            SharpnessMetrics sBefore = ImageMetrics.ComputeSharpness(teacher, softened);
+            SharpnessMetrics sAfter = ImageMetrics.ComputeSharpness(teacher, srOut);
+
+            _output.WriteLine($"[Phase10 Fast5 SR-CNN 96B] Val PSNR: {r1.ValPsnrBeforeDb:F2}->{r1.ValPsnrAfterDb:F2} dB (+{r1.ValPsnrGainDb:F2} dB) in {r1.TrainTimeMs:F1} ms | Full Img PSNR: {qBefore.PsnrRgbDb:F2}->{qAfter.PsnrRgbDb:F2} dB | Sharpness: {sBefore.SharpnessRatio:F3}->{sAfter.SharpnessRatio:F3}");
+            Assert.True(qAfter.PsnrRgbDb > qBefore.PsnrRgbDb,
+                $"Expected Fast5 full-image PSNR improvement: before={qBefore.PsnrRgbDb:F2}, after={qAfter.PsnrRgbDb:F2}");
+            Assert.True(sAfter.SharpnessRatio > sBefore.SharpnessRatio,
+                $"Expected Fast5 SharpnessRatio increase: before={sBefore.SharpnessRatio:F3}, after={sAfter.SharpnessRatio:F3}");
+
+            // Solid image must trigger identity fallback
+            RgbaImage solid = ProceduralTextureFactory.CreateSolidColor(128);
+            TinySrCnnResult rSolid = TinySrCnnTrainer.TrainFast5(solid, solid, totalPatches: 512, epochs: 20);
+            Assert.True(rSolid.IsFast5);
+            Assert.True(rSolid.FallbackTriggered);
+            Assert.Equal(0f, rSolid.RecommendedGain);
+            Assert.Equal(96, rSolid.ConstantBytes);
+        }
+
+        [Fact]
+        public void Phase10_FastParabolicWave_MatchesSinCosZerosPeaksAndBoundedError()
+        {
+            double maxSinErr = 0.0;
+            double maxCosErr = 0.0;
+            for (int i = 0; i <= 1000; i++)
+            {
+                float x = (i - 250) / 250.0f; // covers [-1, +3] including negative values
+                ProceduralMicroDetailAnalyzer.FastParabolicSinCos01(x, out float sApprox, out float cApprox);
+                float sDirect = ProceduralMicroDetailAnalyzer.FastParabolicSin01(x);
+                Assert.Equal(sApprox, sDirect, 6);
+
+                double sExact = Math.Sin(x * 2.0 * Math.PI);
+                double cExact = Math.Cos(x * 2.0 * Math.PI);
+                maxSinErr = Math.Max(maxSinErr, Math.Abs(sApprox - sExact));
+                maxCosErr = Math.Max(maxCosErr, Math.Abs(cApprox - cExact));
+            }
+
+            // Exact zeros & extrema check
+            ProceduralMicroDetailAnalyzer.FastParabolicSinCos01(0.0f, out float s0, out float c0);
+            ProceduralMicroDetailAnalyzer.FastParabolicSinCos01(0.25f, out float s25, out float c25);
+            ProceduralMicroDetailAnalyzer.FastParabolicSinCos01(0.50f, out float s50, out float c50);
+            ProceduralMicroDetailAnalyzer.FastParabolicSinCos01(0.75f, out float s75, out float c75);
+            Assert.InRange(s0, -1e-5f, 1e-5f);
+            Assert.InRange(c0, 0.9999f, 1.0001f);
+            Assert.InRange(s25, 0.9999f, 1.0001f);
+            Assert.InRange(c25, -1e-5f, 1e-5f);
+            Assert.InRange(s50, -1e-5f, 1e-5f);
+            Assert.InRange(c50, -1.0001f, -0.9999f);
+            Assert.InRange(s75, -1.0001f, -0.9999f);
+            Assert.InRange(c75, -1e-5f, 1e-5f);
+
+            _output.WriteLine($"[Phase10 Parabolic Wave] maxSinErr={maxSinErr:F4}, maxCosErr={maxCosErr:F4}");
+            Assert.True(maxSinErr < 0.058, $"Expected parabolic sin max error < 0.058, got {maxSinErr:F4}");
+            Assert.True(maxCosErr < 0.22, $"Expected triangle cos max error < 0.22, got {maxCosErr:F4}");
+        }
+
+        [Fact]
+        public void Phase10_CrispColorBoundary_ProtectsSmoothSkin_AndSnapsSharpHvAndDiagonalBoundaries()
+        {
+            // 1. Smooth skin / cheek gradient (maxDiff ~ 0.05 < threshold 0.12) -> MUST stay 100% untouched!
+            var skin00 = new Float3(0.95f, 0.82f, 0.78f);
+            var skin10 = new Float3(0.97f, 0.80f, 0.76f);
+            var skin01 = new Float3(0.94f, 0.81f, 0.77f);
+            var skin11 = new Float3(0.96f, 0.79f, 0.75f);
+            var skinBilin = new Float3(0.955f, 0.805f, 0.765f);
+            Float3 skinOut = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundary(
+                skinBilin, skin00, skin10, skin01, skin11, tx: 0.35f, ty: 0.40f, fp: 0.25f, strength: 1.0f, threshold: 0.12f);
+            Assert.Equal(skinBilin.X, skinOut.X, 6);
+            Assert.Equal(skinBilin.Y, skinOut.Y, 6);
+            Assert.Equal(skinBilin.Z, skinOut.Z, 6);
+
+            // 2. Sharp vertical boundary (black vs white, zoomed in 4x -> fp=0.25) -> snaps cleanly past bilinear!
+            var blk = new Float3(0.05f, 0.05f, 0.05f);
+            var wht = new Float3(0.95f, 0.95f, 0.95f);
+            var hvBilin = new Float3(0.05f + 0.90f * 0.30f, 0.05f + 0.90f * 0.30f, 0.05f + 0.90f * 0.30f);
+            Float3 hvOut = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundary(
+                hvBilin, blk, wht, blk, wht, tx: 0.30f, ty: 0.50f, fp: 0.25f, strength: 1.0f, threshold: 0.12f);
+            Assert.True(hvOut.X < 0.10f, $"Expected crisp vertical snap toward black (< 0.10), got {hvOut.X:F3}");
+
+            // 3. Sharp 45-degree diagonal corner (c00=c10=c01=white, c11=black) at (tx=0.75, ty=0.80 -> s=0.55 > 0.5)
+            //    Bilinear at (0.75, 0.80) is 0.4*wht + 0.6*blk = 0.41, while crisp diagonal snaps sharply toward blk!
+            var diagBilin = new Float3(0.41f, 0.41f, 0.41f);
+            Float3 diagOut = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundary(
+                diagBilin, wht, wht, wht, blk, tx: 0.85f, ty: 0.85f, fp: 0.25f, strength: 1.0f, threshold: 0.12f);
+            Assert.True(diagOut.X < 0.15f, $"Expected crisp diagonal snap toward black (< 0.15), got {diagOut.X:F3}");
+
+            // 4. Distant view (fp = 1.40 > 1.35) -> auto-reverts to bilinear with zero shimmer!
+            Float3 farOut = ProceduralMicroDetailAnalyzer.EvaluateCrispColorBoundary(
+                hvBilin, blk, wht, blk, wht, tx: 0.30f, ty: 0.50f, fp: 1.40f, strength: 1.0f, threshold: 0.12f);
+            Assert.Equal(hvBilin.X, farOut.X, 6);
+        }
+
+        [Fact]
+        public void Phase10_BakedShaderGenerator_EmitsGpuPerfTier_Fast5SrCnn_ParabolicApprox_AndCrispBoundaryCleanly()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(256);
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(anime, 256, maxConstantBytes: 32000, useD4Symmetry: true);
+            RgbaImage dec = AdaptiveVqBc1Encoder.Decode(avq, 256, 256, bilinear: true);
+            TinySrCnnResult srFast5 = TinySrCnnTrainer.TrainFast5(anime, dec, totalPatches: 2048, epochs: 60);
+            Assert.False(srFast5.FallbackTriggered);
+            Assert.True(srFast5.IsFast5);
+
+            GeneratedBlobShaderInfo gFast5 = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p10_fast5_srcnn",
+                Variant = LilToonRenderVariant.TransparentOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avq,
+                GpuPerfTier = TexZeroGpuPerfTier.BalancedFast5,
+                SuperResMode = TexZeroSuperResMode.TinySrCnn,
+                SuperResStrength = 0.85f,
+                TinySrCnn = srFast5,
+                ProceduralDetailMode = TexZeroProceduralDetailMode.HairStrands,
+                ProceduralDetailStrength = 0.45f,
+                ProceduralDetailFastApprox = true,
+                EnableCrispColorBoundary = true,
+                CrispEdgeStrength = 0.85f,
+                CrispEdgeThreshold = 0.12f
+            });
+
+            Assert.Contains("#define TZ_GPU_PERF_TIER 1", gFast5.ShaderSource);
+            Assert.Contains("#define TZ_HAS_SR_CNN_FAST5 1", gFast5.ShaderSource);
+            Assert.Contains("static const float4 _TZ_SrW5[6] = {", gFast5.ShaderSource);
+            Assert.DoesNotContain("_TZ_SrW[31]", gFast5.ShaderSource);
+            Assert.Contains("#define TZ_PROC_DETAIL_APPROX 1", gFast5.ShaderSource);
+            Assert.Contains("#define TZ_CRISP_BOUNDARY_ENABLED 1", gFast5.ShaderSource);
+            Assert.Contains("_TZ_CrispEdgeStrength", gFast5.ShaderSource);
+            Assert.Contains("_TZ_CrispEdgeThreshold", gFast5.ShaderSource);
+
+            GeneratedBlobShaderInfo gUltraQuad = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p10_ultraquad",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avq,
+                GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad,
+                ProceduralDetailFastApprox = false,
+                DisableTileHeaderCache = true
+            });
+
+            Assert.Contains("#define TZ_GPU_PERF_TIER 2", gUltraQuad.ShaderSource);
+            Assert.Contains("#define TZ_PROC_DETAIL_APPROX 0", gUltraQuad.ShaderSource);
+            Assert.Contains("#define TZ_DISABLE_TILE_HDR_CACHE 1", gUltraQuad.ShaderSource);
+            Assert.Contains("#define TZ_CRISP_BOUNDARY_ENABLED 0", gUltraQuad.ShaderSource);
+        }
     }
 }
