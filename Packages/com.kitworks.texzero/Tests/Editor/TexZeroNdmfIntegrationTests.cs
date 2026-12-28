@@ -4296,7 +4296,7 @@ namespace KitWorks.TexZero.Tests
             var av = new GameObject("P15FeaturesAvatar");
             _createdObjects.Add(av);
 
-            // Unsupported features -> auto-protected by default
+            // Phase 16: AudioLink, Dissolve, Glitter now natively convert; Parallax & Anisotropy remain auto-protected!
             Material matAudio = CreateLilMaterial(lilStd, "Mat_AudioLink", tex);
             matAudio.SetFloat("_UseAudioLink", 1f);
             Renderer rAudio = AddQuadChild(av, "AudioObj", CreateUnityQuadMesh(4, "QA"), matAudio);
@@ -4309,9 +4309,9 @@ namespace KitWorks.TexZero.Tests
             matGlitter.SetFloat("_UseGlitter", 1f);
             Renderer rGlitter = AddQuadChild(av, "GlitterObj", CreateUnityQuadMesh(4, "QG"), matGlitter);
 
-            Material matGlitterForce = CreateLilMaterial(lilStd, "Mat_GlitterForce", tex);
-            matGlitterForce.SetFloat("_UseGlitter", 1f);
-            Renderer rGlitterForce = AddQuadChild(av, "GlitterForceObj", CreateUnityQuadMesh(4, "QGF"), matGlitterForce);
+            Material matParallaxForce = CreateLilMaterial(lilStd, "Mat_ParallaxForce", tex);
+            matParallaxForce.SetFloat("_UseParallax", 1f);
+            Renderer rParallaxForce = AddQuadChild(av, "ParallaxForceObj", CreateUnityQuadMesh(4, "QPF"), matParallaxForce);
 
             Material matParallax = CreateLilMaterial(lilStd, "Mat_Parallax", tex);
             matParallax.SetFloat("_UseParallax", 1f);
@@ -4321,7 +4321,7 @@ namespace KitWorks.TexZero.Tests
             matAniso.SetFloat("_UseAnisotropy", 1f);
             Renderer rAniso = AddQuadChild(av, "AnisoObj", CreateUnityQuadMesh(4, "QAn"), matAniso);
 
-            // Animator-animated Dissolve (default _DissolveParams.x == 0, animated to 1 by clip) -> MUST auto-protect!
+            // Animator-animated Dissolve (default _DissolveParams.x == 0, animated to 1 by clip) -> Phase 16 natively converts with UV0 preserved!
             Material matAnimDissolve = CreateLilMaterial(lilStd, "Mat_AnimDissolve", tex);
             Renderer rAnimDissolve = AddQuadChild(av, "AnimDissolveObj", CreateUnityQuadMesh(4, "QAD"), matAnimDissolve);
             var ac = new AnimatorController { name = "P15DissolveCtrl" };
@@ -4366,8 +4366,8 @@ namespace KitWorks.TexZero.Tests
             opt.EnableImportanceUvRepack = true;
             opt.ProtectUnsupportedLilToonFeatures = true;
 
-            // Explicit opt-in override for matGlitterForce only
-            TexZeroMaterialRule forceRule = opt.GetOrCreateRule(matGlitterForce);
+            // Explicit opt-in override for matParallaxForce only
+            TexZeroMaterialRule forceRule = opt.GetOrCreateRule(matParallaxForce);
             forceRule.IgnoreUnsupportedFeatureGuard = true;
 
             TexZeroEncodingCache.Clear();
@@ -4376,21 +4376,20 @@ namespace KitWorks.TexZero.Tests
             TexZeroBuildReport rep = TexZeroPlugin.LastBuildReport;
             Assert.IsNotNull(rep);
 
-            // Unsupported features untouched!
-            AssertUntouchedByTexZero(matAudio, rAudio.sharedMaterial);
-            AssertUntouchedByTexZero(matDissolve, rDissolve.sharedMaterial);
-            AssertUntouchedByTexZero(matGlitter, rGlitter.sharedMaterial);
+            // Phase 16 natively supported features convert cleanly!
+            Assert.AreEqual("TexZero/lilToonDataTex", rAudio.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTex", rDissolve.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTex", rGlitter.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTex", rAnimDissolve.sharedMaterial.shader.name);
+
+            // Remaining unsupported features untouched!
             AssertUntouchedByTexZero(matParallax, rParallax.sharedMaterial);
             AssertUntouchedByTexZero(matAniso, rAniso.sharedMaterial);
-            AssertUntouchedByTexZero(matAnimDissolve, rAnimDissolve.sharedMaterial);
-
-            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matAudio && x.SkipCode == "SkippedUnsupportedLilFeature(AudioLink)"));
-            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matDissolve && x.SkipCode == "SkippedUnsupportedLilFeature(Dissolve)"));
-            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matGlitter && x.SkipCode == "SkippedUnsupportedLilFeature(Glitter)"));
-            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matAnimDissolve && x.SkipCode == "SkippedUnsupportedLilFeature(Dissolve)"));
+            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matParallax && x.SkipCode == "SkippedUnsupportedLilFeature(Parallax)"));
+            Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matAniso && x.SkipCode == "SkippedUnsupportedLilFeature(Anisotropy)"));
 
             // Opt-in override converted cleanly
-            Assert.AreEqual("TexZero/lilToonDataTex", rGlitterForce.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTex", rParallaxForce.sharedMaterial.shader.name);
 
             // Supported UV Scroll converted WITHOUT UV Repack / Crop
             Assert.AreEqual("TexZero/lilToonDataTex", rScroll.sharedMaterial.shader.name);
@@ -4596,6 +4595,377 @@ namespace KitWorks.TexZero.Tests
                 for (int x = 0; x < size; x++)
                     img.SetPixel(x, y, color);
             return img;
+        }
+
+        // =========================================================================================
+        // PHASE 16: NATIVE GLITTER / DISSOLVE / AUDIOLINK EDITMODE & 3D PARITY TESTS
+        // =========================================================================================
+        [Test]
+        public void Phase16_All12FixedShaders_ExposeGlitterDissolveAudioLinkProperties_AndCompileZeroErrZeroWarn()
+        {
+            LilToonRenderVariant[] variants =
+            {
+                LilToonRenderVariant.Opaque,
+                LilToonRenderVariant.OpaqueOutline,
+                LilToonRenderVariant.Cutout,
+                LilToonRenderVariant.CutoutOutline,
+                LilToonRenderVariant.Transparent,
+                LilToonRenderVariant.TransparentOutline
+            };
+            string[] requiredProps =
+            {
+                "_UseGlitter", "_GlitterColorTex", "_GlitterShapeTex", "_GlitterParams1", "_GlitterParams2",
+                "_UseAudioLink", "_AudioLinkMask", "_AudioLinkLocalMap", "_AudioLinkDefaultValue", "_AudioLink2Emission", "_AudioLink2Vertex",
+                "_DissolveMask", "_DissolveNoiseMask", "_DissolveColor", "_DissolveParams", "_DissolvePos"
+            };
+
+            foreach (LilToonRenderVariant v in variants)
+            {
+                Shader[] pair = { TexZeroShaderResolver.FindFixedShader(v), TexZeroShaderResolver.FindDataTexShader(v) };
+                foreach (Shader sh in pair)
+                {
+                    Assert.IsNotNull(sh, $"Missing shader for variant {v}");
+                    AssertZeroShaderErrorsAndWarnings(sh);
+                    var probeMat = new Material(sh);
+                    try
+                    {
+                        foreach (string p in requiredProps)
+                            Assert.IsTrue(probeMat.HasProperty(p), $"Shader '{sh.name}' missing required Phase 16 property '{p}'!");
+                    }
+                    finally
+                    {
+                        UnityEngine.Object.DestroyImmediate(probeMat);
+                    }
+                }
+            }
+        }
+
+        [Test]
+        public void Phase16_Glitter_3DRenderParity_PreservesMasksAndUv0_OnDataTexAndBaked()
+        {
+            Shader lilTrans = Shader.Find("Hidden/lilToonTransparent");
+            Assert.IsNotNull(lilTrans);
+
+            Texture2D mainTex = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(256), "P16GlitterMain");
+            // Half-gold / half-cyan glitter color mask on UV0 (detects any UV0 misalignment or mask stripping!)
+            var gColImg = new RgbaImage(64, 64);
+            var gShapeImg = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+            {
+                for (int x = 0; x < 64; x++)
+                {
+                    gColImg.SetPixel(x, y, x < 32 ? new Float4(1f, 0.85f, 0.25f, 1f) : new Float4(0.25f, 0.85f, 1f, 1f));
+                    float dx = (x / 63f) * 2f - 1f, dy = (y / 63f) * 2f - 1f;
+                    float star = (Math.Abs(dx) + Math.Abs(dy)) < 0.85f ? 1f : 0f;
+                    gShapeImg.SetPixel(x, y, new Float4(1f, 1f, 1f, star));
+                }
+            }
+            Texture2D glitterColorTex = CreateTexture(gColImg, "P16GlitterColorTex");
+            Texture2D glitterShapeTex = CreateTexture(gShapeImg, "P16GlitterShapeTex");
+
+            Material MakeGlitterMat(string name)
+            {
+                Material m = CreateLilMaterial(lilTrans, name, mainTex);
+                m.SetFloat("_AsUnlit", 1f);
+                m.SetFloat("_UseGlitter", 1f);
+                m.SetFloat("_GlitterUVMode", 0f);
+                m.SetColor("_GlitterColor", new Color(2.0f, 1.8f, 1.4f, 1f));
+                m.SetTexture("_GlitterColorTex", glitterColorTex);
+                m.SetFloat("_GlitterColorTex_UVMode", 0f);
+                m.SetFloat("_GlitterApplyShape", 1f);
+                m.SetTexture("_GlitterShapeTex", glitterShapeTex);
+                m.SetVector("_GlitterParams1", new Vector4(24f, 24f, 0.35f, 12f));
+                m.SetVector("_GlitterParams2", new Vector4(0f, 0f, 0f, 0f)); // speed=0 for deterministic static frame parity
+                m.SetFloat("_GlitterSensitivity", 0.35f);
+                m.SetFloat("_GlitterPostContrast", 1f);
+                m.SetFloat("_GlitterEnableLighting", 0f);
+                return m;
+            }
+
+            Material refMat = MakeGlitterMat("P16GlitterRef");
+            Mesh quad = CreateUnityQuadMesh(8, "P16GlitterQuad");
+
+            // 1. DataTex 60KB with UV Repack ON + ExtremeZeroTex
+            var avDt = new GameObject("P16GlitterDtAvatar");
+            _createdObjects.Add(avDt);
+            Renderer rDt = AddQuadChild(avDt, "Dress", quad, MakeGlitterMat("P16GlitterDt"));
+            var optDt = avDt.AddComponent<TexZeroAvatarOptimizer>();
+            optDt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optDt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            optDt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+            optDt.EnableImportanceUvRepack = true;
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avDt);
+
+            TexZeroBuildReport repDt = TexZeroPlugin.LastBuildReport;
+            Assert.AreEqual(1, repDt.ConvertedMaterials);
+            Assert.AreEqual("TexZero/lilToonDataTexTransparent", rDt.sharedMaterial.shader.name);
+            Assert.IsNotNull(rDt.sharedMaterial.GetTexture("_GlitterColorTex"), "_GlitterColorTex MUST be preserved!");
+            Assert.AreEqual(glitterColorTex.name, rDt.sharedMaterial.GetTexture("_GlitterColorTex").name);
+            Assert.IsNotNull(rDt.sharedMaterial.GetTexture("_GlitterShapeTex"), "_GlitterShapeTex MUST be preserved!");
+            Assert.AreEqual(glitterShapeTex.name, rDt.sharedMaterial.GetTexture("_GlitterShapeTex").name);
+            Assert.IsFalse(repDt.Entries[0].UsedUv0Overwrite, "Glitter on UV0 MUST disable UV0 overwrite and fall back to UV3!");
+
+            // 2. Baked 60KB on-demand shader generation + NDMF build
+            var avBk = new GameObject("P16GlitterBkAvatar");
+            _createdObjects.Add(avBk);
+            Material srcBk = MakeGlitterMat("P16GlitterBk");
+            Renderer rBk = AddQuadChild(avBk, "DressBk", quad, srcBk);
+            var optBk = avBk.AddComponent<TexZeroAvatarOptimizer>();
+            optBk.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optBk.DefaultMainTexMode = TexZeroMode.YCoCgResidual1024;
+            optBk.EnableImportanceUvRepack = true;
+            optBk.PreBakeOutputFolder = TempAssetDir + "/P16GlitterCache";
+            TexZeroBakedShaderEntry baked = TexZeroPackedShaderBaker.PreBakeMaterial(srcBk, optBk, false);
+            Assert.IsNotNull(baked);
+            Assert.IsNotNull(baked.BakedShader);
+            AssertZeroShaderErrorsAndWarnings(baked.BakedShader);
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avBk);
+
+            Assert.AreEqual(baked.BakedShader.name, rBk.sharedMaterial.shader.name);
+            Assert.IsNotNull(rBk.sharedMaterial.GetTexture("_GlitterColorTex"));
+            Assert.AreEqual(glitterColorTex.name, rBk.sharedMaterial.GetTexture("_GlitterColorTex").name);
+            Assert.IsNotNull(rBk.sharedMaterial.GetTexture("_GlitterShapeTex"));
+            Assert.AreEqual(glitterShapeTex.name, rBk.sharedMaterial.GetTexture("_GlitterShapeTex").name);
+
+            // 3. 3D GPU render comparison
+            RgbaImage imgRef = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, refMat, 256);
+            RgbaImage imgDt = TexZeroBenchmarkRunner.RenderMeshWithMaterial(rDt.GetComponent<MeshFilter>().sharedMesh, rDt.sharedMaterial, 256);
+            RgbaImage imgBk = TexZeroBenchmarkRunner.RenderMeshWithMaterial(rBk.GetComponent<MeshFilter>().sharedMesh, rBk.sharedMaterial, 256);
+
+            QualityMetrics qDt = ImageMetrics.Compute(imgRef, imgDt);
+            QualityMetrics qBk = ImageMetrics.Compute(imgRef, imgBk);
+            Debug.Log($"[Phase16 Glitter 3D Parity] DataTex PSNR={qDt.PsnrRgbDb:F2}dB SSIM={qDt.Ssim:F4} | Baked PSNR={qBk.PsnrRgbDb:F2}dB SSIM={qBk.Ssim:F4}");
+            Assert.Greater(qDt.PsnrRgbDb, 32.0, $"Glitter DataTex 3D parity too low: {qDt.PsnrRgbDb:F2}dB");
+            Assert.Greater(qBk.PsnrRgbDb, 32.0, $"Glitter Baked 3D parity too low: {qBk.PsnrRgbDb:F2}dB");
+        }
+
+        [Test]
+        public void Phase16_Dissolve_MainAndLayer_3DRenderParity_PreservesMasksAndUv0_OnDataTexAndBaked()
+        {
+            Shader lilCutout = Shader.Find("Hidden/lilToonCutout");
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilCutout);
+            Assert.IsNotNull(lilOpaque);
+
+            Texture2D mainTex = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(256), "P16DissolveMain");
+            // Smooth radial/horizontal dissolve mask on UV0 (left < 0.45 dissolves away, middle glows orange, right stays solid)
+            var disMaskImg = new RgbaImage(64, 64);
+            var noiseImg = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+            {
+                for (int x = 0; x < 64; x++)
+                {
+                    float u = x / 63f;
+                    disMaskImg.SetPixel(x, y, new Float4(u, u, u, 1f));
+                    float n = 0.5f + 0.25f * (float)Math.Sin((x + y) * 0.4);
+                    noiseImg.SetPixel(x, y, new Float4(n, n, n, 1f));
+                }
+            }
+            Texture2D disMaskTex = CreateTexture(disMaskImg, "P16DissolveMask");
+            Texture2D disNoiseTex = CreateTexture(noiseImg, "P16DissolveNoise");
+            Texture2D layer2Tex = CreateTexture(CreateSolidRgba(64, new Float4(0.15f, 0.85f, 0.45f, 1f)), "P16Layer2Tex");
+
+            Material MakeDissolveMat(string name)
+            {
+                Material m = CreateLilMaterial(lilCutout, name, mainTex);
+                m.SetFloat("_AsUnlit", 1f);
+                m.SetVector("_DissolveParams", new Vector4(1f, 0f, 0.45f, 0.12f));
+                m.SetColor("_DissolveColor", new Color(2.5f, 0.9f, 0.15f, 1f));
+                m.SetTexture("_DissolveMask", disMaskTex);
+                m.SetTexture("_DissolveNoiseMask", disNoiseTex);
+                m.SetFloat("_DissolveNoiseStrength", 0.08f);
+                return m;
+            }
+
+            Material MakeLayerDissolveMat(string name)
+            {
+                Material m = CreateLilMaterial(lilOpaque, name, mainTex);
+                m.SetFloat("_AsUnlit", 1f);
+                m.SetFloat("_UseMain2ndTex", 1f);
+                m.SetTexture("_Main2ndTex", layer2Tex);
+                m.SetVector("_Main2ndDissolveParams", new Vector4(1f, 0f, 0.50f, 0.10f));
+                m.SetColor("_Main2ndDissolveColor", new Color(1.5f, 0.3f, 0.9f, 1f));
+                m.SetTexture("_Main2ndDissolveMask", disMaskTex);
+                return m;
+            }
+
+            Mesh quad = CreateUnityQuadMesh(8, "P16DissolveQuad");
+            Material refDis = MakeDissolveMat("P16DisRef");
+            Material refLayer = MakeLayerDissolveMat("P16LayerDisRef");
+
+            // 1. DataTex 60KB
+            var avDt = new GameObject("P16DissolveDtAvatar");
+            _createdObjects.Add(avDt);
+            Renderer rDt = AddQuadChild(avDt, "ShirtDis", quad, MakeDissolveMat("P16DisDt"));
+            Renderer rLayerDt = AddQuadChild(avDt, "ShirtLayerDis", quad, MakeLayerDissolveMat("P16LayerDisDt"));
+            var optDt = avDt.AddComponent<TexZeroAvatarOptimizer>();
+            optDt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optDt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            optDt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+            optDt.EnableImportanceUvRepack = true;
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avDt);
+
+            TexZeroBuildReport repDt = TexZeroPlugin.LastBuildReport;
+            Assert.AreEqual(2, repDt.ConvertedMaterials);
+            Assert.AreEqual("TexZero/lilToonDataTexCutout", rDt.sharedMaterial.shader.name);
+            Assert.IsNotNull(rDt.sharedMaterial.GetTexture("_DissolveMask"), "_DissolveMask MUST be preserved!");
+            Assert.AreEqual(disMaskTex.name, rDt.sharedMaterial.GetTexture("_DissolveMask").name);
+            Assert.IsNotNull(rDt.sharedMaterial.GetTexture("_DissolveNoiseMask"), "_DissolveNoiseMask MUST be preserved!");
+            Assert.AreEqual(disNoiseTex.name, rDt.sharedMaterial.GetTexture("_DissolveNoiseMask").name);
+            Assert.IsNotNull(rLayerDt.sharedMaterial.GetTexture("_Main2ndDissolveMask"), "_Main2ndDissolveMask MUST be preserved!");
+            Assert.AreEqual(disMaskTex.name, rLayerDt.sharedMaterial.GetTexture("_Main2ndDissolveMask").name);
+            foreach (var e in repDt.Entries)
+                Assert.IsFalse(e.UsedUv0Overwrite, $"Dissolve material '{e.MaterialName}' MUST NOT overwrite UV0!");
+
+            // 2. Baked 60KB
+            var avBk = new GameObject("P16DissolveBkAvatar");
+            _createdObjects.Add(avBk);
+            Material srcBk = MakeDissolveMat("P16DisBk");
+            Renderer rBk = AddQuadChild(avBk, "ShirtDisBk", quad, srcBk);
+            var optBk = avBk.AddComponent<TexZeroAvatarOptimizer>();
+            optBk.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optBk.DefaultMainTexMode = TexZeroMode.AdaptiveVqBc1_1024;
+            optBk.EnableImportanceUvRepack = true;
+            optBk.PreBakeOutputFolder = TempAssetDir + "/P16DissolveCache";
+            TexZeroBakedShaderEntry baked = TexZeroPackedShaderBaker.PreBakeMaterial(srcBk, optBk, false);
+            Assert.IsNotNull(baked);
+            AssertZeroShaderErrorsAndWarnings(baked.BakedShader);
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avBk);
+            Assert.IsNotNull(rBk.sharedMaterial.GetTexture("_DissolveMask"));
+            Assert.AreEqual(disMaskTex.name, rBk.sharedMaterial.GetTexture("_DissolveMask").name);
+
+            // 3. 3D GPU render parity (both main Cutout Dissolve AND Main2nd LayerDissolve)
+            RgbaImage imgRefDis = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, refDis, 256);
+            RgbaImage imgDtDis = TexZeroBenchmarkRunner.RenderMeshWithMaterial(rDt.GetComponent<MeshFilter>().sharedMesh, rDt.sharedMaterial, 256);
+            RgbaImage imgBkDis = TexZeroBenchmarkRunner.RenderMeshWithMaterial(rBk.GetComponent<MeshFilter>().sharedMesh, rBk.sharedMaterial, 256);
+
+            RgbaImage imgRefLay = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, refLayer, 256);
+            RgbaImage imgDtLay = TexZeroBenchmarkRunner.RenderMeshWithMaterial(rLayerDt.GetComponent<MeshFilter>().sharedMesh, rLayerDt.sharedMaterial, 256);
+
+            QualityMetrics qDtDis = ImageMetrics.Compute(imgRefDis, imgDtDis);
+            QualityMetrics qBkDis = ImageMetrics.Compute(imgRefDis, imgBkDis);
+            QualityMetrics qDtLay = ImageMetrics.Compute(imgRefLay, imgDtLay);
+            Debug.Log($"[Phase16 Dissolve 3D Parity] Main DataTex={qDtDis.PsnrRgbDb:F2}dB(SSIM {qDtDis.Ssim:F4}) Baked={qBkDis.PsnrRgbDb:F2}dB | Layer2nd DataTex={qDtLay.PsnrRgbDb:F2}dB(SSIM {qDtLay.Ssim:F4})");
+            Assert.Greater(qDtDis.PsnrRgbDb, 28.0, $"Main Dissolve DataTex parity too low: {qDtDis.PsnrRgbDb:F2}dB");
+            Assert.Greater(qBkDis.PsnrRgbDb, 28.0, $"Main Dissolve Baked parity too low: {qBkDis.PsnrRgbDb:F2}dB");
+            Assert.Greater(qDtLay.PsnrRgbDb, 28.0, $"Main2nd LayerDissolve DataTex parity too low: {qDtLay.PsnrRgbDb:F2}dB");
+        }
+
+        [Test]
+        public void Phase16_AudioLink_3DRenderParity_Uv3ConflictSafety_AndMaskPreservation()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            Texture2D mainTex = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(256), "P16AlMain");
+            // Mask where right half has B=1 (strong AudioLink) and left half has B=0 (no AudioLink)
+            var alMaskImg = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    alMaskImg.SetPixel(x, y, new Float4(0.1f, 0.25f, x >= 32 ? 1f : 0f, 1f));
+            Texture2D alMaskTex = CreateTexture(alMaskImg, "P16AlMask");
+            Texture2D alLocalTex = CreateTexture(CreateSolidRgba(32, new Float4(0.85f, 0.85f, 0.85f, 1f)), "P16AlLocal");
+
+            // Synthetic global _AudioTexture (128x4, width > 16 triggers lilCheckAudioLink() == true!)
+            var globalAudioTex = new Texture2D(128, 4, TextureFormat.RGBAHalf, false, true);
+            var audioPixels = new Color[128 * 4];
+            for (int i = 0; i < audioPixels.Length; i++) audioPixels[i] = new Color(0.92f, 0.5f, 0.9f, 1f);
+            globalAudioTex.SetPixels(audioPixels);
+            globalAudioTex.Apply(false, false);
+            _createdObjects.Add(globalAudioTex);
+
+            Material MakeAudioLinkMat(string name, int maskUvMode = 0)
+            {
+                Material m = CreateLilMaterial(lilOpaque, name, mainTex);
+                m.SetFloat("_AsUnlit", 1f);
+                m.SetFloat("_UseAudioLink", 1f);
+                m.SetVector("_AudioLinkDefaultValue", new Vector4(0.9f, 0f, 0f, 0f));
+                m.SetFloat("_AudioLinkUVMode", 3f); // Mask mode
+                m.SetTexture("_AudioLinkMask", alMaskTex);
+                m.SetFloat("_AudioLinkMask_UVMode", maskUvMode);
+                m.SetFloat("_AudioLinkAsLocal", 0f);
+                m.SetTexture("_AudioLinkLocalMap", alLocalTex);
+                m.SetFloat("_AudioLink2Emission", 1f);
+                m.SetFloat("_UseEmission", 1f);
+                m.SetColor("_EmissionColor", new Color(0.1f, 0.95f, 1.0f, 1f));
+                m.SetFloat("_EmissionBlend", 1f);
+                return m;
+            }
+
+            Mesh quad = CreateUnityQuadMesh(8, "P16AlQuad");
+            Material refAl = MakeAudioLinkMat("P16AlRef");
+
+            // 1. DataTex 60KB (UV0 mask + UV3-conflicting mask)
+            var avDt = new GameObject("P16AlDtAvatar");
+            _createdObjects.Add(avDt);
+            Renderer rDt = AddQuadChild(avDt, "AlMesh", quad, MakeAudioLinkMat("P16AlDt", maskUvMode: 0));
+            Renderer rUv3Conflict = AddQuadChild(avDt, "AlUv3Mesh", quad, MakeAudioLinkMat("P16AlUv3Conflict", maskUvMode: 3));
+            var optDt = avDt.AddComponent<TexZeroAvatarOptimizer>();
+            optDt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optDt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            optDt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+            optDt.EnableImportanceUvRepack = true;
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avDt);
+
+            TexZeroBuildReport repDt = TexZeroPlugin.LastBuildReport;
+            Assert.AreEqual(2, repDt.ConvertedMaterials);
+            Assert.AreEqual("TexZero/lilToonDataTex", rDt.sharedMaterial.shader.name);
+            Assert.IsNotNull(rDt.sharedMaterial.GetTexture("_AudioLinkMask"), "_AudioLinkMask MUST be preserved!");
+            Assert.AreEqual(alMaskTex.name, rDt.sharedMaterial.GetTexture("_AudioLinkMask").name);
+            Assert.IsNotNull(rDt.sharedMaterial.GetTexture("_AudioLinkLocalMap"), "_AudioLinkLocalMap MUST be preserved!");
+            Assert.AreEqual(alLocalTex.name, rDt.sharedMaterial.GetTexture("_AudioLinkLocalMap").name);
+
+            TexZeroMaterialReportEntry eUv0 = repDt.Entries.Find(e => e.MaterialName.StartsWith("P16AlDt", StringComparison.Ordinal));
+            TexZeroMaterialReportEntry eUv3 = repDt.Entries.Find(e => e.MaterialName.StartsWith("P16AlUv3Conflict", StringComparison.Ordinal));
+            Assert.IsFalse(eUv0.UsedUv0Overwrite, "AudioLink on UV0 MUST disable UV0 overwrite!");
+            Assert.IsFalse(eUv3.UsedUvRepack, "AudioLink Mask on UV3 MUST disable UV Repack completely to avoid UV3 collision!");
+
+            // 2. Baked 60KB
+            var avBk = new GameObject("P16AlBkAvatar");
+            _createdObjects.Add(avBk);
+            Material srcBk = MakeAudioLinkMat("P16AlBk");
+            Renderer rBk = AddQuadChild(avBk, "AlMeshBk", quad, srcBk);
+            var optBk = avBk.AddComponent<TexZeroAvatarOptimizer>();
+            optBk.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optBk.DefaultMainTexMode = TexZeroMode.YCoCgResidual1024;
+            optBk.EnableImportanceUvRepack = true;
+            optBk.PreBakeOutputFolder = TempAssetDir + "/P16AlCache";
+            TexZeroBakedShaderEntry baked = TexZeroPackedShaderBaker.PreBakeMaterial(srcBk, optBk, false);
+            Assert.IsNotNull(baked);
+            AssertZeroShaderErrorsAndWarnings(baked.BakedShader);
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avBk);
+            Assert.IsNotNull(rBk.sharedMaterial.GetTexture("_AudioLinkMask"));
+            Assert.AreEqual(alMaskTex.name, rBk.sharedMaterial.GetTexture("_AudioLinkMask").name);
+
+            // 3. 3D GPU render parity with global _AudioTexture injected
+            Shader.SetGlobalTexture("_AudioTexture", globalAudioTex);
+            try
+            {
+                RgbaImage imgRef = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, refAl, 256);
+                RgbaImage imgDt = TexZeroBenchmarkRunner.RenderMeshWithMaterial(rDt.GetComponent<MeshFilter>().sharedMesh, rDt.sharedMaterial, 256);
+                RgbaImage imgBk = TexZeroBenchmarkRunner.RenderMeshWithMaterial(rBk.GetComponent<MeshFilter>().sharedMesh, rBk.sharedMaterial, 256);
+
+                // Verify right half (x=192) glows cyan while left half (x=64) does NOT (mask alignment!)
+                Float4 leftPx = imgDt.GetPixel(64, 128);
+                Float4 rightPx = imgDt.GetPixel(192, 128);
+                Assert.Greater(rightPx.Z - leftPx.Z, 0.25f, $"AudioLink mask right half should glow cyan vs left half! L={leftPx.Z:F2}, R={rightPx.Z:F2}");
+
+                QualityMetrics qDt = ImageMetrics.Compute(imgRef, imgDt);
+                QualityMetrics qBk = ImageMetrics.Compute(imgRef, imgBk);
+                Debug.Log($"[Phase16 AudioLink 3D Parity] DataTex PSNR={qDt.PsnrRgbDb:F2}dB(SSIM {qDt.Ssim:F4}) | Baked PSNR={qBk.PsnrRgbDb:F2}dB(SSIM {qBk.Ssim:F4})");
+                Assert.Greater(qDt.PsnrRgbDb, 32.0, $"AudioLink DataTex 3D parity too low: {qDt.PsnrRgbDb:F2}dB");
+                Assert.Greater(qBk.PsnrRgbDb, 32.0, $"AudioLink Baked 3D parity too low: {qBk.PsnrRgbDb:F2}dB");
+            }
+            finally
+            {
+                Shader.SetGlobalTexture("_AudioTexture", null);
+            }
         }
     }
 }

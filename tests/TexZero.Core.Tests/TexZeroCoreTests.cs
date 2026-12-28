@@ -2625,9 +2625,17 @@ namespace KitWorks.TexZero.Core.Tests
         [Fact]
         public void Phase15_LilToonPolicy_FeatureCompatibilityGuard_DetectsAllUnsupportedAndAllowsNative()
         {
-            // Clean snapshot with all natively supported Phase 15 features enabled -> 100% supported
+            // Clean snapshot with all natively supported Phase 15/16 features enabled -> 100% supported
             var supported = new TexZeroLilToonFeatureSnapshot
             {
+                UseAudioLink = true,
+                AudioLinkAnimated = true,
+                UseDissolve = true,
+                UseMain2ndDissolve = true,
+                UseMain3rdDissolve = true,
+                DissolveAnimated = true,
+                UseGlitter = true,
+                GlitterAnimated = true,
                 UseBump2ndMap = true,
                 UseEmission2nd = true,
                 UseMatCap2nd = true,
@@ -2643,15 +2651,9 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.True(ok.IsFullySupported);
             Assert.Empty(ok.UnsupportedFeatures);
 
-            // Each unsupported feature individually triggers exact skip code
+            // Each remaining unsupported feature individually triggers exact skip code
             var singleChecks = new (Action<TexZeroLilToonFeatureSnapshot> mutate, string tag)[]
             {
-                (s => s.UseAudioLink = true, "AudioLink"),
-                (s => s.AudioLinkAnimated = true, "AudioLink"),
-                (s => s.UseDissolve = true, "Dissolve"),
-                (s => s.UseMain2ndDissolve = true, "Dissolve"),
-                (s => s.DissolveAnimated = true, "Dissolve"),
-                (s => s.UseGlitter = true, "Glitter"),
                 (s => s.UseParallax = true, "Parallax"),
                 (s => s.UseAnisotropy = true, "Anisotropy"),
                 (s => s.UseMatCapCustomNormal = true, "MatCapCustomNormal"),
@@ -2672,11 +2674,11 @@ namespace KitWorks.TexZero.Core.Tests
                 Assert.Equal($"SkippedUnsupportedLilFeature({chk.tag})", res.SkipCode);
             }
 
-            // Combined AudioLink + Dissolve + Glitter
-            var combo = new TexZeroLilToonFeatureSnapshot { UseAudioLink = true, UseDissolve = true, UseGlitter = true };
+            // Combined Parallax + Anisotropy + DistanceFade
+            var combo = new TexZeroLilToonFeatureSnapshot { UseParallax = true, UseAnisotropy = true, UseDistanceFade = true };
             TexZeroFeatureCompatibilityResult comboRes = TexZeroLilToonPolicy.EvaluateFeatureCompatibility(combo);
             Assert.False(comboRes.IsFullySupported);
-            Assert.Equal("SkippedUnsupportedLilFeature(AudioLink+Dissolve+Glitter)", comboRes.SkipCode);
+            Assert.Equal("SkippedUnsupportedLilFeature(Parallax+Anisotropy+DistanceFade)", comboRes.SkipCode);
 
             // Effect renderer classifier
             Assert.True(TexZeroLilToonPolicy.IsEligibleMeshRendererTypeName("SkinnedMeshRenderer"));
@@ -2815,6 +2817,127 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Equal(4, avq.AlphaWidth);
             Float4 aEval = AdaptiveVqBc1Encoder.Evaluate(avq, 0.5f, 0.5f, bilinear: true);
             Assert.InRange(aEval.W, 0.45f, 0.55f);
+        }
+
+        [Fact]
+        public void Phase16_LilToonPolicy_RequiresOriginalUv0_ProtectsGlitterDissolveAudioLinkAndUv3()
+        {
+            // Clean snapshot -> UV0 overwrite allowed
+            Assert.False(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot()));
+            Assert.False(TexZeroLilToonPolicy.RequiresOriginalUv0(null));
+
+            // Glitter / AudioLink NOT using UV0 (e.g. UV1 / Rim mode) -> UV0 overwrite still allowed
+            Assert.False(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot
+            {
+                UseGlitter = true,
+                GlitterUsesUv0 = false,
+                UseAudioLink = true,
+                AudioLinkUsesUv0 = false
+            }));
+
+            // Each UV0-dependent feature forces UV3 fallback (disables UV0 overwrite)
+            Assert.True(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot { UseDissolve = true }));
+            Assert.True(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot { UseMain2ndDissolve = true }));
+            Assert.True(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot { UseMain3rdDissolve = true }));
+            Assert.True(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot { DissolveAnimated = true }));
+            Assert.True(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot { UseGlitter = true, GlitterUsesUv0 = true }));
+            Assert.True(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot { GlitterAnimated = true }));
+            Assert.True(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot { UseAudioLink = true, AudioLinkUsesUv0 = true }));
+            Assert.True(TexZeroLilToonPolicy.RequiresOriginalUv0(new TexZeroLilToonFeatureSnapshot { AudioLinkAnimated = true }));
+
+            // GuardPolicy recognizes Phase 16 animated properties
+            var g = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(g, "P16Anim", "material._DissolvePos.x", false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(g, "P16Anim", "material._GlitterParams1.z", false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(g, "P16Anim", "material._AudioLink2Emission", false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(g, "P16Anim", "material._AudioLinkMask_ScrollRotate.x", false);
+            Assert.True(g.IsPropertyAnimated("_DissolvePos"));
+            Assert.True(g.IsPropertyAnimated("_GlitterParams1"));
+            Assert.True(g.IsPropertyAnimated("_AudioLink2Emission"));
+            Assert.True(g.IsUvAnimatedForSlot("_AudioLinkMask"));
+        }
+
+        [Fact]
+        public void Phase16_BakedShaderGenerator_EmitsGlitterDissolveAudioLinkOnDemand_AndSpecializesPasses()
+        {
+            RgbaImage img = ProceduralTextureFactory.CreateSmoothGradient(128);
+            YCoCgResidualResult yres = YCoCgResidualEncoder.Encode(img, 64, 64, 32, 32768);
+
+            // 1. Unused material -> ZERO Glitter / Dissolve / AudioLink properties or defines emitted!
+            GeneratedBlobShaderInfo genClean = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p16_clean",
+                Variant = LilToonRenderVariant.TransparentOutline,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = yres,
+                ActiveFeatures = BakedLilFeatureMask.Shadow | BakedLilFeatureMask.Emission1st
+            });
+            Assert.DoesNotContain("_UseGlitter", genClean.ShaderSource);
+            Assert.DoesNotContain("_UseAudioLink", genClean.ShaderSource);
+            Assert.DoesNotContain("_DissolveParams", genClean.ShaderSource);
+            Assert.DoesNotContain("LIL_FEATURE_GLITTER", genClean.ShaderSource);
+            Assert.DoesNotContain("LIL_FEATURE_AUDIOLINK", genClean.ShaderSource);
+            Assert.DoesNotContain("LIL_FEATURE_DISSOLVE", genClean.ShaderSource);
+            Assert.DoesNotContain("LIL_FEATURE_LAYER_DISSOLVE", genClean.ShaderSource);
+
+            // 2. All 3 features active on TransparentOutline -> emitted cleanly & pass-specialized!
+            GeneratedBlobShaderInfo genAll = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p16_all3",
+                Variant = LilToonRenderVariant.TransparentOutline,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = yres,
+                ActiveFeatures = BakedLilFeatureMask.Shadow |
+                                 BakedLilFeatureMask.Main2nd | BakedLilFeatureMask.LayerDissolve |
+                                 BakedLilFeatureMask.Glitter | BakedLilFeatureMask.GlitterColorTex | BakedLilFeatureMask.GlitterShapeTex |
+                                 BakedLilFeatureMask.Dissolve | BakedLilFeatureMask.DissolveMask | BakedLilFeatureMask.DissolveNoiseMask |
+                                 BakedLilFeatureMask.AudioLink | BakedLilFeatureMask.AudioLinkMask | BakedLilFeatureMask.AudioLinkLocal | BakedLilFeatureMask.AudioLinkVertex
+            });
+
+            Assert.Contains("_UseGlitter", genAll.ShaderSource);
+            Assert.Contains("_GlitterColorTex", genAll.ShaderSource);
+            Assert.Contains("_GlitterShapeTex", genAll.ShaderSource);
+            Assert.Contains("_UseAudioLink", genAll.ShaderSource);
+            Assert.Contains("_AudioLinkMask", genAll.ShaderSource);
+            Assert.Contains("_AudioLinkLocalMap", genAll.ShaderSource);
+            Assert.Contains("_DissolveParams", genAll.ShaderSource);
+            Assert.Contains("_DissolveMask", genAll.ShaderSource);
+            Assert.Contains("_DissolveNoiseMask", genAll.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_DISSOLVE", genAll.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_DissolveMask", genAll.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_DissolveNoiseMask", genAll.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_LAYER_DISSOLVE", genAll.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_GLITTER", genAll.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_AUDIOLINK", genAll.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_AUDIOLINK_LOCAL", genAll.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_AUDIOLINK_VERTEX", genAll.ShaderSource);
+
+            // Pass specialization check: SHADOW_CASTER_OUTLINE must NOT define LIL_FEATURE_GLITTER or LIL_FEATURE_AUDIOLINK!
+            int shadowIdx = genAll.ShaderSource.IndexOf("Name \"SHADOW_CASTER_OUTLINE\"", StringComparison.Ordinal);
+            Assert.True(shadowIdx > 0);
+            string shadowBlock = genAll.ShaderSource.Substring(shadowIdx);
+            Assert.DoesNotContain("LIL_FEATURE_GLITTER", shadowBlock);
+            Assert.DoesNotContain("LIL_FEATURE_AUDIOLINK", shadowBlock);
+
+            // FORWARD_OUTLINE must NOT define LIL_FEATURE_GLITTER, but DOES include LIL_FEATURE_AUDIOLINK_VERTEX
+            int olIdx = genAll.ShaderSource.IndexOf("Name \"FORWARD_OUTLINE\"", StringComparison.Ordinal);
+            int faIdx = genAll.ShaderSource.IndexOf("Name \"FORWARD_ADD\"", StringComparison.Ordinal);
+            Assert.True(olIdx > 0 && faIdx > olIdx);
+            string olBlock = genAll.ShaderSource.Substring(olIdx, faIdx - olIdx);
+            Assert.DoesNotContain("LIL_FEATURE_GLITTER", olBlock);
+            Assert.Contains("LIL_FEATURE_AUDIOLINK_VERTEX", olBlock);
+
+            // 3. Opaque variant omits main LIL_FEATURE_DISSOLVE while keeping LIL_FEATURE_LAYER_DISSOLVE
+            GeneratedBlobShaderInfo genOpaque = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p16_opaque",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = yres,
+                ActiveFeatures = BakedLilFeatureMask.Main2nd | BakedLilFeatureMask.LayerDissolve | BakedLilFeatureMask.Dissolve
+            });
+            Assert.Contains("#define LIL_FEATURE_LAYER_DISSOLVE", genOpaque.ShaderSource);
+            Assert.DoesNotContain("#define LIL_FEATURE_DISSOLVE", genOpaque.ShaderSource);
         }
     }
 }
