@@ -38,36 +38,69 @@ namespace KitWorks.TexZero.Editor
             var result = new TexZeroAvatarGuardScanResult();
             if (avatarRoot == null) return result;
 
-            var controllers = new HashSet<RuntimeAnimatorController>();
-            var clips = new HashSet<AnimationClip>();
+            var controllerEntries = new List<(RuntimeAnimatorController controller, Transform pathRoot)>();
+            var uniqueControllers = new HashSet<RuntimeAnimatorController>();
+            var uniqueClips = new HashSet<AnimationClip>();
 
-            CollectControllersFromAvatar(avatarRoot, controllers);
-            result.ScannedControllers = controllers.Count;
-
-            foreach (RuntimeAnimatorController rac in controllers)
-            {
-                CollectClipsFromController(rac, clips);
-            }
-            result.ScannedClips = clips.Count;
+            CollectControllersFromAvatar(avatarRoot, controllerEntries, uniqueControllers);
+            result.ScannedControllers = uniqueControllers.Count;
 
             Transform rootT = avatarRoot.transform;
-            foreach (AnimationClip clip in clips)
+            var scannedPairs = new HashSet<(AnimationClip, Transform)>();
+
+            for (int c = 0; c < controllerEntries.Count; c++)
             {
-                if (clip == null) continue;
-                ScanClip(clip, rootT, result);
+                RuntimeAnimatorController rac = controllerEntries[c].controller;
+                Transform pathRoot = controllerEntries[c].pathRoot != null ? controllerEntries[c].pathRoot : rootT;
+                if (rac == null) continue;
+
+                var localClips = new HashSet<AnimationClip>();
+                CollectClipsFromController(rac, localClips);
+
+                foreach (AnimationClip clip in localClips)
+                {
+                    if (clip == null) continue;
+                    uniqueClips.Add(clip);
+                    if (scannedPairs.Add((clip, pathRoot)))
+                    {
+                        ScanClip(clip, pathRoot, rootT, result);
+                    }
+                }
             }
+            result.ScannedClips = uniqueClips.Count;
 
             return result;
         }
 
-        private static void CollectControllersFromAvatar(GameObject avatarRoot, HashSet<RuntimeAnimatorController> controllers)
+        private static void AddControllerEntry(
+            RuntimeAnimatorController rac,
+            Transform pathRoot,
+            List<(RuntimeAnimatorController controller, Transform pathRoot)> entries,
+            HashSet<RuntimeAnimatorController> uniqueControllers)
         {
-            // 1. All Animator components under avatar
+            if (rac == null) return;
+            uniqueControllers.Add(rac);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (entries[i].controller == rac && entries[i].pathRoot == pathRoot)
+                    return;
+            }
+            entries.Add((rac, pathRoot));
+        }
+
+        private static void CollectControllersFromAvatar(
+            GameObject avatarRoot,
+            List<(RuntimeAnimatorController controller, Transform pathRoot)> entries,
+            HashSet<RuntimeAnimatorController> uniqueControllers)
+        {
+            Transform rootT = avatarRoot.transform;
+
+            // 1. All Animator components under avatar (resolve relative to that Animator's own transform)
             Animator[] animators = avatarRoot.GetComponentsInChildren<Animator>(true);
             for (int i = 0; i < animators.Length; i++)
             {
                 if (animators[i] != null && animators[i].runtimeAnimatorController != null)
-                    controllers.Add(animators[i].runtimeAnimatorController);
+                    AddControllerEntry(animators[i].runtimeAnimatorController, animators[i].transform, entries, uniqueControllers);
             }
 
             // 2. VRCAvatarDescriptor (baseAnimationLayers + specialAnimationLayers) and ModularAvatarMergeAnimator via safe reflection
@@ -81,17 +114,62 @@ namespace KitWorks.TexZero.Editor
 
                 if (fullName == "VRC.SDK3.Avatars.Components.VRCAvatarDescriptor")
                 {
-                    ExtractVrcLayerControllers(c, t, "baseAnimationLayers", controllers);
-                    ExtractVrcLayerControllers(c, t, "specialAnimationLayers", controllers);
+                    ExtractVrcLayerControllers(c, t, "baseAnimationLayers", rootT, entries, uniqueControllers);
+                    ExtractVrcLayerControllers(c, t, "specialAnimationLayers", rootT, entries, uniqueControllers);
                 }
                 else if (fullName == "nadena.dev.modular_avatar.core.ModularAvatarMergeAnimator")
                 {
-                    ExtractMemberController(c, t, "animator", controllers);
+                    RuntimeAnimatorController rac = ExtractMemberController(c, t, "animator");
+                    if (rac != null)
+                    {
+                        Transform maPathRoot = ResolveModularAvatarMergeAnimatorPathRoot(c, t, rootT);
+                        AddControllerEntry(rac, maPathRoot, entries, uniqueControllers);
+                    }
                 }
             }
         }
 
-        private static void ExtractVrcLayerControllers(Component descriptor, Type type, string fieldName, HashSet<RuntimeAnimatorController> controllers)
+        private static Transform ResolveModularAvatarMergeAnimatorPathRoot(Component maComp, Type type, Transform avatarRoot)
+        {
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            try
+            {
+                // ModularAvatarMergeAnimator.pathMode: Relative (0) vs Absolute (1)
+                FieldInfo pmField = type.GetField("pathMode", flags);
+                if (pmField != null)
+                {
+                    object pmVal = pmField.GetValue(maComp);
+                    if (pmVal != null && string.Equals(pmVal.ToString(), "Absolute", StringComparison.OrdinalIgnoreCase))
+                        return avatarRoot;
+                }
+
+                // Check relativePathRoot (AvatarObjectReference) if set
+                FieldInfo relField = type.GetField("relativePathRoot", flags);
+                if (relField != null)
+                {
+                    object relObj = relField.GetValue(maComp);
+                    if (relObj != null)
+                    {
+                        MethodInfo getMethod = relObj.GetType().GetMethod("Get", new[] { typeof(Component) });
+                        if (getMethod != null && getMethod.Invoke(relObj, new object[] { maComp }) is GameObject targetGo && targetGo != null)
+                            return targetGo.transform;
+                    }
+                }
+                return maComp.transform;
+            }
+            catch
+            {
+                return avatarRoot;
+            }
+        }
+
+        private static void ExtractVrcLayerControllers(
+            Component descriptor,
+            Type type,
+            string fieldName,
+            Transform avatarRoot,
+            List<(RuntimeAnimatorController controller, Transform pathRoot)> entries,
+            HashSet<RuntimeAnimatorController> uniqueControllers)
         {
             const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
             object val = null;
@@ -112,25 +190,21 @@ namespace KitWorks.TexZero.Editor
                 if (ctrlField != null)
                 {
                     var rac = ctrlField.GetValue(layer) as RuntimeAnimatorController;
-                    if (rac != null) controllers.Add(rac);
+                    if (rac != null) AddControllerEntry(rac, avatarRoot, entries, uniqueControllers);
                 }
             }
         }
 
-        private static void ExtractMemberController(Component comp, Type type, string memberName, HashSet<RuntimeAnimatorController> controllers)
+        private static RuntimeAnimatorController ExtractMemberController(Component comp, Type type, string memberName)
         {
             const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
             FieldInfo fi = type.GetField(memberName, flags);
             if (fi != null && fi.GetValue(comp) is RuntimeAnimatorController racF)
-            {
-                controllers.Add(racF);
-                return;
-            }
+                return racF;
             PropertyInfo pi = type.GetProperty(memberName, flags);
             if (pi != null && pi.GetValue(comp) is RuntimeAnimatorController racP)
-            {
-                controllers.Add(racP);
-            }
+                return racP;
+            return null;
         }
 
         private static void CollectClipsFromController(RuntimeAnimatorController rac, HashSet<AnimationClip> clips)
@@ -217,38 +291,57 @@ namespace KitWorks.TexZero.Editor
             }
         }
 
-        private static void ScanClip(AnimationClip clip, Transform avatarRoot, TexZeroAvatarGuardScanResult result)
+        private static void ScanClip(AnimationClip clip, Transform pathRoot, Transform avatarRoot, TexZeroAvatarGuardScanResult result)
         {
             EditorCurveBinding[] objBindings = AnimationUtility.GetObjectReferenceCurveBindings(clip);
             for (int i = 0; i < objBindings.Length; i++)
             {
                 EditorCurveBinding b = objBindings[i];
                 if (string.IsNullOrEmpty(b.propertyName)) continue;
+
                 Match m = MaterialSlotRegex.Match(b.propertyName);
-                if (!m.Success) continue;
-
-                int slotIdx = int.Parse(m.Groups[1].Value);
-                Renderer r = ResolveRenderer(avatarRoot, b.path, b.type);
-                if (r == null) continue;
-
-                Material[] mats = r.sharedMaterials;
-                if (mats != null && slotIdx >= 0 && slotIdx < mats.Length && mats[slotIdx] != null)
+                if (m.Success)
                 {
-                    TexZeroMaterialGuardInfo info = GetOrCreate(result, mats[slotIdx]);
-                    TexZeroGuardPolicy.RecordAnimatedBinding(info, clip.name, b.propertyName, isObjectReferenceCurve: true);
+                    int slotIdx = int.Parse(m.Groups[1].Value);
+                    Renderer r = ResolveRendererWithFallback(pathRoot, avatarRoot, b.path, b.type);
+                    if (r != null)
+                    {
+                        Material[] mats = r.sharedMaterials;
+                        if (mats != null && slotIdx >= 0 && slotIdx < mats.Length && mats[slotIdx] != null)
+                        {
+                            TexZeroMaterialGuardInfo info = GetOrCreate(result, mats[slotIdx]);
+                            TexZeroGuardPolicy.RecordAnimatedBinding(info, clip.name, b.propertyName, isObjectReferenceCurve: true);
+                        }
+                    }
+
+                    // ALWAYS mark any replacement materials referenced in PPtr keyframes (even if path target is moved/reparented)
+                    ObjectReferenceKeyframe[] keys = AnimationUtility.GetObjectReferenceCurve(clip, b);
+                    if (keys != null)
+                    {
+                        for (int k = 0; k < keys.Length; k++)
+                        {
+                            if (keys[k].value is Material swapMat)
+                            {
+                                TexZeroMaterialGuardInfo swapInfo = GetOrCreate(result, swapMat);
+                                TexZeroGuardPolicy.RecordAnimatedBinding(swapInfo, clip.name, b.propertyName, isObjectReferenceCurve: true);
+                            }
+                        }
+                    }
+                    continue;
                 }
 
-                // Also mark any replacement materials referenced in the PPtr keyframes
-                ObjectReferenceKeyframe[] keys = AnimationUtility.GetObjectReferenceCurve(clip, b);
-                if (keys != null)
+                // Also detect PPtrCurve texture swaps on material properties (e.g. material._MainTex)
+                if (b.propertyName.StartsWith("material.", StringComparison.Ordinal))
                 {
-                    for (int k = 0; k < keys.Length; k++)
+                    Renderer r = ResolveRendererWithFallback(pathRoot, avatarRoot, b.path, b.type);
+                    if (r == null) continue;
+                    Material[] mats = r.sharedMaterials;
+                    if (mats == null) continue;
+                    for (int sm = 0; sm < mats.Length; sm++)
                     {
-                        if (keys[k].value is Material swapMat)
-                        {
-                            TexZeroMaterialGuardInfo swapInfo = GetOrCreate(result, swapMat);
-                            TexZeroGuardPolicy.RecordAnimatedBinding(swapInfo, clip.name, b.propertyName, isObjectReferenceCurve: true);
-                        }
+                        if (mats[sm] == null) continue;
+                        TexZeroMaterialGuardInfo info = GetOrCreate(result, mats[sm]);
+                        TexZeroGuardPolicy.RecordAnimatedBinding(info, clip.name, b.propertyName, isObjectReferenceCurve: true);
                     }
                 }
             }
@@ -260,7 +353,7 @@ namespace KitWorks.TexZero.Editor
                 if (string.IsNullOrEmpty(b.propertyName) || !b.propertyName.StartsWith("material.", StringComparison.Ordinal))
                     continue;
 
-                Renderer r = ResolveRenderer(avatarRoot, b.path, b.type);
+                Renderer r = ResolveRendererWithFallback(pathRoot, avatarRoot, b.path, b.type);
                 if (r == null) continue;
 
                 Material[] mats = r.sharedMaterials;
@@ -272,6 +365,15 @@ namespace KitWorks.TexZero.Editor
                     TexZeroGuardPolicy.RecordAnimatedBinding(info, clip.name, b.propertyName, isObjectReferenceCurve: false);
                 }
             }
+        }
+
+        private static Renderer ResolveRendererWithFallback(Transform primaryRoot, Transform avatarRoot, string path, Type bindingType)
+        {
+            Renderer r = ResolveRenderer(primaryRoot, path, bindingType);
+            if (r != null) return r;
+            if (avatarRoot != null && avatarRoot != primaryRoot)
+                return ResolveRenderer(avatarRoot, path, bindingType);
+            return null;
         }
 
         private static Renderer ResolveRenderer(Transform root, string path, Type bindingType)

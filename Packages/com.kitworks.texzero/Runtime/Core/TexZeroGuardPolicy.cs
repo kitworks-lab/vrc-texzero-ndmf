@@ -6,14 +6,17 @@ namespace KitWorks.TexZero.Core
     public sealed class TexZeroMaterialGuardInfo
     {
         public bool HasMaterialSwap;
+        public bool HasMainTexTextureSwap;
         public bool HasMainTexUvAnimation;
         public bool HasEmissionUvAnimation;
+        public readonly HashSet<string> SwappedTextureProperties = new HashSet<string>(StringComparer.Ordinal);
         public readonly HashSet<string> AnimatedProperties = new HashSet<string>(StringComparer.Ordinal);
         public readonly List<string> TriggerClips = new List<string>();
         public readonly List<string> Reasons = new List<string>();
 
         public bool HasAnyGuard =>
-            HasMaterialSwap || HasMainTexUvAnimation || HasEmissionUvAnimation || AnimatedProperties.Count > 0;
+            HasMaterialSwap || HasMainTexTextureSwap || HasMainTexUvAnimation || HasEmissionUvAnimation ||
+            SwappedTextureProperties.Count > 0 || AnimatedProperties.Count > 0;
 
         public void AddClip(string clipName)
         {
@@ -27,15 +30,26 @@ namespace KitWorks.TexZero.Core
                 Reasons.Add(reason);
         }
 
+        public bool IsTextureSwapped(string texPropertyName)
+        {
+            if (string.IsNullOrEmpty(texPropertyName)) return false;
+            return HasMaterialSwap || SwappedTextureProperties.Contains(texPropertyName);
+        }
+
         public bool IsPropertyAnimated(string shaderPropertyName)
         {
             if (string.IsNullOrEmpty(shaderPropertyName)) return false;
             if (AnimatedProperties.Contains(shaderPropertyName)) return true;
             // Color curves in Unity AnimationClip appear as "_Color.r", "_Color.g", "_Color.b", "_Color.a"
+            // Vector4 / ST curves appear as ".x", ".y", ".z", ".w"
             if (AnimatedProperties.Contains(shaderPropertyName + ".r") ||
                 AnimatedProperties.Contains(shaderPropertyName + ".g") ||
                 AnimatedProperties.Contains(shaderPropertyName + ".b") ||
-                AnimatedProperties.Contains(shaderPropertyName + ".a"))
+                AnimatedProperties.Contains(shaderPropertyName + ".a") ||
+                AnimatedProperties.Contains(shaderPropertyName + ".x") ||
+                AnimatedProperties.Contains(shaderPropertyName + ".y") ||
+                AnimatedProperties.Contains(shaderPropertyName + ".z") ||
+                AnimatedProperties.Contains(shaderPropertyName + ".w"))
                 return true;
             return false;
         }
@@ -47,16 +61,8 @@ namespace KitWorks.TexZero.Core
             if (texPropertyName == "_EmissionMap" && HasEmissionUvAnimation) return true;
             string st = texPropertyName + "_ST";
             string sr = texPropertyName + "_ScrollRotate";
-            return AnimatedProperties.Contains(st) ||
-                   AnimatedProperties.Contains(st + ".x") ||
-                   AnimatedProperties.Contains(st + ".y") ||
-                   AnimatedProperties.Contains(st + ".z") ||
-                   AnimatedProperties.Contains(st + ".w") ||
-                   AnimatedProperties.Contains(sr) ||
-                   AnimatedProperties.Contains(sr + ".x") ||
-                   AnimatedProperties.Contains(sr + ".y") ||
-                   AnimatedProperties.Contains(sr + ".z") ||
-                   AnimatedProperties.Contains(sr + ".w");
+            string so = texPropertyName + "ScaleOffset";
+            return IsPropertyAnimated(st) || IsPropertyAnimated(sr) || IsPropertyAnimated(so);
         }
 
         public string BuildSummaryLabel()
@@ -91,11 +97,28 @@ namespace KitWorks.TexZero.Core
         {
             if (info == null || string.IsNullOrEmpty(bindingPropertyName)) return;
 
-            if (isObjectReferenceCurve && bindingPropertyName.StartsWith("m_Materials.Array.data[", StringComparison.Ordinal))
+            if (isObjectReferenceCurve)
             {
-                info.HasMaterialSwap = true;
-                info.AddClip(clipName);
-                info.AddReason("Material swap (" + bindingPropertyName + ")");
+                if (bindingPropertyName.StartsWith("m_Materials.Array.data[", StringComparison.Ordinal))
+                {
+                    info.HasMaterialSwap = true;
+                    info.AddClip(clipName);
+                    info.AddReason("Material swap (" + bindingPropertyName + ")");
+                    return;
+                }
+                if (bindingPropertyName.StartsWith("material.", StringComparison.Ordinal))
+                {
+                    string texProp = bindingPropertyName.Substring("material.".Length);
+                    if (!string.IsNullOrEmpty(texProp))
+                    {
+                        info.SwappedTextureProperties.Add(texProp);
+                        info.AnimatedProperties.Add(texProp);
+                        info.AddClip(clipName);
+                        if (texProp == "_MainTex" || texProp == "_BaseMap" || texProp == "_BaseColorMap")
+                            info.HasMainTexTextureSwap = true;
+                        info.AddReason("Texture swap (" + texProp + ")");
+                    }
+                }
                 return;
             }
 
@@ -122,7 +145,14 @@ namespace KitWorks.TexZero.Core
                 info.HasEmissionUvAnimation = true;
                 info.AddReason("Emission UV anim (" + baseProp + ")");
             }
-            else if (baseProp == "_Color" || baseProp == "_EmissionColor" || baseProp == "_ShadowColor" ||
+            else if (baseProp == "_AlphaMask_ST" || baseProp == "_AlphaMask_ScrollRotate" || baseProp == "_AlphaMaskScaleOffset" ||
+                     baseProp == "_BumpMap_ST" || baseProp == "_OutlineTex_ST")
+            {
+                info.AddReason("Secondary UV anim (" + baseProp + ")");
+            }
+            else if (baseProp == "_Color" || baseProp == "_EmissionColor" || baseProp == "_EmissionStrength" ||
+                     baseProp == "_EmissionMainStrength" || baseProp == "_Emission2ndColor" || baseProp == "_Emission2ndBlend" ||
+                     baseProp == "_Cutoff" || baseProp == "_ShadowColor" || baseProp == "_MainTexHSVG" ||
                      baseProp == "_UseBumpMap" || baseProp == "_UseBump2ndMap" || baseProp == "_BumpScale" ||
                      baseProp == "_UseEmission" || baseProp == "_UseEmission2nd" || baseProp == "_EmissionBlend" ||
                      baseProp == "_MatCapBlend" || baseProp == "_ShadowStrength" || baseProp == "_RimColor" ||
@@ -135,9 +165,10 @@ namespace KitWorks.TexZero.Core
 
         /// <summary>
         /// Evaluates how Animator Guard constrains the requested main texture mode.
-        /// - Material swap -> forces KeepTexture (protecting runtime material switch).
-        /// - MainTex UV animation -> forbids VertexColorBake (incompatible with UV scrolling/offset) and disables Active-UV Crop.
-        /// - Animated _Color -> SAFE for all TexZero modes because TexZero keeps _TZ_SolidColor separate and multiplies fd.col *= _Color!
+        /// - Material swap / MainTex texture swap -> forces KeepTexture (protecting runtime switch).
+        /// - MainTex UV animation -> forbids VertexColorBake and disables UV Repack + Active-UV Crop.
+        /// - Animated _Color / _Cutoff / _EmissionColor / _OutlineColor / _OutlineWidth -> SAFE for TexZero modes
+        ///   because TexZero keeps these shader properties live and never constant-folds them!
         /// </summary>
         public static TexZeroMode ApplyMainTexGuard(
             TexZeroMode candidateMode,
@@ -158,6 +189,13 @@ namespace KitWorks.TexZero.Core
                 return TexZeroMode.KeepTexture;
             }
 
+            if (guard.HasMainTexTextureSwap)
+            {
+                disableActiveUvCrop = true;
+                guardNote = "Protected by Animator Guard: _MainTex texture swap detected";
+                return TexZeroMode.KeepTexture;
+            }
+
             if (guard.HasMainTexUvAnimation)
             {
                 disableActiveUvCrop = true;
@@ -166,10 +204,57 @@ namespace KitWorks.TexZero.Core
                     guardNote = "Animator Guard avoided VertexColorBake due to _MainTex UV animation (using KeepTexture)";
                     return TexZeroMode.KeepTexture;
                 }
-                guardNote = "Animator Guard disabled Active-UV Crop due to _MainTex UV animation";
+                guardNote = "Animator Guard disabled UV Repack & Active-UV Crop due to _MainTex UV animation";
             }
 
             return candidateMode;
+        }
+
+        public static bool CanBakeSecondarySlot(TexZeroMaterialGuardInfo guard, bool respectGuards, string texPropertyName)
+        {
+            if (!respectGuards || guard == null) return true;
+            if (guard.HasMaterialSwap || guard.IsTextureSwapped(texPropertyName)) return false;
+            return true;
+        }
+
+        public static bool CanStripOrFoldAlphaMask(TexZeroMaterialGuardInfo guard, bool respectGuards)
+        {
+            if (!respectGuards || guard == null) return true;
+            if (guard.HasMaterialSwap || guard.IsTextureSwapped("_AlphaMask")) return false;
+            if (guard.IsUvAnimatedForSlot("_AlphaMask")) return false;
+            if (guard.IsPropertyAnimated("_AlphaMaskMode") ||
+                guard.IsPropertyAnimated("_AlphaMaskValue") ||
+                guard.IsPropertyAnimated("_AlphaMaskScale"))
+                return false;
+            return true;
+        }
+
+        public static bool CanStripOrFoldEmission(
+            TexZeroMaterialGuardInfo guard,
+            bool respectGuards,
+            string texPropertyName,
+            string togglePropertyName,
+            string colorPropertyName,
+            bool isSecondaryEmission = false)
+        {
+            if (!respectGuards || guard == null) return true;
+            if (guard.HasMaterialSwap || guard.IsTextureSwapped(texPropertyName)) return false;
+            if (guard.IsUvAnimatedForSlot(texPropertyName)) return false;
+            if (guard.IsPropertyAnimated(togglePropertyName) || guard.IsPropertyAnimated(colorPropertyName)) return false;
+            if (!isSecondaryEmission)
+            {
+                if (guard.IsPropertyAnimated("_EmissionBlend") ||
+                    guard.IsPropertyAnimated("_EmissionStrength") ||
+                    guard.IsPropertyAnimated("_EmissionMainStrength"))
+                    return false;
+            }
+            else
+            {
+                if (guard.IsPropertyAnimated("_Emission2ndBlend") ||
+                    guard.IsPropertyAnimated("_Emission2ndMainStrength"))
+                    return false;
+            }
+            return true;
         }
 
         /// <summary>

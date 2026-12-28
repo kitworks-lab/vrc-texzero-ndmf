@@ -693,10 +693,12 @@ namespace KitWorks.TexZero.Editor
             if ((mat.HasProperty("_MainGradationStrength") && mat.GetFloat("_MainGradationStrength") > 1e-4f) || anim("_MainGradationStrength"))
                 f |= BakedLilFeatureMask.MainGradationMap;
 
-            if (IsFeatureActive(mat, "_AlphaMaskMode") || isBaked("_AlphaMask") || anim("_AlphaMaskMode"))
+            if (IsFeatureActive(mat, "_AlphaMaskMode") || isBaked("_AlphaMask") ||
+                anim("_AlphaMaskMode") || anim("_AlphaMaskValue") || anim("_AlphaMaskScale") ||
+                anim("_AlphaMask_ST") || anim("_AlphaMaskScaleOffset"))
                 f |= BakedLilFeatureMask.AlphaMask;
 
-            if (IsFeatureActive(mat, "_UseShadow") || anim("_UseShadow"))
+            if (IsFeatureActive(mat, "_UseShadow") || anim("_UseShadow") || anim("_ShadowColor") || anim("_ShadowStrength"))
             {
                 f |= BakedLilFeatureMask.Shadow;
                 if ((mat.HasProperty("_Shadow3rdColor") && mat.GetColor("_Shadow3rdColor").a > 1e-4f) || anim("_Shadow3rdColor"))
@@ -723,22 +725,23 @@ namespace KitWorks.TexZero.Editor
                 if (hasTex("_ReflectionColorTex")) f |= BakedLilFeatureMask.ReflectionColorTex;
             }
 
-            if (IsFeatureActive(mat, "_UseMatCap") || anim("_UseMatCap"))
+            if (IsFeatureActive(mat, "_UseMatCap") || anim("_UseMatCap") || anim("_MatCapBlend"))
             {
                 f |= BakedLilFeatureMask.MatCap;
                 if (hasTex("_MatCapTex")) f |= BakedLilFeatureMask.MatCapTex;
                 if (hasTex("_MatCapBlendMask") || isBaked("_MatCapBlendMask")) f |= BakedLilFeatureMask.MatCapBlendMask;
             }
 
-            if (IsFeatureActive(mat, "_UseRim") || anim("_UseRim"))
+            if (IsFeatureActive(mat, "_UseRim") || anim("_UseRim") || anim("_RimColor"))
             {
                 f |= BakedLilFeatureMask.RimLight;
                 if (hasTex("_RimColorTex") || isBaked("_RimColorTex")) f |= BakedLilFeatureMask.RimColorTex;
             }
 
             bool willStripEmission = plan.EmissionPolicy == TexZeroEmissionPolicy.Strip &&
-                TexZeroGuardPolicy.CanStripFeatureToggle(g, plan.RespectGuard, "_UseEmission", "_EmissionColor");
-            if (!willStripEmission && (IsFeatureActive(mat, "_UseEmission") || anim("_UseEmission")))
+                TexZeroGuardPolicy.CanStripOrFoldEmission(g, plan.RespectGuard, "_EmissionMap", "_UseEmission", "_EmissionColor", isSecondaryEmission: false);
+            if (!willStripEmission && (IsFeatureActive(mat, "_UseEmission") || anim("_UseEmission") ||
+                anim("_EmissionColor") || anim("_EmissionBlend") || anim("_EmissionStrength") || anim("_EmissionMainStrength")))
             {
                 f |= BakedLilFeatureMask.Emission1st;
                 if (hasTex("_EmissionMap") || isBaked("_EmissionMap")) f |= BakedLilFeatureMask.EmissionMap;
@@ -746,8 +749,9 @@ namespace KitWorks.TexZero.Editor
             }
 
             bool willStripBump = plan.NormalPolicy == TexZeroNormalPolicy.StripToFlat &&
-                TexZeroGuardPolicy.CanStripFeatureToggle(g, plan.RespectGuard, "_UseBumpMap", "_BumpScale");
-            if (!willStripBump && (IsFeatureActive(mat, "_UseBumpMap") || anim("_UseBumpMap")) && (hasTex("_BumpMap") || isBaked("_BumpMap")))
+                TexZeroGuardPolicy.CanStripFeatureToggle(g, plan.RespectGuard, "_UseBumpMap", "_BumpScale") &&
+                TexZeroGuardPolicy.CanBakeSecondarySlot(g, plan.RespectGuard, "_BumpMap");
+            if (!willStripBump && (IsFeatureActive(mat, "_UseBumpMap") || anim("_UseBumpMap") || anim("_BumpScale")) && (hasTex("_BumpMap") || isBaked("_BumpMap")))
             {
                 f |= BakedLilFeatureMask.Normal1st | BakedLilFeatureMask.BumpMap;
             }
@@ -1392,6 +1396,7 @@ namespace KitWorks.TexZero.Editor
         {
             // 1. Normal map (_BumpMap) -> Phase 6 4x4 BC5 / VQ-BC5 (128..192px in 4-8 KB!)
             if (plan.NormalPolicy == TexZeroNormalPolicy.BakeToPackedNormal &&
+                TexZeroGuardPolicy.CanBakeSecondarySlot(plan.Guard, plan.RespectGuard, "_BumpMap") &&
                 IsFeatureActive(mat, "_UseBumpMap") &&
                 mat.HasProperty("_BumpMap") &&
                 mat.GetTexture("_BumpMap") is Texture2D bumpTex)
@@ -1412,6 +1417,7 @@ namespace KitWorks.TexZero.Editor
 
             // 2. Emission map (_EmissionMap)
             if (plan.EmissionPolicy == TexZeroEmissionPolicy.BakeToShader &&
+                TexZeroGuardPolicy.CanBakeSecondarySlot(plan.Guard, plan.RespectGuard, "_EmissionMap") &&
                 IsFeatureActive(mat, "_UseEmission") &&
                 mat.HasProperty("_EmissionMap") &&
                 mat.GetTexture("_EmissionMap") is Texture2D emiTex)
@@ -1420,7 +1426,7 @@ namespace KitWorks.TexZero.Editor
                 if (eImg != null)
                 {
                     SecondaryScalarReduction red = SecondarySlotEncoder.AnalyzeForReduction(eImg, constantTol);
-                    if (!red.IsConstant || !TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, "_EmissionColor"))
+                    if (!red.IsConstant || !TexZeroGuardPolicy.CanStripOrFoldEmission(plan.Guard, plan.RespectGuard, "_EmissionMap", "_UseEmission", "_EmissionColor", isSecondaryEmission: false))
                     {
                         plan.BakedSecondarySlots.Add(new TexZeroSecondarySlotPlan
                         {
@@ -1442,6 +1448,7 @@ namespace KitWorks.TexZero.Editor
                 {
                     SecondarySlotSpec spec = SecondaryMaskSlots[i];
                     if (!spec.SupportsBlobBake || !mat.HasProperty(spec.TexProp)) continue;
+                    if (!TexZeroGuardPolicy.CanBakeSecondarySlot(plan.Guard, plan.RespectGuard, spec.TexProp)) continue;
                     if (spec.TexProp == "_OutlineWidthMask" &&
                         plan.RenderVariant != LilToonRenderVariant.OpaqueOutline &&
                         plan.RenderVariant != LilToonRenderVariant.CutoutOutline &&
@@ -1460,7 +1467,10 @@ namespace KitWorks.TexZero.Editor
                     if (img == null) continue;
 
                     SecondaryScalarReduction red = SecondarySlotEncoder.AnalyzeForReduction(img, constantTol);
-                    if (red.IsConstant && TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp))
+                    bool canFold = spec.IsAlphaMask
+                        ? TexZeroGuardPolicy.CanStripOrFoldAlphaMask(plan.Guard, plan.RespectGuard)
+                        : TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp);
+                    if (red.IsConstant && canFold)
                         continue; // Constant mask will be folded cleanly to 0 bytes instead of wasting blob space!
 
                     plan.BakedSecondarySlots.Add(new TexZeroSecondarySlotPlan
@@ -1547,7 +1557,7 @@ namespace KitWorks.TexZero.Editor
 
                 if (spec.IsAlphaMask)
                 {
-                    if (TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, "_AlphaMaskMode", "_AlphaMaskValue"))
+                    if (TexZeroGuardPolicy.CanStripOrFoldAlphaMask(plan.Guard, plan.RespectGuard))
                     {
                         if (red.MeanRed >= 0.95f)
                         {
@@ -1572,10 +1582,12 @@ namespace KitWorks.TexZero.Editor
                     continue;
                 }
 
-                // Check FX Animator Guard before mutating paired property
-                if (!TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp))
+                // Check FX Animator Guard before mutating paired property or swapping/UV-animated texture slot
+                if (!TexZeroGuardPolicy.CanBakeSecondarySlot(plan.Guard, plan.RespectGuard, spec.TexProp) ||
+                    (plan.RespectGuard && plan.Guard != null && plan.Guard.IsUvAnimatedForSlot(spec.TexProp)) ||
+                    !TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp))
                 {
-                    notes.Add($"Guard blocked folding {spec.TexProp} (animated {spec.ColorOrFloatProp})");
+                    notes.Add($"Guard blocked folding {spec.TexProp} (animated {spec.ColorOrFloatProp}/UV/swap)");
                     continue;
                 }
 
@@ -1622,9 +1634,11 @@ namespace KitWorks.TexZero.Editor
 
             if (!shouldStrip) return;
 
-            if (!TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, scaleProp))
+            if (!TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, scaleProp) ||
+                !TexZeroGuardPolicy.CanBakeSecondarySlot(plan.Guard, plan.RespectGuard, texProp) ||
+                (plan.RespectGuard && plan.Guard != null && plan.Guard.IsUvAnimatedForSlot(texProp)))
             {
-                notes.Add($"Guard kept {texProp} (animated {useProp}/{scaleProp})");
+                notes.Add($"Guard kept {texProp} (animated {useProp}/{scaleProp}/UV)");
                 return;
             }
 
@@ -1651,9 +1665,10 @@ namespace KitWorks.TexZero.Editor
             Texture2D emiTex = mat.GetTexture(texProp) as Texture2D;
             if (emiTex == null) return;
 
+            bool isSecEmi = texProp == "_Emission2ndMap";
             if (plan.EmissionPolicy == TexZeroEmissionPolicy.Strip || !IsFeatureActive(mat, useProp))
             {
-                if (!TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, colorProp))
+                if (!TexZeroGuardPolicy.CanStripOrFoldEmission(plan.Guard, plan.RespectGuard, texProp, useProp, colorProp, isSecEmi))
                 {
                     notes.Add($"Guard blocked stripping {texProp}");
                     return;
@@ -1675,9 +1690,9 @@ namespace KitWorks.TexZero.Editor
 
             if (!red.IsConstant && !allowReduce) return;
 
-            if (!TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, colorProp))
+            if (!TexZeroGuardPolicy.CanStripOrFoldEmission(plan.Guard, plan.RespectGuard, texProp, useProp, colorProp, isSecEmi))
             {
-                notes.Add($"Guard blocked folding {texProp} (animated {colorProp})");
+                notes.Add($"Guard blocked folding {texProp} (animated {colorProp}/strength/UV)");
                 return;
             }
 
