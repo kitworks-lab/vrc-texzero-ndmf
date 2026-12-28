@@ -388,23 +388,36 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.EndHorizontal();
 
             EditorGUILayout.BeginHorizontal();
-            if (DrawPresetButton("Tex2D 512 + Crisp v2 (0-Bake)", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max512))
-                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max512, TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
-            if (DrawPresetButton("Tex2D 256 + Crisp v2 (0-Bake)", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max256))
-                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max256, TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
-            if (DrawPresetButton("Tex2D Keep + Crisp v2 (0-Bake)", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.KeepOriginal))
-                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.KeepOriginal, TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
+            if (DrawPresetButton("Tex2D 512 + Crisp v2 (0-Bake)", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max512 && optimizer.SuperResMode == TexZeroSuperResMode.Off && optimizer.MicroNormalStrength <= 0.001f))
+                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max512, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: false);
+            if (DrawPresetButton("Tex2D 512 + Crisp v2 + RCAS/MN/PD", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max512 && optimizer.SuperResMode != TexZeroSuperResMode.Off))
+                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max512, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: true);
+            if (DrawPresetButton("Tex2D 1024 + Crisp v2", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max1024))
+                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max1024, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: false);
+            if (DrawPresetButton("Tex2D 256 + Crisp v2", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max256))
+                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max256, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: false);
+            if (DrawPresetButton("Tex2D Keep + Crisp v2", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.KeepOriginal))
+                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.KeepOriginal, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: false);
             EditorGUILayout.EndHorizontal();
             EditorGUILayout.EndVertical();
         }
 
-        private void ApplyTex2DCrispPreset(TexZeroAvatarOptimizer optimizer, TexZeroTex2DTargetResolution targetRes, TexZeroCrispBoundaryVersion ver)
+        private void ApplyTex2DCrispPreset(
+            TexZeroAvatarOptimizer optimizer,
+            TexZeroTex2DTargetResolution targetRes,
+            TexZeroCrispBoundaryVersion ver,
+            bool enableEnhanced = false)
         {
             Undo.RecordObject(optimizer, "Apply Tex2DCrispEdge Preset");
             optimizer.DefaultMainTexMode = TexZeroMode.Tex2DCrispEdge;
             optimizer.DefaultTex2DCrispTargetRes = targetRes;
             optimizer.EnableCrispColorBoundary = true;
             optimizer.CrispBoundaryVersion = ver;
+            optimizer.SuperResMode = enableEnhanced ? TexZeroSuperResMode.RcasOnly : TexZeroSuperResMode.Off;
+            optimizer.SuperResStrength = enableEnhanced ? 0.45f : 0.65f;
+            optimizer.MicroNormalStrength = enableEnhanced ? 0.30f : 0.0f;
+            optimizer.ProceduralDetailMode = enableEnhanced ? TexZeroProceduralDetailMode.AutoByMaterial : TexZeroProceduralDetailMode.Off;
+            optimizer.ProceduralDetailStrength = enableEnhanced ? 0.40f : 0.45f;
             for (int i = 0; i < _rows.Count; i++)
             {
                 TexZeroMaterialRule rule = optimizer.GetOrCreateRule(_rows[i].Material);
@@ -414,6 +427,9 @@ namespace KitWorks.TexZero.Editor
                 rule.OverrideCrispColorBoundary = false;
                 rule.EnableCrispColorBoundary = true;
                 rule.CrispBoundaryVersion = ver;
+                rule.OverrideSuperRes = false;
+                rule.OverrideMicroNormal = false;
+                rule.OverrideProceduralDetail = false;
             }
             EditorUtility.SetDirty(optimizer);
             ScanAvatar(optimizer);

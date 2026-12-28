@@ -74,6 +74,9 @@ namespace KitWorks.TexZero.Editor
             set => EditorPrefs.SetBool(LowPriorityAddPrefKey, value);
         }
 
+        /// <summary>Diagnostics/benchmarking only: reproduces Phase 11 variant stripper behavior (before Phase 12 stereo/ShadowCaster stripping).</summary>
+        public static bool DiagnosticLegacyPhase11Stripper = false;
+
         // Empirical build statistics for reporting & tests
         public static int LastBuildInputVariants { get; private set; }
         public static int LastBuildStrippedVariants { get; private set; }
@@ -121,9 +124,14 @@ namespace KitWorks.TexZero.Editor
                 if (!string.IsNullOrEmpty(kwName))
                 {
                     LastSeenKeywords.Add(kwName);
-                    if (isShadowCaster && string.Equals(kwName, "STEREO_INSTANCING_ON", StringComparison.Ordinal))
+                    if (!DiagnosticLegacyPhase11Stripper && isShadowCaster && string.Equals(kwName, "STEREO_INSTANCING_ON", StringComparison.Ordinal))
                         return true;
                     if (ProtectedKeywordSet.Contains(kwName)) continue;
+                    if (DiagnosticLegacyPhase11Stripper &&
+                        (string.Equals(kwName, "UNITY_SINGLE_PASS_STEREO", StringComparison.Ordinal) ||
+                         string.Equals(kwName, "STEREO_MULTIVIEW_ON", StringComparison.Ordinal) ||
+                         string.Equals(kwName, "LOD_FADE_CROSSFADE", StringComparison.Ordinal)))
+                        continue;
                     if (StripKeywordSet.Contains(kwName)) return true;
                     if (stripLowAdd && LowPriorityAddKeywordSet.Contains(kwName)) return true;
                 }

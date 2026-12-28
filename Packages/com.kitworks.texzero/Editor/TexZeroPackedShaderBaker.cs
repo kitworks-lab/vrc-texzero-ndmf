@@ -23,6 +23,8 @@ namespace KitWorks.TexZero.Editor
         public static bool DiagnosticDisableAdaptiveYCoCg = false;
         /// <summary>Diagnostics/benchmarking only: disables Phase 12 split constant arrays for strict A/B FXC comparison.</summary>
         public static bool DiagnosticDisableSplitArrays = false;
+        /// <summary>Diagnostics/benchmarking only: reproduces Phase 11 160-variant unified-blob FXC build for strict same-session A/B benchmarking.</summary>
+        public static bool DiagnosticLegacyPhase11FxcBaseline = false;
         private sealed class PendingBakedShader
         {
             public TexZeroMaterialBakePlan Plan;
@@ -162,7 +164,8 @@ namespace KitWorks.TexZero.Editor
                 CrispEdgeStrength = plan.CrispEdgeStrength,
                 CrispEdgeThreshold = plan.CrispEdgeThreshold,
                 DisableTileHeaderCache = DiagnosticDisableTileHeaderCache,
-                UseSplitConstantArrays = !DiagnosticDisableSplitArrays,
+                UseSplitConstantArrays = !DiagnosticDisableSplitArrays && !DiagnosticLegacyPhase11FxcBaseline,
+                LegacyPhase11FxcBaseline = DiagnosticLegacyPhase11FxcBaseline,
                 ActiveFeatures = plan.ActiveFeatures,
                 MainUvCrop = useRepack ? UvCropRect.Full : plan.MainUvCrop
             };

@@ -75,6 +75,7 @@ namespace KitWorks.TexZero.Core
         public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
         public bool DisableTileHeaderCache = false; // Phase 10 #1 diagnostics/testing: verifies 0.0000 diff parity & GPU ablation
         public bool UseSplitConstantArrays = true; // Phase 12: split per-table static const uint4 arrays (0.0000 diff, 3-11x faster FXC!)
+        public bool LegacyPhase11FxcBaseline = false; // Diagnostics/benchmarking only: reproduces Phase 11 160-variant unified-blob FXC build
 
         // Phase 10/11: GPU Perf Tier (#2 BalancedFast5 / #3 UltraFastQuad), #4 Parabolic Wave, #6 CrispColorBoundary (v1/v2)
         public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
@@ -158,7 +159,7 @@ namespace KitWorks.TexZero.Core
             var splitMainArrays = new List<(string arrName, string countMacro, uint[] words)>();
             var defines = new StringBuilder(1024);
             var bakedSlots = new List<string>();
-            bool useSplit = payload.UseSplitConstantArrays;
+            bool useSplit = payload.UseSplitConstantArrays && !payload.LegacyPhase11FxcBaseline;
             if (useSplit)
             {
                 defines.AppendLine("        #define TZ_SPLIT_ARRAYS 1");
@@ -912,7 +913,9 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine(BuildPrunedFeatureDefines(effectiveFeatures, hasBakedOutlineWidth, hasOutline));
             if (payload.StripUnusedVariants)
             {
-                string skipKws = "LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK FOG_LINEAR FOG_EXP FOG_EXP2 INSTANCING_ON PROCEDURAL_INSTANCING_ON EDITOR_VISUALIZATION UNITY_SINGLE_PASS_STEREO STEREO_MULTIVIEW_ON LOD_FADE_CROSSFADE";
+                string skipKws = payload.LegacyPhase11FxcBaseline
+                    ? "LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK FOG_LINEAR FOG_EXP FOG_EXP2 INSTANCING_ON PROCEDURAL_INSTANCING_ON EDITOR_VISUALIZATION"
+                    : "LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK FOG_LINEAR FOG_EXP FOG_EXP2 INSTANCING_ON PROCEDURAL_INSTANCING_ON EDITOR_VISUALIZATION UNITY_SINGLE_PASS_STEREO STEREO_MULTIVIEW_ON LOD_FADE_CROSSFADE";
                 if (payload.StripLowPriorityAddVariants)
                     skipKws += " POINT_COOKIE DIRECTIONAL_COOKIE";
                 sb.AppendLine("            #pragma skip_variants " + skipKws);
@@ -946,9 +949,20 @@ namespace KitWorks.TexZero.Core
                     addMultiCompile + "\n            #pragma multi_compile_vertex _ FOG_LINEAR FOG_EXP FOG_EXP2\n            #pragma multi_compile_instancing\n            #define LIL_PASS_FORWARDADD\n            #define LIL_OUTLINE",
                     "lil_pass_forward.hlsl", true, outlineNeedsBlob, outlineNeedsBlob ? extraPreInclude : ""));
             }
-            // Match official lilToon (lts_o.shader): emit ONLY SHADOW_CASTER_OUTLINE for outline variants, SHADOW_CASTER for non-outline!
             bool shadowPassNeedsInclude = lilRender > 0 || (hasOutline && hasBakedOutlineWidth);
-            sb.AppendLine(BuildShadowCasterPass(hasOutline, shadowPassNeedsInclude, extraPreInclude, payload.StripUnusedVariants));
+            if (payload.LegacyPhase11FxcBaseline)
+            {
+                sb.AppendLine(BuildShadowCasterPass(false, shadowPassNeedsInclude, extraPreInclude, false));
+                if (hasOutline)
+                {
+                    sb.AppendLine(BuildShadowCasterPass(true, shadowPassNeedsInclude, extraPreInclude, false));
+                }
+            }
+            else
+            {
+                // Match official lilToon (lts_o.shader): emit ONLY SHADOW_CASTER_OUTLINE for outline variants, SHADOW_CASTER for non-outline!
+                sb.AppendLine(BuildShadowCasterPass(hasOutline, shadowPassNeedsInclude, extraPreInclude, payload.StripUnusedVariants));
+            }
             if (!payload.StripUnusedVariants)
             {
                 sb.AppendLine(BuildMetaPass(metaNeedsBlob));
