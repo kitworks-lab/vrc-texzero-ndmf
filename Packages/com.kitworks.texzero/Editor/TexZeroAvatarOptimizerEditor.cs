@@ -154,6 +154,22 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.LabelField("Phase 12: 部位別最適ハイブリッド自動選択 (画像統計量ベース + 手動上書き可)", EditorStyles.boldLabel);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DMaterial)), new GUIContent("Focal Face Material (空=自動判定)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DResolution)), new GUIContent("Focal Face Target Res (512 / 1024)"));
+
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField("Phase 13: Quest / Android & iOS モバイル安全ポリシー", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.MobileBuildPolicy)), new GUIContent("Mobile Build Policy (Quest/Android/iOS)"));
+            if (optimizer.MobileBuildPolicy == TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.MobileDownscaleMaxSize)), new GUIContent("  Mobile Texture Max Size (Shader Unchanged)"));
+            }
+            if (TexZeroPlugin.ClassifyBuildTarget(TexZeroPlugin.ResolveEffectiveBuildTarget()) != TexZeroTargetPlatformKind.DesktopPC)
+            {
+                EditorGUILayout.HelpBox(
+                    optimizer.MobileBuildPolicy == TexZeroMobileBuildPolicy.SkipOnMobile
+                        ? "現在の BuildTarget はモバイル (Quest/Android/iOS) です。SkipOnMobile により PC 専用 SM 5.0 変換は自動スキップされ、元のモバイルシェーダーが 100% 維持されます。"
+                        : $"現在の BuildTarget はモバイル (Quest/Android/iOS) です。DownscaleTexturesOnlyOnMobile により元シェーダー無変更のままテクスチャのみ <= {(int)optimizer.MobileDownscaleMaxSize}px へ安全縮小します。",
+                    MessageType.Info);
+            }
             EditorGUILayout.Space(2);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableImportanceUvRepack)), new GUIContent("Importance UV Repack (0 GPU Cost)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.UvRepackChannelMode)), new GUIContent("UV Repack Channel (Auto UV0 / UV3)"));

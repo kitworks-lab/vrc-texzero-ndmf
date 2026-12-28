@@ -49,6 +49,39 @@ namespace KitWorks.TexZero.Core
         Max1024 = 3
     }
 
+    /// <summary>
+    /// Phase 13: Safety policy when building for VRChat Quest / Android or iOS mobile targets,
+    /// where PC-only SM 5.0 lilCustomShader (static const uint4) is unsupported.
+    /// </summary>
+    public enum TexZeroMobileBuildPolicy
+    {
+        /// <summary>Safe default: skip PC-only ZeroTex shader conversion on mobile; keep mobile shaders 100% intact.</summary>
+        SkipOnMobile = 0,
+        /// <summary>Keep all original shaders untouched while non-destructively downscaling Texture2D assets to save Quest VRAM.</summary>
+        DownscaleTexturesOnlyOnMobile = 1
+    }
+
+    public enum TexZeroMobileTextureMaxSize
+    {
+        Max256 = 256,
+        Max512 = 512,
+        Max1024 = 1024
+    }
+
+    public enum TexZeroTargetPlatformKind
+    {
+        DesktopPC = 0,
+        MobileAndroidQuest = 1,
+        MobileIos = 2
+    }
+
+    public enum TexZeroMobileExecutionAction
+    {
+        RunNormalPcPipeline = 0,
+        SkipConversion = 1,
+        DownscaleTexturesOnly = 2
+    }
+
     public enum TexZeroUvRepackChannelMode
     {
         AutoOverwriteUv0WhenNoTextures = 0,

@@ -446,6 +446,99 @@ namespace KitWorks.TexZero.Editor
             return downTex;
         }
 
+        /// <summary>
+        /// Phase 13: Non-destructively creates an aspect-preserving, mipmapped downscaled Texture2D for
+        /// Quest / Android / iOS DownscaleTexturesOnlyOnMobile mode without changing any material shader.
+        /// Preserves normal-map encoding and sRGB/linear color space.
+        /// </summary>
+        public static Texture2D CreateDownscaledTexture2DForMobile(
+            Texture2D source,
+            int maxDimension,
+            bool isNormalMap = false,
+            bool isSrgb = true)
+        {
+            if (source == null || maxDimension <= 0) return source;
+            int srcW = source.width;
+            int srcH = source.height;
+            if (srcW <= maxDimension && srcH <= maxDimension) return source;
+
+            // Detect importer settings if available
+            string assetPath = AssetDatabase.GetAssetPath(source);
+            if (!string.IsNullOrEmpty(assetPath))
+            {
+                var importer = AssetImporter.GetAtPath(assetPath) as TextureImporter;
+                if (importer != null)
+                {
+                    if (importer.textureType == TextureImporterType.NormalMap) isNormalMap = true;
+                    isSrgb = !isNormalMap && importer.sRGBTexture;
+                }
+            }
+
+            float scale = (float)maxDimension / Math.Max(srcW, srcH);
+            int dstW = Math.Max(4, ((int)Math.Round(srcW * scale) + 2) & ~3);
+            int dstH = Math.Max(4, ((int)Math.Round(srcH * scale) + 2) & ~3);
+
+            RgbaImage img = isNormalMap
+                ? ReadNormalImage(source, maxDimension)
+                : (isSrgb ? ReadRgbaImage(source, maxDimension) : ReadLinearMaskImage(source, maxDimension));
+            if (img == null) return source;
+            if (img.Width != dstW || img.Height != dstH)
+                img = img.ResizeBilinear(dstW, dstH);
+
+            var downTex = new Texture2D(dstW, dstH, TextureFormat.RGBA32, mipChain: true, linear: !isSrgb);
+            downTex.name = source.name + "_TZMobile" + maxDimension;
+            downTex.filterMode = source.filterMode;
+            downTex.wrapMode = source.wrapMode;
+            downTex.anisoLevel = source.anisoLevel;
+
+            int n = dstW * dstH;
+            var cols = new Color[n];
+            float[] src = img.Pixels;
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 4;
+                cols[i] = new Color(src[o], src[o + 1], src[o + 2], src[o + 3]);
+            }
+            downTex.SetPixels(cols);
+            downTex.Apply(updateMipmaps: true, makeNoLongerReadable: false);
+
+            if ((dstW & 3) == 0 && (dstH & 3) == 0)
+            {
+                bool compressed = false;
+                BuildTarget activeBt = EditorUserBuildSettings.activeBuildTarget;
+                if (activeBt == BuildTarget.Android || activeBt == BuildTarget.iOS)
+                {
+                    try
+                    {
+                        EditorUtility.CompressTexture(downTex, TextureFormat.ASTC_6x6, TextureCompressionQuality.Normal);
+                        downTex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+                        compressed = true;
+                    }
+                    catch { }
+                }
+                if (!compressed)
+                {
+                    try
+                    {
+                        EditorUtility.CompressTexture(downTex, TextureFormat.BC7, TextureCompressionQuality.Normal);
+                        downTex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+                        compressed = true;
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            EditorUtility.CompressTexture(downTex, TextureFormat.DXT5, TextureCompressionQuality.Normal);
+                            downTex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            return downTex;
+        }
+
         public static TextureMemoryFormat InferMemoryFormat(Texture2D texture)
         {
             if (texture == null) return TextureMemoryFormat.BC7_1Bpp;

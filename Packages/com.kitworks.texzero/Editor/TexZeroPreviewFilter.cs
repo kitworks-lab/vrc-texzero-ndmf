@@ -77,6 +77,13 @@ namespace KitWorks.TexZero.Editor
             TexZeroAvatarOptimizer opt = group.GetData<TexZeroAvatarOptimizer>();
             if (opt == null) return Task.FromResult<IRenderFilterNode>(new TexZeroPreviewNode());
 
+            // Respect Quest/Android/iOS SkipOnMobile in Live Preview too so preview matches mobile build behavior!
+            TexZeroTargetPlatformKind platformKind = TexZeroPlugin.ClassifyBuildTarget(TexZeroPlugin.ResolveEffectiveBuildTarget());
+            if (TexZeroGuardPolicy.ResolveMobileExecutionAction(platformKind, opt.MobileBuildPolicy) == TexZeroMobileExecutionAction.SkipConversion)
+            {
+                return Task.FromResult<IRenderFilterNode>(new TexZeroPreviewNode());
+            }
+
             context.Observe(opt, BuildOptimizerConfigSignature);
             if (opt.BakedShaderCache != null)
             {
@@ -283,6 +290,8 @@ namespace KitWorks.TexZero.Editor
               .Append((int)opt.DefaultTex2DCrispTargetRes).Append('|')
               .Append(opt.HybridFocalTex2DMaterial != null ? opt.HybridFocalTex2DMaterial.GetInstanceID() : 0).Append('|')
               .Append((int)opt.HybridFocalTex2DResolution).Append('|')
+              .Append((int)opt.MobileBuildPolicy).Append('|')
+              .Append((int)opt.MobileDownscaleMaxSize).Append('|')
               .Append((int)opt.DefaultSecondaryMaskPolicy).Append('|')
               .Append((int)opt.DefaultEmissionPolicy).Append('|')
               .Append((int)opt.DefaultNormalPolicy).Append('|')

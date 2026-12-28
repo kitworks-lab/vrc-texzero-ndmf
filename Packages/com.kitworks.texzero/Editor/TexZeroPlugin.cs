@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using KitWorks.TexZero.Core;
 using nadena.dev.ndmf;
+using UnityEditor;
 using UnityEngine;
 
 [assembly: ExportsPlugin(typeof(KitWorks.TexZero.Editor.TexZeroPlugin))]
@@ -17,7 +18,26 @@ namespace KitWorks.TexZero.Editor
         public const string ModularAvatarPluginName = "nadena.dev.modular-avatar";
         public const string AvatarOptimizerPluginName = "com.anatawa12.avatar-optimizer";
 
+        /// <summary>
+        /// Diagnostics / EditMode test hook to simulate Android/iOS mobile build targets deterministically
+        /// without switching the Unity Editor's global EditorUserBuildSettings.activeBuildTarget.
+        /// Always reset to null in a finally block!
+        /// </summary>
+        public static BuildTarget? DiagnosticBuildTargetOverride = null;
+
         public static TexZeroBuildReport LastBuildReport { get; private set; }
+
+        public static BuildTarget ResolveEffectiveBuildTarget()
+        {
+            return DiagnosticBuildTargetOverride ?? EditorUserBuildSettings.activeBuildTarget;
+        }
+
+        public static TexZeroTargetPlatformKind ClassifyBuildTarget(BuildTarget target)
+        {
+            if (target == BuildTarget.Android) return TexZeroTargetPlatformKind.MobileAndroidQuest;
+            if (target == BuildTarget.iOS) return TexZeroTargetPlatformKind.MobileIos;
+            return TexZeroTargetPlatformKind.DesktopPC;
+        }
 
         protected override void Configure()
         {
@@ -68,7 +88,30 @@ namespace KitWorks.TexZero.Editor
             TexZeroShaderVariantStripper.StripLowPriorityAddVariants = optimizer.StripLowPriorityAddVariants;
 
             var report = new TexZeroBuildReport();
-            report.UniqueAvatarOriginalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out _);
+            report.UniqueAvatarOriginalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out int origTexCount);
+            BuildTarget effectiveTarget = ResolveEffectiveBuildTarget();
+            report.EffectiveBuildTargetName = effectiveTarget.ToString();
+            TexZeroTargetPlatformKind platformKind = ClassifyBuildTarget(effectiveTarget);
+            TexZeroMobileExecutionAction mobileAction = TexZeroGuardPolicy.ResolveMobileExecutionAction(
+                platformKind, optimizer.MobileBuildPolicy);
+
+            if (mobileAction == TexZeroMobileExecutionAction.SkipConversion)
+            {
+                report.SkippedForMobileBuild = true;
+                report.UniqueAvatarFinalBytes = report.UniqueAvatarOriginalBytes;
+                LastBuildReport = report;
+                Debug.Log(
+                    $"[TexZero] Mobile build target ({effectiveTarget}) detected with MobileBuildPolicy=SkipOnMobile. " +
+                    $"Skipping PC-only SM 5.0 ZeroTex shader conversion; all materials and mobile shaders remain 100% intact " +
+                    $"({origTexCount} unique tex, {VramEstimator.BytesToMegabytes(report.UniqueAvatarOriginalBytes):F2} MB).");
+                return;
+            }
+
+            if (mobileAction == TexZeroMobileExecutionAction.DownscaleTexturesOnly)
+            {
+                ExecuteMobileDownscaleOnly(context, avatarRoot, optimizer, report, effectiveTarget);
+                return;
+            }
 
             TexZeroTextureReader.BeginReadSession();
             try
@@ -203,6 +246,194 @@ namespace KitWorks.TexZero.Editor
                     $"[TexZero] Processed {orderedMaterials.Count} lilToon material(s) ({report.ConvertedMaterials} converted, {report.GuardedMaterials} guarded, {report.FallbackMaterials} fallback, {report.SkippedNonLilToonMaterials.Count} non-lilToon skipped across {report.ScannedAnimationClips} clips). " +
                     $"Avatar Unique Texture Memory: {VramEstimator.BytesToMegabytes(report.UniqueAvatarOriginalBytes):F2} MB -> {VramEstimator.BytesToMegabytes(report.UniqueAvatarFinalBytes):F2} MB " +
                     $"({finalTexCount} unique tex, Saved {VramEstimator.BytesToMegabytes(report.UniqueAvatarSavedBytes):F2} MB, +{report.TotalAddedTriangles} tris).");
+            }
+            finally
+            {
+                TexZeroTextureReader.EndReadSession();
+            }
+        }
+
+        /// <summary>
+        /// Phase 13 Quest / Android &amp; iOS safe mode: keeps 100% of original mobile shaders (VRChat/Mobile/*, etc.)
+        /// completely untouched while non-destructively downscaling Texture2D assets to reduce Quest VRAM.
+        /// </summary>
+        private static void ExecuteMobileDownscaleOnly(
+            BuildContext context,
+            GameObject avatarRoot,
+            TexZeroAvatarOptimizer optimizer,
+            TexZeroBuildReport report,
+            BuildTarget effectiveTarget)
+        {
+            report.MobileDownscaledOnly = true;
+            int maxDim = Math.Max(64, (int)optimizer.MobileDownscaleMaxSize);
+
+            TexZeroTextureReader.BeginReadSession();
+            try
+            {
+                TexZeroAvatarGuardScanResult guardScan = TexZeroAnimationGuard.ScanAvatar(avatarRoot);
+                report.ScannedAnimatorControllers = guardScan.ScannedControllers;
+                report.ScannedAnimationClips = guardScan.ScannedClips;
+
+                Renderer[] renderers = avatarRoot.GetComponentsInChildren<Renderer>(true);
+                var uniqueMaterials = new List<Material>();
+                var seenMats = new HashSet<Material>();
+                for (int r = 0; r < renderers.Length; r++)
+                {
+                    if (renderers[r] == null) continue;
+                    Material[] mats = renderers[r].sharedMaterials;
+                    if (mats == null) continue;
+                    for (int sm = 0; sm < mats.Length; sm++)
+                    {
+                        Material m = mats[sm];
+                        if (m != null && seenMats.Add(m))
+                            uniqueMaterials.Add(m);
+                    }
+                }
+
+                var materialClones = new Dictionary<Material, Material>();
+                var downscaledTexMap = new Dictionary<Texture2D, Texture2D>();
+
+                Action<UnityEngine.Object, UnityEngine.Object> onReplaced = (oldObj, newObj) =>
+                {
+                    if (oldObj != null && newObj != null)
+                    {
+                        ObjectRegistry.RegisterReplacedObject(oldObj, newObj);
+                        if (context.AssetSaver != null)
+                            context.AssetSaver.SaveAsset(newObj);
+                    }
+                };
+
+                for (int i = 0; i < uniqueMaterials.Count; i++)
+                {
+                    Material srcMat = uniqueMaterials[i];
+                    if (srcMat == null || srcMat.shader == null) continue;
+
+                    TexZeroMaterialGuardInfo guard = guardScan.GetGuardForMaterial(srcMat);
+                    bool respectGuard = optimizer.RespectAnimatorGuards;
+                    var entry = new TexZeroMaterialReportEntry
+                    {
+                        MaterialName = srcMat.name,
+                        OriginalShaderName = srcMat.shader.name,
+                        ResultShaderName = srcMat.shader.name,
+                        RequestedMode = TexZeroMode.KeepTexture,
+                        AppliedMode = TexZeroMode.KeepTexture,
+                        OriginalTextureBytes = TexZeroMaterialConverter.MeasureMaterialTextureBytes(srcMat)
+                    };
+
+                    if (respectGuard && guard != null && guard.HasMaterialSwap)
+                    {
+                        entry.GuardTriggered = true;
+                        entry.GuardSummary = guard.BuildSummaryLabel();
+                        entry.FinalTextureBytes = entry.OriginalTextureBytes;
+                        entry.Note = "Mobile DownscaleOnly skipped material swap";
+                        report.Entries.Add(entry);
+                        report.GuardedMaterials++;
+                        report.TotalOriginalBytes += entry.OriginalTextureBytes;
+                        report.TotalFinalBytes += entry.FinalTextureBytes;
+                        continue;
+                    }
+
+                    string[] texProps = srcMat.GetTexturePropertyNames();
+                    bool needsClone = false;
+                    for (int p = 0; p < texProps.Length; p++)
+                    {
+                        Texture2D t = srcMat.GetTexture(texProps[p]) as Texture2D;
+                        if (t != null && (t.width > maxDim || t.height > maxDim))
+                        {
+                            if (respectGuard && guard != null && guard.IsTextureSwapped(texProps[p])) continue;
+                            needsClone = true;
+                            break;
+                        }
+                    }
+
+                    if (needsClone)
+                    {
+                        var cloned = new Material(srcMat);
+                        cloned.name = srcMat.name + "_TexZeroMobile";
+                        int downCountForMat = 0;
+                        for (int p = 0; p < texProps.Length; p++)
+                        {
+                            string prop = texProps[p];
+                            Texture2D origTex = cloned.GetTexture(prop) as Texture2D;
+                            if (origTex == null || (origTex.width <= maxDim && origTex.height <= maxDim)) continue;
+                            if (respectGuard && guard != null && guard.IsTextureSwapped(prop)) continue;
+
+                            if (!downscaledTexMap.TryGetValue(origTex, out Texture2D downTex))
+                            {
+                                bool isNormal = prop.IndexOf("Bump", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                prop.IndexOf("Normal", StringComparison.OrdinalIgnoreCase) >= 0;
+                                bool isLinear = isNormal || prop.IndexOf("Mask", StringComparison.OrdinalIgnoreCase) >= 0;
+                                downTex = TexZeroTextureReader.CreateDownscaledTexture2DForMobile(
+                                    origTex, maxDim, isNormalMap: isNormal, isSrgb: !isLinear);
+                                if (downTex != null && downTex != origTex)
+                                {
+                                    onReplaced(origTex, downTex);
+                                    report.MobileDownscaledTextureCount++;
+                                }
+                                downscaledTexMap[origTex] = downTex;
+                            }
+
+                            if (downTex != null && downTex != origTex)
+                            {
+                                cloned.SetTexture(prop, downTex);
+                                downCountForMat++;
+                            }
+                        }
+
+                        if (downCountForMat > 0)
+                        {
+                            materialClones[srcMat] = cloned;
+                            onReplaced(srcMat, cloned);
+                            report.ConvertedMaterials++;
+                            entry.FinalTextureBytes = TexZeroMaterialConverter.MeasureMaterialTextureBytes(cloned);
+                            entry.Note = $"Mobile DownscaleOnly ({effectiveTarget}, <= {maxDim}px, shader preserved: {cloned.shader.name})";
+                        }
+                        else
+                        {
+                            UnityEngine.Object.DestroyImmediate(cloned);
+                            entry.FinalTextureBytes = entry.OriginalTextureBytes;
+                            entry.Note = "Mobile DownscaleOnly: textures already <= maxDim";
+                        }
+                    }
+                    else
+                    {
+                        entry.FinalTextureBytes = entry.OriginalTextureBytes;
+                        entry.Note = "Mobile DownscaleOnly: textures already <= maxDim";
+                    }
+
+                    report.Entries.Add(entry);
+                    report.TotalOriginalBytes += entry.OriginalTextureBytes;
+                    report.TotalFinalBytes += entry.FinalTextureBytes;
+                }
+
+                if (materialClones.Count > 0)
+                {
+                    for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
+                    {
+                        Renderer r = renderers[rIdx];
+                        if (r == null) continue;
+                        Material[] mats = r.sharedMaterials;
+                        if (mats == null) continue;
+                        bool modified = false;
+                        for (int sm = 0; sm < mats.Length; sm++)
+                        {
+                            if (mats[sm] != null && materialClones.TryGetValue(mats[sm], out Material replacement))
+                            {
+                                mats[sm] = replacement;
+                                modified = true;
+                            }
+                        }
+                        if (modified) r.sharedMaterials = mats;
+                    }
+                }
+
+                report.UniqueAvatarFinalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out int finalTexCount);
+                LastBuildReport = report;
+                Debug.Log(
+                    $"[TexZero] Mobile DownscaleOnly ({effectiveTarget}, max={maxDim}px): preserved 100% of original shaders, " +
+                    $"downscaled {report.MobileDownscaledTextureCount} unique texture(s) across {report.ConvertedMaterials} material(s). " +
+                    $"Avatar Unique Texture Memory: {VramEstimator.BytesToMegabytes(report.UniqueAvatarOriginalBytes):F2} MB -> {VramEstimator.BytesToMegabytes(report.UniqueAvatarFinalBytes):F2} MB " +
+                    $"({finalTexCount} unique tex, Saved {VramEstimator.BytesToMegabytes(report.UniqueAvatarSavedBytes):F2} MB).");
             }
             finally
             {

@@ -277,6 +277,21 @@ namespace KitWorks.TexZero.Core
         }
 
         /// <summary>
+        /// Pure-C# resolver for Quest / Android &amp; iOS mobile build safety (testable in dotnet test).
+        /// </summary>
+        public static TexZeroMobileExecutionAction ResolveMobileExecutionAction(
+            TexZeroTargetPlatformKind platform,
+            TexZeroMobileBuildPolicy policy)
+        {
+            if (platform == TexZeroTargetPlatformKind.DesktopPC)
+                return TexZeroMobileExecutionAction.RunNormalPcPipeline;
+
+            return policy == TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile
+                ? TexZeroMobileExecutionAction.DownscaleTexturesOnly
+                : TexZeroMobileExecutionAction.SkipConversion;
+        }
+
+        /// <summary>
         /// Resolves default policies for the 3 built-in optimization profiles:
         /// - PracticalAuto: protects face/eyes, keeps normals & important emission, folds constant masks, high-fidelity BC1/VQ-BC1 for outfit/hair/body.
         /// - HighCompression: protects face only, bakes/reduces secondary masks, bakes or strips outfit/hair normals (~60-75% VRAM drop).

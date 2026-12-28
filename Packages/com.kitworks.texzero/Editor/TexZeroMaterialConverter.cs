@@ -50,6 +50,10 @@ namespace KitWorks.TexZero.Editor
         public int ScannedAnimatorControllers;
         public int ScannedAnimationClips;
         public int FallbackMaterials;
+        public bool SkippedForMobileBuild;
+        public bool MobileDownscaledOnly;
+        public int MobileDownscaledTextureCount;
+        public string EffectiveBuildTargetName;
 
         public long SavedBytes => Math.Max(0L, TotalOriginalBytes - TotalFinalBytes);
         public long UniqueAvatarSavedBytes => Math.Max(0L, UniqueAvatarOriginalBytes - UniqueAvatarFinalBytes);

@@ -136,6 +136,12 @@ namespace KitWorks.TexZero
         [Tooltip("Target texture resolution for the focal Face/Eye material in HybridFaceTex2D_ZeroRest mode (Max512 or Max1024 recommended).")]
         public TexZeroTex2DTargetResolution HybridFocalTex2DResolution = TexZeroTex2DTargetResolution.Max512;
 
+        [Header("Phase 13: Quest / Android & iOS Mobile Safety")]
+        [Tooltip("SkipOnMobile (safe default): skips PC-only SM 5.0 ZeroTex/lilCustomShader conversion on Android/iOS so Quest mobile shaders remain 100% intact. DownscaleTexturesOnlyOnMobile: keeps all original shaders untouched while non-destructively downscaling Texture2D assets to save Quest VRAM.")]
+        public TexZeroMobileBuildPolicy MobileBuildPolicy = TexZeroMobileBuildPolicy.SkipOnMobile;
+        [Tooltip("Target maximum texture dimension when MobileBuildPolicy is DownscaleTexturesOnlyOnMobile (256 / 512 / 1024).")]
+        public TexZeroMobileTextureMaxSize MobileDownscaleMaxSize = TexZeroMobileTextureMaxSize.Max512;
+
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
         public TexZeroEmissionPolicy DefaultEmissionPolicy = TexZeroEmissionPolicy.KeepTexture;
