@@ -1262,6 +1262,9 @@ void TexZeroDtLilEmission(inout lilFragData fd)
             emissionColor *= LIL_SAMPLE_2D(_EmissionBlendMask, sampler_MainTex, emiMaskUv);
         }
 
+        #if defined(LIL_FEATURE_AUDIOLINK)
+            if (_AudioLink2Emission) emissionColor.a *= fd.audioLinkValue;
+        #endif
         emissionColor.rgb = lerp(emissionColor.rgb, emissionColor.rgb * fd.invLighting, _EmissionFluorescence);
         emissionColor.rgb = lerp(emissionColor.rgb, emissionColor.rgb * fd.albedo, _EmissionMainStrength);
         float emissionBlend = _EmissionBlend * lilCalcBlink(_EmissionBlink) * emissionColor.a;
