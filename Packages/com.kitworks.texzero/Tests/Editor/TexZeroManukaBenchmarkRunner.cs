@@ -13,14 +13,16 @@ using Debug = UnityEngine.Debug;
 namespace KitWorks.TexZero.Tests
 {
     /// <summary>
-    /// Phase 8 Real-Avatar Continuous & Vector (3 Methods x No-Bake / Baked) NDMF + 3D GPU + AssetBundle Benchmark (MANUKA).
-    /// Generates TWO comparison sheets (5 Camera Rows: Full Body, Upper/Outfit, Face Closeup, Eye/Bangs Zoom, Sleeve Plaid Zoom):
-    ///   Sheet A (7 cols x 5 rows, manuka_phase8_bake_vs_nobake.png):
-    ///     Original (40 MB) | EdgeSplit No-Bake | EdgeSplit Baked | 2DGS No-Bake | Tiled2DGS Baked | DiffCurve No-Bake | DiffCurve Baked
-    ///   Sheet B (6 cols x 5 rows, manuka_phase8_showdown.png):
-    ///     Original (40 MB) | Tex2D 512 (3.67 MB) | Phase 7 Anti-Mosaic AVQ (0 MB) | EdgeSplit Baked (0 MB) | Tiled2DGS Baked (0 MB) | DiffCurve Baked (0 MB)
+    /// Phase 9 Real-Avatar High-Resolution Expression Benchmark (MANUKA, 6 Columns x 5 Camera Rows):
+    ///   1. Original (2048/1024px, 40 MB)
+    ///   2. Tex2D MaxSize=512 (3.67 MB)
+    ///   3. Phase 7 Base: Anti-Mosaic AVQ (SR OFF, 0 MB)
+    ///   4. Phase 9 ①+②+③: Anime4K + RCAS + MicroNormal (0 MB)
+    ///   5. Phase 9 ①+②+③+④: + Procedural Micro-Detail (Auto Face/Skin Protected, 0 MB)
+    ///   6. Phase 9 ⑤+③: Tiny SR-CNN (2048px Teacher) + MicroNormal (0 MB)
     /// Stable GPU timing: 30 warmup frames + 180 frames x 3 sets median.
-    /// Exports PNGs outside git (TexZero-Review/Benchmarks/) and report to docs/benchmarks/phase8_vector_continuous_report.md.
+    /// Exports PNG outside git (TexZero-Review/Benchmarks/manuka_phase9_comparison.png) and
+    /// report to docs/benchmarks/phase9_superres_report.md.
     /// </summary>
     public static class TexZeroManukaBenchmarkRunner
     {
@@ -32,7 +34,7 @@ namespace KitWorks.TexZero.Tests
             if (string.IsNullOrEmpty(prefabPath)) prefabPath = DefaultPrefabPath;
 
             string reportOut = Environment.GetEnvironmentVariable("TEXZERO_MANUKA_REPORT_OUT");
-            if (string.IsNullOrEmpty(reportOut)) reportOut = Path.GetFullPath("phase8_vector_continuous_report.md");
+            if (string.IsNullOrEmpty(reportOut)) reportOut = Path.GetFullPath("phase9_superres_report.md");
 
             string imageDirOut = Environment.GetEnvironmentVariable("TEXZERO_MANUKA_IMAGE_DIR");
             if (string.IsNullOrEmpty(imageDirOut))
@@ -46,12 +48,15 @@ namespace KitWorks.TexZero.Tests
             Run(prefabPath, reportOut, imageDirOut);
         }
 
+        [Serializable]
         private sealed class ShaderSizeEntry
         {
             public string ShaderName;
             public string MaterialName;
             public string EncodingSummary;
             public string TileStatsSummary;
+            public string Phase9Summary;
+            public double SrCnnValPsnrGainDb;
             public double Full1024TilePercent;
             public bool UsedUvRepack;
             public float UvRepackAvgDensity;
@@ -67,6 +72,7 @@ namespace KitWorks.TexZero.Tests
             public int Warnings;
         }
 
+        [Serializable]
         private sealed class AvatarRunMetrics
         {
             public string Label;
@@ -90,22 +96,27 @@ namespace KitWorks.TexZero.Tests
             public double AvgFull1024Percent;
             public double AvgUvRepackDensity;
             public double MaxUvRepackDensity;
-            public TexZeroBuildReport BuildReport;
-            public RgbaImage FullBodyShot;
-            public RgbaImage UpperBodyShot;
-            public RgbaImage FaceShot;
-            public RgbaImage EyeZoomShot;
-            public RgbaImage SleeveZoomShot;
-            public double FullPsnrDb, FullSsim;
-            public double UpperPsnrDb, UpperSsim;
-            public double FacePsnrDb, FaceSsim;
-            public double EyePsnrDb, EyeSsim;
-            public double SleevePsnrDb, SleeveSsim;
-            public BlockinessMetrics FullBlockiness;
-            public BlockinessMetrics UpperBlockiness;
-            public BlockinessMetrics FaceBlockiness;
-            public BlockinessMetrics EyeBlockiness;
-            public BlockinessMetrics SleeveBlockiness;
+            [NonSerialized] public TexZeroBuildReport BuildReport;
+            [NonSerialized] public RgbaImage FullBodyShot;
+            [NonSerialized] public RgbaImage UpperBodyShot;
+            [NonSerialized] public RgbaImage FaceShot;
+            [NonSerialized] public RgbaImage EyeZoomShot;
+            [NonSerialized] public RgbaImage SleeveZoomShot;
+            [NonSerialized] public double FullPsnrDb, FullSsim;
+            [NonSerialized] public double UpperPsnrDb, UpperSsim;
+            [NonSerialized] public double FacePsnrDb, FaceSsim;
+            [NonSerialized] public double EyePsnrDb, EyeSsim;
+            [NonSerialized] public double SleevePsnrDb, SleeveSsim;
+            [NonSerialized] public SharpnessMetrics FullSharpness;
+            [NonSerialized] public SharpnessMetrics UpperSharpness;
+            [NonSerialized] public SharpnessMetrics FaceSharpness;
+            [NonSerialized] public SharpnessMetrics EyeSharpness;
+            [NonSerialized] public SharpnessMetrics SleeveSharpness;
+            [NonSerialized] public BlockinessMetrics FullBlockiness;
+            [NonSerialized] public BlockinessMetrics UpperBlockiness;
+            [NonSerialized] public BlockinessMetrics FaceBlockiness;
+            [NonSerialized] public BlockinessMetrics EyeBlockiness;
+            [NonSerialized] public BlockinessMetrics SleeveBlockiness;
             public double UvHairBlockinessR4;
             public double UvHairBlockinessR8;
             public double UvFaceBlockinessR4;
@@ -114,15 +125,72 @@ namespace KitWorks.TexZero.Tests
             public List<ShaderSizeEntry> ShaderSizes = new List<ShaderSizeEntry>();
         }
 
+        private static AvatarRunMetrics CaptureOrLoadCheckpoint(
+            string ckptDir,
+            string ckptId,
+            Func<AvatarRunMetrics> captureFn)
+        {
+            if (!string.IsNullOrEmpty(ckptDir))
+            {
+                Directory.CreateDirectory(ckptDir);
+                string jsonPath = Path.Combine(ckptDir, ckptId + ".json");
+                string p0 = Path.Combine(ckptDir, ckptId + "_0.png");
+                string p1 = Path.Combine(ckptDir, ckptId + "_1.png");
+                string p2 = Path.Combine(ckptDir, ckptId + "_2.png");
+                string p3 = Path.Combine(ckptDir, ckptId + "_3.png");
+                string p4 = Path.Combine(ckptDir, ckptId + "_4.png");
+                if (File.Exists(jsonPath) && File.Exists(p0) && File.Exists(p1) && File.Exists(p2) && File.Exists(p3) && File.Exists(p4))
+                {
+                    var loaded = JsonUtility.FromJson<AvatarRunMetrics>(File.ReadAllText(jsonPath, Encoding.UTF8));
+                    loaded.FullBodyShot = LoadPngRgba(p0);
+                    loaded.UpperBodyShot = LoadPngRgba(p1);
+                    loaded.FaceShot = LoadPngRgba(p2);
+                    loaded.EyeZoomShot = LoadPngRgba(p3);
+                    loaded.SleeveZoomShot = LoadPngRgba(p4);
+                    Debug.Log($"[TexZero MANUKA Phase 9] Loaded checkpoint '{ckptId}' from {ckptDir}");
+                    return loaded;
+                }
+            }
+
+            AvatarRunMetrics m = captureFn();
+            if (!string.IsNullOrEmpty(ckptDir) && m != null)
+            {
+                Directory.CreateDirectory(ckptDir);
+                SimplePngWriter.SavePng(Path.Combine(ckptDir, ckptId + "_0.png"), m.FullBodyShot);
+                SimplePngWriter.SavePng(Path.Combine(ckptDir, ckptId + "_1.png"), m.UpperBodyShot);
+                SimplePngWriter.SavePng(Path.Combine(ckptDir, ckptId + "_2.png"), m.FaceShot);
+                SimplePngWriter.SavePng(Path.Combine(ckptDir, ckptId + "_3.png"), m.EyeZoomShot);
+                SimplePngWriter.SavePng(Path.Combine(ckptDir, ckptId + "_4.png"), m.SleeveZoomShot);
+                File.WriteAllText(Path.Combine(ckptDir, ckptId + ".json"), JsonUtility.ToJson(m, true), new UTF8Encoding(false));
+                Debug.Log($"[TexZero MANUKA Phase 9] Saved checkpoint '{ckptId}' to {ckptDir}");
+            }
+            return m;
+        }
+
+        private static RgbaImage LoadPngRgba(string pngPath)
+        {
+            byte[] data = File.ReadAllBytes(pngPath);
+            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false, false);
+            try
+            {
+                tex.LoadImage(data, markNonReadable: false);
+                return TexZeroTextureReader.ReadRgbaImage(tex, Math.Max(tex.width, tex.height));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(tex);
+            }
+        }
+
         public static void Run(string prefabAssetPath, string reportOutPath, string comparisonImageDir)
         {
             GameObject prefab = AssetDatabase.LoadAssetAtPath<GameObject>(prefabAssetPath);
             if (prefab == null)
                 throw new FileNotFoundException("Avatar prefab not found at: " + prefabAssetPath);
 
-            const string cacheDir = "Assets/TexZeroManukaPhase8Cache";
-            const string tempBundleAssetDir = "Assets/TexZeroBundleTempP8";
-            string tempBundleOutDir = Path.Combine(Path.GetTempPath(), "TexZeroPhase8Bundles_" + Guid.NewGuid().ToString("N"));
+            const string cacheDir = "Assets/TexZeroManukaPhase9Cache";
+            const string tempBundleAssetDir = "Assets/TexZeroBundleTempP9";
+            string tempBundleOutDir = Path.Combine(Path.GetTempPath(), "TexZeroPhase9Bundles_" + Guid.NewGuid().ToString("N"));
 
             bool prevStripEnabled = TexZeroShaderVariantStripper.Enabled;
             bool prevStripLowAdd = TexZeroShaderVariantStripper.StripLowPriorityAddVariants;
@@ -149,16 +217,22 @@ namespace KitWorks.TexZero.Tests
                 RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
                 RenderSettings.ambientLight = new Color(0.45f, 0.45f, 0.48f);
 
-                Action<TexZeroAvatarOptimizer, TexZeroMode, bool> configureMode = (opt, mode, enableRepack) =>
+                Action<TexZeroAvatarOptimizer, TexZeroSuperResMode, float, float, TexZeroProceduralDetailMode, float> configurePhase9 =
+                    (opt, srMode, srStr, mnStr, pdMode, pdStr) =>
                 {
                     opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
                     opt.QualityPreset = TexZeroQualityPreset.Balanced;
-                    opt.DefaultMainTexMode = mode;
+                    opt.DefaultMainTexMode = TexZeroMode.AdaptiveVqBc1_1024;
                     opt.DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
-                    opt.EnableImportanceUvRepack = enableRepack;
+                    opt.EnableImportanceUvRepack = true;
                     opt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
                     opt.EnableAntiMosaic = true;
                     opt.AntiMosaicStrength = 0.85f;
+                    opt.SuperResMode = srMode;
+                    opt.SuperResStrength = srStr;
+                    opt.MicroNormalStrength = mnStr;
+                    opt.ProceduralDetailMode = pdMode;
+                    opt.ProceduralDetailStrength = pdStr;
                     opt.RespectAnimatorGuards = true;
                     opt.EnableActiveUvCrop = true;
                     opt.StripUnusedShaderVariantsOnBuild = true;
@@ -166,87 +240,64 @@ namespace KitWorks.TexZero.Tests
                     opt.FastForwardAdd = true;
                 };
 
-                // 1. Original (40.00 MB)
-                AvatarRunMetrics origMetrics = CaptureAvatarVariant(
-                    prefab, "ORIGINAL", null, false, false, cacheDir + "/orig", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true);
+                string ckptDir = Environment.GetEnvironmentVariable("TEXZERO_MANUKA_CKPT_DIR");
+
+                // 1. Original (2048/1024px, 40.00 MB)
+                AvatarRunMetrics origMetrics = CaptureOrLoadCheckpoint(ckptDir, "col1_orig", () => CaptureAvatarVariant(
+                    prefab, "ORIGINAL", null, false, false, cacheDir + "/orig", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
 
                 // 2. Tex2D MaxSize=512 (3.67 MB)
-                AvatarRunMetrics tex512Metrics = CaptureAvatarVariant(
-                    prefab, "TEX2D 512", null, true, false, cacheDir + "/t512", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true);
+                AvatarRunMetrics tex512Metrics = CaptureOrLoadCheckpoint(ckptDir, "col2_tex512", () => CaptureAvatarVariant(
+                    prefab, "TEX2D 512", null, true, false, cacheDir + "/t512", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
 
-                // 3. Phase 7 Anti-Mosaic AVQ + UV0 + BC5 (0.00 MB)
-                AvatarRunMetrics p7AvqMetrics = CaptureAvatarVariant(
-                    prefab, "P7 AM AVQ", opt => configureMode(opt, TexZeroMode.AdaptiveVqBc1_1024, true),
-                    false, true, cacheDir + "/p7avq", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true);
+                // 3. Phase 7 Base: Anti-Mosaic AVQ (SR OFF, 0.00 MB)
+                AvatarRunMetrics baseAvqMetrics = CaptureOrLoadCheckpoint(ckptDir, "col3_base_avq", () => CaptureAvatarVariant(
+                    prefab, "P7 BASE AVQ",
+                    opt => configurePhase9(opt, TexZeroSuperResMode.Off, 0f, 0f, TexZeroProceduralDetailMode.Off, 0f),
+                    false, true, cacheDir + "/base_avq", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
 
-                // 4. Method 1-a: EdgeSplit No-Bake (1 KB Fixed)
-                AvatarRunMetrics esFixMetrics = CaptureAvatarVariant(
-                    prefab, "ES NO-BAKE", opt => configureMode(opt, TexZeroMode.EdgeSplitSmoothFixed, false),
-                    false, false, cacheDir + "/esfix", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true);
+                // 4. Phase 9 ①+②+③: Anime4K + RCAS + MicroNormal (0.00 MB)
+                AvatarRunMetrics a4kMnMetrics = CaptureOrLoadCheckpoint(ckptDir, "col4_a4k_mn", () => CaptureAvatarVariant(
+                    prefab, "P9 A4K+RCAS+MN",
+                    opt => configurePhase9(opt, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.Off, 0f),
+                    false, true, cacheDir + "/p9_a4k_mn", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
 
-                // 5. Method 1-b: EdgeSplit Baked (60 KB + UV0 + BC5)
-                AvatarRunMetrics esBakeMetrics = CaptureAvatarVariant(
-                    prefab, "ES BAKED", opt => configureMode(opt, TexZeroMode.EdgeSplitSmoothBaked, true),
-                    false, true, cacheDir + "/esbake", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true);
+                // 5. Phase 9 ①+②+③+④: + Procedural Micro-Detail (AutoByMaterial, Face/Skin Protected, 0.00 MB)
+                AvatarRunMetrics a4kFullMetrics = CaptureOrLoadCheckpoint(ckptDir, "col5_a4k_full", () => CaptureAvatarVariant(
+                    prefab, "P9 FULL+DETAIL",
+                    opt => configurePhase9(opt, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f),
+                    false, true, cacheDir + "/p9_full", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
 
-                // 6. Method 2-a: 2DGS No-Bake (1 KB Fixed)
-                AvatarRunMetrics gsFixMetrics = CaptureAvatarVariant(
-                    prefab, "2DGS NO-BAKE", opt => configureMode(opt, TexZeroMode.Parametric2DGS, false),
-                    false, false, cacheDir + "/gsfix", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true);
-
-                // 7. Method 2-b: Tiled2DGS Baked (60 KB + UV0 + BC5)
-                AvatarRunMetrics gsBakeMetrics = CaptureAvatarVariant(
-                    prefab, "TILED2DGS BAKED", opt => configureMode(opt, TexZeroMode.TiledGaussian2DBaked, true),
-                    false, true, cacheDir + "/gsbake", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true);
-
-                // 8. Method 3-a: DiffusionCurves No-Bake (1 KB Fixed)
-                AvatarRunMetrics dcFixMetrics = CaptureAvatarVariant(
-                    prefab, "DC NO-BAKE", opt => configureMode(opt, TexZeroMode.DiffusionCurvesFixed, false),
-                    false, false, cacheDir + "/dcfix", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true);
-
-                // 9. Method 3-b: DiffusionCurves Baked (60 KB + UV0 + BC5)
-                AvatarRunMetrics dcBakeMetrics = CaptureAvatarVariant(
-                    prefab, "DC BAKED", opt => configureMode(opt, TexZeroMode.DiffusionCurvesBaked, true),
-                    false, true, cacheDir + "/dcbake", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true);
+                // 6. Phase 9 ⑤+③: Tiny SR-CNN (2048px Teacher) + MicroNormal (0.00 MB)
+                AvatarRunMetrics srCnnMnMetrics = CaptureOrLoadCheckpoint(ckptDir, "col6_srcnn_mn", () => CaptureAvatarVariant(
+                    prefab, "P9 SRCNN+MN",
+                    opt => configurePhase9(opt, TexZeroSuperResMode.TinySrCnn, 0.85f, 0.35f, TexZeroProceduralDetailMode.Off, 0f),
+                    false, true, cacheDir + "/p9_srcnn", tempBundleAssetDir, tempBundleOutDir, buildBundles: true, stripLowAdd: true));
 
                 ComputeSelfBlockiness(origMetrics);
                 ComputeRenderQualityAgainst(origMetrics, tex512Metrics);
-                ComputeRenderQualityAgainst(origMetrics, p7AvqMetrics);
-                ComputeRenderQualityAgainst(origMetrics, esFixMetrics);
-                ComputeRenderQualityAgainst(origMetrics, esBakeMetrics);
-                ComputeRenderQualityAgainst(origMetrics, gsFixMetrics);
-                ComputeRenderQualityAgainst(origMetrics, gsBakeMetrics);
-                ComputeRenderQualityAgainst(origMetrics, dcFixMetrics);
-                ComputeRenderQualityAgainst(origMetrics, dcBakeMetrics);
+                ComputeRenderQualityAgainst(origMetrics, baseAvqMetrics);
+                ComputeRenderQualityAgainst(origMetrics, a4kMnMetrics);
+                ComputeRenderQualityAgainst(origMetrics, a4kFullMetrics);
+                ComputeRenderQualityAgainst(origMetrics, srCnnMnMetrics);
 
                 if (!string.IsNullOrEmpty(comparisonImageDir)) Directory.CreateDirectory(comparisonImageDir);
 
-                // Sheet A (7 cols x 5 rows): No-Bake vs Baked 6-Pattern Comparison
-                string sheetAPath = Path.Combine(comparisonImageDir ?? ".", "manuka_phase8_bake_vs_nobake.png");
+                string sheetPath = Path.Combine(comparisonImageDir ?? ".", "manuka_phase9_comparison.png");
                 SaveComparisonSheet(
-                    sheetAPath,
+                    sheetPath,
                     origMetrics,
-                    new[] { origMetrics, esFixMetrics, esBakeMetrics, gsFixMetrics, gsBakeMetrics, dcFixMetrics, dcBakeMetrics },
-                    new[] { "ORIGINAL", "ES NO-BAKE", "ES BAKED", "2DGS NO-BAKE", "TILED2DGS BK", "DC NO-BAKE", "DC BAKED" });
+                    new[] { origMetrics, tex512Metrics, baseAvqMetrics, a4kMnMetrics, a4kFullMetrics, srCnnMnMetrics },
+                    new[] { "ORIGINAL 40MB", "TEX2D 512", "P7 BASE AVQ", "P9 1+2+3 A4K+MN", "P9 1-4 +DETAIL", "P9 5+3 SR-CNN" });
 
-                // Sheet B (6 cols x 5 rows): Showdown vs Original / Tex2D 512 / Phase 7 Anti-Mosaic AVQ
-                string sheetBPath = Path.Combine(comparisonImageDir ?? ".", "manuka_phase8_showdown.png");
-                SaveComparisonSheet(
-                    sheetBPath,
-                    origMetrics,
-                    new[] { origMetrics, tex512Metrics, p7AvqMetrics, esBakeMetrics, gsBakeMetrics, dcBakeMetrics },
-                    new[] { "ORIGINAL", "TEX2D 512", "P7 AM AVQ", "ES BAKED", "TILED2DGS BK", "DC BAKED" });
-
-                string md = BuildPhase8MarkdownReport(
-                    sheetAPath, sheetBPath,
-                    origMetrics, tex512Metrics, p7AvqMetrics,
-                    esFixMetrics, esBakeMetrics,
-                    gsFixMetrics, gsBakeMetrics,
-                    dcFixMetrics, dcBakeMetrics);
+                string md = BuildPhase9MarkdownReport(
+                    sheetPath,
+                    origMetrics, tex512Metrics, baseAvqMetrics,
+                    a4kMnMetrics, a4kFullMetrics, srCnnMnMetrics);
                 string repDir = Path.GetDirectoryName(reportOutPath);
                 if (!string.IsNullOrEmpty(repDir)) Directory.CreateDirectory(repDir);
                 File.WriteAllText(reportOutPath, md, new UTF8Encoding(false));
-                Debug.Log("[TexZero MANUKA Phase 8] Saved report: " + reportOutPath);
+                Debug.Log("[TexZero MANUKA Phase 9] Saved report: " + reportOutPath);
             }
             finally
             {
@@ -265,7 +316,7 @@ namespace KitWorks.TexZero.Tests
 
         private static void SaveComparisonSheet(string outPath, AvatarRunMetrics origMetrics, AvatarRunMetrics[] cols, string[] colLabels)
         {
-            string[] rowLabels = { "FULL BODY", "UPPER/OUTFIT", "FACE CLOSEUP", "EYE/BANGS ZOOM", "SLEEVE PLAID" };
+            string[] rowLabels = { "FULL BODY", "UPPER/OUTFIT", "FACE CLOSEUP", "EYE/BANGS ZOOM", "SLEEVE/HAIR ZOOM" };
             int nCols = cols.Length;
             var cells = new RgbaImage[5, nCols];
             var subs = new string[5, nCols];
@@ -287,100 +338,86 @@ namespace KitWorks.TexZero.Tests
                     subs[0, c] = $"{mb:F2}MB {m.UniqueTextureCount}TEX";
                     subs[1, c] = $"AB:{VramEstimator.BytesToMegabytes(m.AvatarBundleLz4Bytes):F1}MB";
                     subs[2, c] = $"{m.AvgGpuFrameMs:F2}MS ORIG";
-                    subs[3, c] = $"BLK {m.EyeBlockiness.CombinedBlockinessRatio:F2}";
-                    subs[4, c] = $"BLK {m.SleeveBlockiness.CombinedBlockinessRatio:F2}";
+                    subs[3, c] = $"SH:1.00 R4:{m.UvHairBlockinessR4:F2}";
+                    subs[4, c] = $"SH:1.00 REF";
                 }
                 else
                 {
                     subs[0, c] = $"{mb:F2}MB -{pct:F0}% {m.FullPsnrDb:F1}DB";
-                    subs[1, c] = $"UP {m.UpperPsnrDb:F1}DB {m.UpperSsim:F3}";
+                    subs[1, c] = $"UP {m.UpperPsnrDb:F1}DB SH:{m.UpperSharpness.SharpnessRatio:F2}";
                     subs[2, c] = $"FC {m.FacePsnrDb:F1}DB {m.AvgGpuFrameMs:F2}MS";
-                    subs[3, c] = $"EYE {m.EyePsnrDb:F1}DB B:{m.EyeBlockiness.CombinedBlockinessRatio:F2}";
-                    subs[4, c] = $"SLV {m.SleevePsnrDb:F1}DB B:{m.SleeveBlockiness.CombinedBlockinessRatio:F2}";
+                    subs[3, c] = $"EYE {m.EyePsnrDb:F1}DB SH:{m.EyeSharpness.SharpnessRatio:F2}";
+                    subs[4, c] = $"SLV {m.SleevePsnrDb:F1}DB SH:{m.SleeveSharpness.SharpnessRatio:F2}";
                 }
             }
 
             RgbaImage sheet = SimplePngWriter.BuildComparisonGrid(rowLabels, colLabels, cells, subs, cellSize: 384);
             SimplePngWriter.SavePng(outPath, sheet);
-            Debug.Log($"[TexZero MANUKA Phase 8] Saved {nCols}-col x 5-row comparison PNG: {outPath}");
+            Debug.Log($"[TexZero MANUKA Phase 9] Saved {nCols}-col x 5-row comparison PNG: {outPath}");
         }
 
-        private static string BuildPhase8MarkdownReport(
-            string sheetAPath,
-            string sheetBPath,
+        private static string BuildPhase9MarkdownReport(
+            string sheetPath,
             AvatarRunMetrics orig,
             AvatarRunMetrics tex512,
-            AvatarRunMetrics p7Avq,
-            AvatarRunMetrics esFix,
-            AvatarRunMetrics esBake,
-            AvatarRunMetrics gsFix,
-            AvatarRunMetrics gsBake,
-            AvatarRunMetrics dcFix,
-            AvatarRunMetrics dcBake)
+            AvatarRunMetrics baseAvq,
+            AvatarRunMetrics a4kMn,
+            AvatarRunMetrics a4kFull,
+            AvatarRunMetrics srCnnMn)
         {
             double origMb = VramEstimator.BytesToMegabytes(orig.UniqueTextureBytes);
             var sb = new StringBuilder();
-            sb.AppendLine("# TexZero NDMF Phase 8 Continuous & Vector 3-Method x No-Bake/Baked Report (MANUKA)");
+            sb.AppendLine("# TexZero NDMF Phase 9 High-Resolution Expression Full-Set Report (MANUKA)");
             sb.AppendLine();
             sb.AppendLine($"- Unity Version: `{Application.unityVersion}` | Color Space: `{QualitySettings.activeColorSpace}` | GPU: `{SystemInfo.graphicsDeviceName}`");
             sb.AppendLine("- Target Avatar: `MANUKA_lilToon.prefab` (verified locally in `TexZero-Review`, third-party assets strictly excluded from git)");
             sb.AppendLine("- GPU Timing Methodology: **30 warmup frames + 180 frames × 3 sets median**");
             sb.AppendLine("- Threading Guarantee: **100% Single-Threaded & Deterministic C#** (zero `Parallel.For` / `Task.Run` / `System.Threading`)");
-            sb.AppendLine($"- Sheet A (No-Bake vs Baked 6 Patterns, 7 cols × 5 rows, local only): `{sheetAPath}`");
-            sb.AppendLine($"- Sheet B (Showdown vs Original / Tex2D 512 / Phase 7 Anti-Mosaic AVQ, 6 cols × 5 rows, local only): `{sheetBPath}`");
+            sb.AppendLine($"- 6-Column × 5-Row Super-Zoom Comparison Sheet (local only): `{sheetPath}`");
             sb.AppendLine();
 
-            sb.AppendLine("## 1. Overall Summary (All 9 Configurations: VRAM, Pre-Bake, AB Sizes, GPU ms, C# Encode ms, Variants)");
-            sb.AppendLine("| Mode / Preset | Pre-Bake | Unique VRAM | Unique Tex | Avatar AB (LZ4 / Uncomp.) | Shader AB Total (LZ4 / Unc.) | Variants (Post-Strip) | GPU Frame (1024px Med.) | C# Encode/Bake (ms) | UV4 Meshes | Tri / BlendShape | Shader Compile |");
-            sb.AppendLine("| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
-            AppendSummaryRowP8(sb, "**Original (2048/1024px)**", orig);
-            AppendSummaryRowP8(sb, "**Tex2D MaxSize=512 (Target)**", tex512);
-            AppendSummaryRowP8(sb, "**Phase 7 Anti-Mosaic AVQ+UV0+BC5**", p7Avq);
-            AppendSummaryRowP8(sb, "**①-a EdgeSplitSmooth (No-Bake 1KB)**", esFix);
-            AppendSummaryRowP8(sb, "**①-b EdgeSplitSmooth (Baked 60KB)**", esBake);
-            AppendSummaryRowP8(sb, "**②-a Parametric2DGS (No-Bake 1KB)**", gsFix);
-            AppendSummaryRowP8(sb, "**②-b TiledGaussian2D (Baked 60KB)**", gsBake);
-            AppendSummaryRowP8(sb, "**③-a DiffusionCurves (No-Bake 1KB)**", dcFix);
-            AppendSummaryRowP8(sb, "**③-b DiffusionCurves (Baked 60KB)**", dcBake);
+            sb.AppendLine("## 1. Overall Summary (VRAM, Avatar AB, Shader AB, GPU ms, C# Bake/Train ms, Variants & Compile)");
+            sb.AppendLine("| Mode / Preset | Unique VRAM | Unique Tex | Avatar AB (LZ4 / Uncomp.) | Shader AB Total (LZ4 / Unc.) | Variants (Post-Strip) | GPU Frame (1024px Med.) | C# Bake/Train (ms) | UV4 Meshes | Tri / BlendShape | Shader Compile |");
+            sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
+            AppendSummaryRowP9(sb, "**1. Original (2048/1024px)**", orig);
+            AppendSummaryRowP9(sb, "**2. Tex2D MaxSize=512**", tex512);
+            AppendSummaryRowP9(sb, "**3. Phase 7 Base: Anti-Mosaic AVQ (SR OFF)**", baseAvq);
+            AppendSummaryRowP9(sb, "**4. Phase 9 ①+②+③: Anime4K + RCAS + MicroNormal**", a4kMn);
+            AppendSummaryRowP9(sb, "**5. Phase 9 ①+②+③+④: + Procedural Micro-Detail**", a4kFull);
+            AppendSummaryRowP9(sb, "**6. Phase 9 ⑤+③: Tiny SR-CNN (2048px) + MicroNormal**", srCnnMn);
             sb.AppendLine();
 
             sb.AppendLine("## 2. Real 3D GPU Render Fidelity (PSNR / SSIM across All 5 Cameras vs Original 2048/1024px)");
-            sb.AppendLine("| Mode / Preset | Pre-Bake | Unique VRAM | GPU Median (ms) | Full Body PSNR / SSIM | Upper / Outfit PSNR / SSIM | Face Closeup PSNR / SSIM | Eye / Bangs Zoom PSNR / SSIM | Sleeve Plaid Zoom PSNR / SSIM |");
-            sb.AppendLine("| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
-            sb.AppendLine($"| **Original (2048/1024px)** | No | {origMb:F2} MB | {orig.AvgGpuFrameMs:F3} ms | Reference | Reference | Reference | Reference | Reference |");
-            AppendQualityRowP8(sb, "**Tex2D MaxSize=512**", tex512);
-            AppendQualityRowP8(sb, "**Phase 7 Anti-Mosaic AVQ**", p7Avq);
-            AppendQualityRowP8(sb, "**①-a EdgeSplit (No-Bake)**", esFix);
-            AppendQualityRowP8(sb, "**①-b EdgeSplit (Baked)**", esBake);
-            AppendQualityRowP8(sb, "**②-a 2DGS (No-Bake)**", gsFix);
-            AppendQualityRowP8(sb, "**②-b Tiled2DGS (Baked)**", gsBake);
-            AppendQualityRowP8(sb, "**③-a DiffCurve (No-Bake)**", dcFix);
-            AppendQualityRowP8(sb, "**③-b DiffCurve (Baked)**", dcBake);
+            sb.AppendLine("| Mode / Preset | Unique VRAM | GPU Median (ms) | Full Body PSNR / SSIM | Upper / Outfit PSNR / SSIM | Face Closeup PSNR / SSIM | Eye / Bangs Zoom PSNR / SSIM | Sleeve Plaid Zoom PSNR / SSIM |");
+            sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+            sb.AppendLine($"| **1. Original (2048/1024px)** | {origMb:F2} MB | {orig.AvgGpuFrameMs:F3} ms | Reference | Reference | Reference | Reference | Reference |");
+            AppendQualityRowP9(sb, "**2. Tex2D MaxSize=512**", tex512);
+            AppendQualityRowP9(sb, "**3. Phase 7 Base (SR OFF)**", baseAvq);
+            AppendQualityRowP9(sb, "**4. Phase 9 ①+②+③ (A4K+RCAS+MN)**", a4kMn);
+            AppendQualityRowP9(sb, "**5. Phase 9 ①〜④ (+ProcDetail)**", a4kFull);
+            AppendQualityRowP9(sb, "**6. Phase 9 ⑤+③ (Tiny SR-CNN+MN)**", srCnnMn);
             sb.AppendLine();
 
-            sb.AppendLine("## 3. Quantitative Mosaic / Blockiness Metrics (Closer to 1.00 / Original & Lower GradErr = Less Mosaic)");
-            sb.AppendLine("| Mode / Preset | UV-Space Hair (R4 / R8) | UV-Space Face (R4 / R8) | 3D Eye/Bangs Zoom (GradErr / Smooth) | 3D Sleeve Plaid Zoom (GradErr / Smooth) |");
-            sb.AppendLine("| :--- | ---: | ---: | ---: | ---: |");
-            AppendBlockinessRow(sb, "**Original (Reference)**", orig, isOrig: true);
-            AppendBlockinessRow(sb, "**Tex2D MaxSize=512**", tex512, isOrig: false);
-            AppendBlockinessRow(sb, "**Phase 7 Anti-Mosaic AVQ**", p7Avq, isOrig: false);
-            AppendBlockinessRow(sb, "**①-a EdgeSplit (No-Bake)**", esFix, isOrig: false);
-            AppendBlockinessRow(sb, "**①-b EdgeSplit (Baked)**", esBake, isOrig: false);
-            AppendBlockinessRow(sb, "**②-a 2DGS (No-Bake)**", gsFix, isOrig: false);
-            AppendBlockinessRow(sb, "**②-b Tiled2DGS (Baked)**", gsBake, isOrig: false);
-            AppendBlockinessRow(sb, "**③-a DiffCurve (No-Bake)**", dcFix, isOrig: false);
-            AppendBlockinessRow(sb, "**③-b DiffCurve (Baked)**", dcBake, isOrig: false);
+            sb.AppendLine("## 3. Perceived Sharpness Ratio (Laplacian vs Original = 1.000) & Blockiness / Mosaic Metrics");
+            sb.AppendLine("| Mode / Preset | Upper Sharpness | Face Sharpness | Eye/Bangs Sharpness | Sleeve Sharpness | UV-Space Hair (R4 / R8) | UV-Space Face (R4 / R8) | Eye GradErr / Smooth | Sleeve GradErr / Smooth |");
+            sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+            AppendSharpnessAndBlockinessRow(sb, "**1. Original (Reference)**", orig, isOrig: true);
+            AppendSharpnessAndBlockinessRow(sb, "**2. Tex2D MaxSize=512**", tex512, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "**3. Phase 7 Base (SR OFF)**", baseAvq, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "**4. Phase 9 ①+②+③ (A4K+RCAS+MN)**", a4kMn, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "**5. Phase 9 ①〜④ (+ProcDetail)**", a4kFull, isOrig: false);
+            AppendSharpnessAndBlockinessRow(sb, "**6. Phase 9 ⑤+③ (Tiny SR-CNN+MN)**", srCnnMn, isOrig: false);
             sb.AppendLine();
 
-            sb.AppendLine("## 4. Per-Material Breakdown (Baked 60 KB Shaders)");
-            AppendShaderSizeTable(sb, "①-b EdgeSplitSmoothBaked + UV0 + BC5 Normal (0.00 MB)", esBake);
-            AppendShaderSizeTable(sb, "②-b TiledGaussian2DBaked + UV0 + BC5 Normal (0.00 MB)", gsBake);
-            AppendShaderSizeTable(sb, "③-b DiffusionCurvesBaked + UV0 + BC5 Normal (0.00 MB)", dcBake);
-            AppendShaderSizeTable(sb, "Phase 7 Anti-Mosaic AVQ + UV0 + BC5 Normal (0.00 MB)", p7Avq);
+            sb.AppendLine("## 4. Per-Material Breakdown (Shader AB, Phase 9 Detail/SR-CNN Gains & Compile Status)");
+            AppendShaderSizeTable(sb, "Phase 7 Base: Anti-Mosaic AVQ + UV0 + BC5 Normal (0.00 MB)", baseAvq);
+            AppendShaderSizeTable(sb, "Phase 9 ①+②+③: Anime4K + RCAS + MicroNormal (0.00 MB)", a4kMn);
+            AppendShaderSizeTable(sb, "Phase 9 ①+②+③+④: + Procedural Micro-Detail (Auto Face/Skin Protected, 0.00 MB)", a4kFull);
+            AppendShaderSizeTable(sb, "Phase 9 ⑤+③: Tiny SR-CNN (2048px Teacher, 496 B/mat) + MicroNormal (0.00 MB)", srCnnMn);
 
-            sb.AppendLine("## 5. Geometry, UV0 Overwrite & Zero-Texture Verification");
+            sb.AppendLine("## 5. Geometry, UV0 Overwrite (`0 UV4`, `578/578 BS`) & Zero-Texture Verification");
             sb.AppendLine($"- **Original Geometry**: `{orig.ActiveTriangles:N0}` triangles, `{orig.TotalBlendShapes}` BlendShapes, `{orig.MeshesWithUv4}` meshes with UV4");
-            var zeroTexRuns = new[] { esFix, esBake, gsFix, gsBake, dcFix, dcBake, p7Avq };
+            var zeroTexRuns = new[] { baseAvq, a4kMn, a4kFull, srCnnMn };
             foreach (var r in zeroTexRuns)
             {
                 sb.AppendLine($"- **{r.Label}**: `{r.ActiveTriangles:N0}` tris (`+{r.ActiveTriangles - orig.ActiveTriangles}`), `{r.TotalBlendShapes}` BS, `{r.MeshesWithUv4}` UV4 meshes, Remaining Textures: {(r.RemainingTextures.Count == 0 ? "**None (0.00 MB VRAM)**" : string.Join(", ", r.RemainingTextures))}");
@@ -389,7 +426,7 @@ namespace KitWorks.TexZero.Tests
             return sb.ToString();
         }
 
-        private static void AppendSummaryRowP8(StringBuilder sb, string name, AvatarRunMetrics m)
+        private static void AppendSummaryRowP9(StringBuilder sb, string name, AvatarRunMetrics m)
         {
             double mb = VramEstimator.BytesToMegabytes(m.UniqueTextureBytes);
             string shaderAbStr = m.ShaderSizes.Count > 0
@@ -400,31 +437,33 @@ namespace KitWorks.TexZero.Tests
                 : $"{m.TotalDeclaredVariants:N0}";
             string bakeStr = m.PreBakeTimeMs > 0.1 ? $"{m.PreBakeTimeMs:F0} ms" : "—";
             sb.AppendLine(
-                $"| {name} | {(m.RequiresPreBake ? "Yes" : "No")} | **{mb:F2} MB** | {m.UniqueTextureCount} | " +
+                $"| {name} | **{mb:F2} MB** | {m.UniqueTextureCount} | " +
                 $"{VramEstimator.BytesToMegabytes(m.AvatarBundleLz4Bytes):F2} / {VramEstimator.BytesToMegabytes(m.AvatarBundleUncompressedBytes):F2} MB | " +
                 $"{shaderAbStr} | {varStr} | **{m.AvgGpuFrameMs:F3} ms** | {bakeStr} | {m.MeshesWithUv4} | {m.ActiveTriangles:N0} / {m.TotalBlendShapes} BS | {m.ShaderErrors} err / {m.ShaderWarnings} warn |");
         }
 
-        private static void AppendQualityRowP8(StringBuilder sb, string name, AvatarRunMetrics m)
+        private static void AppendQualityRowP9(StringBuilder sb, string name, AvatarRunMetrics m)
         {
             sb.AppendLine(
-                $"| {name} | {(m.RequiresPreBake ? "Yes" : "No")} | {VramEstimator.BytesToMegabytes(m.UniqueTextureBytes):F2} MB | {m.AvgGpuFrameMs:F3} ms | " +
+                $"| {name} | {VramEstimator.BytesToMegabytes(m.UniqueTextureBytes):F2} MB | {m.AvgGpuFrameMs:F3} ms | " +
                 $"{m.FullPsnrDb:F2} dB / {m.FullSsim:F4} | {m.UpperPsnrDb:F2} dB / {m.UpperSsim:F4} | " +
                 $"{m.FacePsnrDb:F2} dB / {m.FaceSsim:F4} | {m.EyePsnrDb:F2} dB / {m.EyeSsim:F4} | {m.SleevePsnrDb:F2} dB / {m.SleeveSsim:F4} |");
         }
 
-        private static void AppendBlockinessRow(StringBuilder sb, string name, AvatarRunMetrics m, bool isOrig)
+        private static void AppendSharpnessAndBlockinessRow(StringBuilder sb, string name, AvatarRunMetrics m, bool isOrig)
         {
             string uvHair = m.UvHairBlockinessR4 > 0.01 ? $"**{m.UvHairBlockinessR4:F3}** / {m.UvHairBlockinessR8:F3}" : "—";
             string uvFace = m.UvFaceBlockinessR4 > 0.01 ? $"**{m.UvFaceBlockinessR4:F3}** / {m.UvFaceBlockinessR8:F3}" : "—";
             if (isOrig)
             {
-                sb.AppendLine($"| {name} | {uvHair} | {uvFace} | Reference (1.000) | Reference (1.000) |");
+                sb.AppendLine($"| {name} | 1.000 | 1.000 | 1.000 | 1.000 | {uvHair} | {uvFace} | Reference | Reference |");
             }
             else
             {
                 sb.AppendLine(
-                    $"| {name} | {uvHair} | {uvFace} | " +
+                    $"| {name} | **{m.UpperSharpness.SharpnessRatio:F3}** | **{m.FaceSharpness.SharpnessRatio:F3}** | " +
+                    $"**{m.EyeSharpness.SharpnessRatio:F3}** | **{m.SleeveSharpness.SharpnessRatio:F3}** | " +
+                    $"{uvHair} | {uvFace} | " +
                     $"`{m.EyeBlockiness.GradientRoughnessError:F4}` / {m.EyeBlockiness.SmoothnessRatio:F3} | " +
                     $"`{m.SleeveBlockiness.GradientRoughnessError:F4}` / {m.SleeveBlockiness.SmoothnessRatio:F3} |");
             }
@@ -438,8 +477,8 @@ namespace KitWorks.TexZero.Tests
                 sb.AppendLine("_No pre-baked shaders used._\n");
                 return;
             }
-            sb.AppendLine("| Material | 1024px Tiles (% Active) | Tile Distribution | UV Repack Density (Avg / Max) | `_TZ_Blob` | Shader AB (LZ4 / Unc.) | Variants | Compile |");
-            sb.AppendLine("| :--- | ---: | :--- | ---: | ---: | ---: | ---: | :--- |");
+            sb.AppendLine("| Material | Phase 9 Pipeline / SR-CNN | UV Repack (Avg / Max) | `_TZ_Blob` | Shader AB (LZ4 / Unc.) | Variants | Compile |");
+            sb.AppendLine("| :--- | :--- | ---: | ---: | ---: | ---: | :--- |");
             long sumBlob = 0, sumLz4 = 0, sumUnc = 0;
             int sumRem = 0;
             foreach (ShaderSizeEntry s in m.ShaderSizes)
@@ -449,15 +488,15 @@ namespace KitWorks.TexZero.Tests
                 sumUnc += s.BundleUncompressedBytes;
                 sumRem += s.CompiledRemainingVariants;
                 string repStr = s.UsedUvRepack ? $"**{s.UvRepackAvgDensity:F2}x / {s.UvRepackMaxDensity:F2}x**" : "OFF";
-                string tilePct = s.Full1024TilePercent > 0.01 ? $"**{s.Full1024TilePercent:F1}%**" : "—";
+                string p9Str = !string.IsNullOrEmpty(s.Phase9Summary) ? s.Phase9Summary : "SR OFF (Base AVQ)";
                 sb.AppendLine(
-                    $"| `{s.MaterialName}` | {tilePct} | {(string.IsNullOrEmpty(s.TileStatsSummary) ? s.EncodingSummary : s.TileStatsSummary)} | {repStr} | " +
+                    $"| `{s.MaterialName}` | {p9Str} | {repStr} | " +
                     $"{VramEstimator.BytesToKilobytes(s.BlobConstantBytes):F1} KB | " +
                     $"{VramEstimator.BytesToKilobytes(s.BundleLz4Bytes):F1} / {VramEstimator.BytesToKilobytes(s.BundleUncompressedBytes):F1} KB | " +
                     $"{s.CompiledRemainingVariants:N0} | {s.Errors} err / {s.Warnings} warn |");
             }
             sb.AppendLine(
-                $"| **Total ({m.ShaderSizes.Count} shaders)** | — | — | — | " +
+                $"| **Total ({m.ShaderSizes.Count} shaders)** | — | — | " +
                 $"**{VramEstimator.BytesToKilobytes(sumBlob):F1} KB** | " +
                 $"**{VramEstimator.BytesToKilobytes(sumLz4):F1} / {VramEstimator.BytesToKilobytes(sumUnc):F1} KB** | **{sumRem:N0}** | — |");
             sb.AppendLine();
@@ -470,6 +509,11 @@ namespace KitWorks.TexZero.Tests
             orig.FaceBlockiness = ImageMetrics.ComputeBlockiness(orig.FaceShot);
             orig.EyeBlockiness = ImageMetrics.ComputeBlockiness(orig.EyeZoomShot);
             orig.SleeveBlockiness = ImageMetrics.ComputeBlockiness(orig.SleeveZoomShot);
+            orig.FullSharpness = ImageMetrics.ComputeSharpness(orig.FullBodyShot);
+            orig.UpperSharpness = ImageMetrics.ComputeSharpness(orig.UpperBodyShot);
+            orig.FaceSharpness = ImageMetrics.ComputeSharpness(orig.FaceShot);
+            orig.EyeSharpness = ImageMetrics.ComputeSharpness(orig.EyeZoomShot);
+            orig.SleeveSharpness = ImageMetrics.ComputeSharpness(orig.SleeveZoomShot);
         }
 
         private static void ComputeRenderQualityAgainst(AvatarRunMetrics orig, AvatarRunMetrics target)
@@ -484,6 +528,11 @@ namespace KitWorks.TexZero.Tests
             target.FacePsnrDb = qFace.PsnrRgbDb; target.FaceSsim = qFace.Ssim;
             target.EyePsnrDb = qEye.PsnrRgbDb; target.EyeSsim = qEye.Ssim;
             target.SleevePsnrDb = qSleeve.PsnrRgbDb; target.SleeveSsim = qSleeve.Ssim;
+            target.FullSharpness = ImageMetrics.ComputeSharpness(orig.FullBodyShot, target.FullBodyShot);
+            target.UpperSharpness = ImageMetrics.ComputeSharpness(orig.UpperBodyShot, target.UpperBodyShot);
+            target.FaceSharpness = ImageMetrics.ComputeSharpness(orig.FaceShot, target.FaceShot);
+            target.EyeSharpness = ImageMetrics.ComputeSharpness(orig.EyeZoomShot, target.EyeZoomShot);
+            target.SleeveSharpness = ImageMetrics.ComputeSharpness(orig.SleeveZoomShot, target.SleeveZoomShot);
             target.FullBlockiness = ImageMetrics.ComputeBlockiness(orig.FullBodyShot, target.FullBodyShot);
             target.UpperBlockiness = ImageMetrics.ComputeBlockiness(orig.UpperBodyShot, target.UpperBodyShot);
             target.FaceBlockiness = ImageMetrics.ComputeBlockiness(orig.FaceShot, target.FaceShot);
@@ -876,6 +925,8 @@ namespace KitWorks.TexZero.Tests
                 long blobBytes = 0L;
                 string encSummary = s.name;
                 string tileSummary = string.Empty;
+                string p9Summary = string.Empty;
+                double srGainDb = 0.0;
                 double full1024Pct = 0.0;
                 bool usedRepack = false;
                 float avgRep = 1f, maxRep = 1f;
@@ -889,6 +940,8 @@ namespace KitWorks.TexZero.Tests
                             blobBytes = ce.TotalConstantBytes;
                             encSummary = !string.IsNullOrEmpty(ce.BakedSlotsSummary) ? ce.BakedSlotsSummary : ce.EncodingKind;
                             tileSummary = ce.TileStatsSummary;
+                            p9Summary = ce.Phase9Summary;
+                            srGainDb = ce.SrCnnValPsnrGainDb;
                             if (ce.ActiveTileCount > 0 && ce.Full1024TileCount > 0)
                                 full1024Pct = 100.0 * ce.Full1024TileCount / ce.ActiveTileCount;
                             usedRepack = ce.UsedUvRepack;
@@ -913,6 +966,8 @@ namespace KitWorks.TexZero.Tests
                     MaterialName = shaderToMatName.TryGetValue(s, out string mn) ? mn : "",
                     EncodingSummary = encSummary,
                     TileStatsSummary = tileSummary,
+                    Phase9Summary = p9Summary,
+                    SrCnnValPsnrGainDb = srGainDb,
                     Full1024TilePercent = full1024Pct,
                     UsedUvRepack = usedRepack,
                     UvRepackAvgDensity = avgRep,

@@ -73,6 +73,16 @@ namespace KitWorks.TexZero.Core
         public bool EnableAntiMosaic = true;
         public float AntiMosaicStrength = 0.85f;
         public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
+
+        // Phase 9: High-Resolution Expression (+0.00 MB VRAM)
+        public TexZeroSuperResMode SuperResMode = TexZeroSuperResMode.Off;
+        public float SuperResStrength = 0.65f;
+        public float MicroNormalStrength = 0.0f;
+        public TexZeroProceduralDetailMode ProceduralDetailMode = TexZeroProceduralDetailMode.Off;
+        public float ProceduralDetailStrength = 0.45f;
+        public Float4 MicroDetailParams = new Float4(0f, 1f, 96f, 0.7f);
+        public TinySrCnnResult TinySrCnn;
+
         public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
         public UvCropRect MainUvCrop = UvCropRect.Full;
 
@@ -147,10 +157,48 @@ namespace KitWorks.TexZero.Core
                 return (wOff, u4Off);
             };
 
-            // Compile-time filter, anti-mosaic, repacked UV, outline, and pass optimization defines (zero FXC X4121 warnings)
+            // Compile-time filter, anti-mosaic, Phase 9 high-res expression, repacked UV, outline, and pass optimization defines (zero FXC X4121 warnings)
             defines.AppendLine("        #define TZ_BLOCK_FILTER " + (int)payload.BlockFilter);
             defines.AppendLine("        #define TZ_ANTI_MOSAIC " + (payload.EnableAntiMosaic ? "1" : "0"));
             defines.AppendLine("        #define TZ_OUTLINE_USES_MAIN " + (payload.OutlineUsesMain ? "1" : "0"));
+
+            bool srCnnActive = payload.SuperResMode == TexZeroSuperResMode.TinySrCnn
+                            && payload.TinySrCnn != null
+                            && !payload.TinySrCnn.FallbackTriggered
+                            && payload.TinySrCnn.RecommendedGain > 1e-4f;
+            int effSuperResMode = (payload.SuperResMode == TexZeroSuperResMode.TinySrCnn && !srCnnActive)
+                ? 0
+                : (int)payload.SuperResMode;
+            bool effMicroNormal = payload.MicroNormalStrength > 0.001f;
+            int effProcDetail = (payload.ProceduralDetailMode == TexZeroProceduralDetailMode.Off ||
+                                 payload.ProceduralDetailMode == TexZeroProceduralDetailMode.AutoByMaterial)
+                ? 0
+                : (int)payload.ProceduralDetailMode;
+
+            defines.AppendLine("        #define TZ_SUPERRES_MODE " + effSuperResMode);
+            defines.AppendLine("        #define TZ_MICRO_NORMAL_ENABLED " + (effMicroNormal ? "1" : "0"));
+            defines.AppendLine("        #define TZ_PROC_DETAIL_MODE " + effProcDetail);
+            if (srCnnActive)
+            {
+                defines.AppendLine("        #define TZ_HAS_SR_CNN 1");
+                bakedSlots.Add("TinySrCnn(496B,+" + payload.TinySrCnn.ValPsnrGainDb.ToString("F2", CultureInfo.InvariantCulture) + "dB)");
+            }
+            else if (effSuperResMode == (int)TexZeroSuperResMode.RcasOnly)
+            {
+                bakedSlots.Add("RCAS");
+            }
+            else if (effSuperResMode == (int)TexZeroSuperResMode.Anime4kEdgeAndRcas)
+            {
+                bakedSlots.Add("Anime4K+RCAS");
+            }
+            if (effMicroNormal)
+            {
+                bakedSlots.Add("MicroNormal");
+            }
+            if (effProcDetail > 0)
+            {
+                bakedSlots.Add("ProcDetail(" + payload.ProceduralDetailMode + ")");
+            }
             if (payload.FastForwardAdd)
             {
                 defines.AppendLine("        #define TZ_FAST_FORWARD_ADD 1");
@@ -611,6 +659,26 @@ namespace KitWorks.TexZero.Core
                 CultureInfo.InvariantCulture,
                 "        _TZ_AntiMosaicStrength (\"TexZero Anti-Mosaic Strength\", Range(0, 1)) = {0:F3}",
                 clampedAntiMosaic));
+            float clampedSr = effSuperResMode > 0 ? Math.Max(0f, Math.Min(1f, payload.SuperResStrength)) : 0f;
+            sb.AppendLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "        _TZ_SuperResStrength (\"TexZero Super-Res Strength\", Range(0, 1)) = {0:F3}",
+                clampedSr));
+            float clampedMn = effMicroNormal ? Math.Max(0f, Math.Min(1f, payload.MicroNormalStrength)) : 0f;
+            sb.AppendLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "        _TZ_MicroNormalStrength (\"TexZero Micro-Normal Strength\", Range(0, 1)) = {0:F3}",
+                clampedMn));
+            float clampedPd = effProcDetail > 0 ? Math.Max(0f, Math.Min(1f, payload.ProceduralDetailStrength)) : 0f;
+            sb.AppendLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "        _TZ_ProcDetailStrength (\"TexZero Procedural Detail Strength\", Range(0, 1)) = {0:F3}",
+                clampedPd));
+            Float4 mdp = payload.MicroDetailParams;
+            sb.AppendLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "        _TZ_MicroDetailParams (\"TexZero Micro-Detail Params\", Vector) = ({0:F4}, {1:F4}, {2:F2}, {3:F3})",
+                mdp.X, mdp.Y, mdp.Z, mdp.W));
             sb.AppendLine("    }");
             sb.AppendLine();
             bool shadowNeedsBlob = lilRender > 0 || hasBakedOutlineWidth;
@@ -642,6 +710,23 @@ namespace KitWorks.TexZero.Core
                   .Append(blobWords[w + 3].ToString("X8")).Append(i + 1 < totalUint4s ? "u)," : "u)").AppendLine();
             }
             sb.AppendLine("        };");
+            if (srCnnActive)
+            {
+                sb.AppendLine("        #if defined(UNITY_PASS_FORWARDBASE)");
+                sb.AppendLine("        static const float4 _TZ_SrW[31] = {");
+                Float4[] srw = payload.TinySrCnn.PackedWeights;
+                for (int i = 0; i < TinySrCnnResult.PackedFloat4Count; i++)
+                {
+                    Float4 v = srw[i];
+                    sb.AppendFormat(
+                        CultureInfo.InvariantCulture,
+                        "            float4({0:F6}, {1:F6}, {2:F6}, {3:F6}){4}\n",
+                        v.X, v.Y, v.Z, v.W,
+                        i + 1 < TinySrCnnResult.PackedFloat4Count ? "," : "");
+                }
+                sb.AppendLine("        };");
+                sb.AppendLine("        #endif");
+            }
             sb.AppendLine("        #endif");
             sb.AppendLine("    ENDHLSL");
             sb.AppendLine();
@@ -649,7 +734,12 @@ namespace KitWorks.TexZero.Core
             sb.AppendLine("    {");
             sb.AppendLine("        Tags " + tags);
             sb.AppendLine("        HLSLINCLUDE");
-            sb.AppendLine(BuildPrunedFeatureDefines(payload.ActiveFeatures, hasBakedOutlineWidth, hasOutline));
+            BakedLilFeatureMask effectiveFeatures = payload.ActiveFeatures;
+            if (effMicroNormal || effProcDetail > 0)
+            {
+                effectiveFeatures |= BakedLilFeatureMask.Normal1st;
+            }
+            sb.AppendLine(BuildPrunedFeatureDefines(effectiveFeatures, hasBakedOutlineWidth, hasOutline));
             if (payload.StripUnusedVariants)
             {
                 string skipKws = "LIGHTMAP_ON DIRLIGHTMAP_COMBINED DYNAMICLIGHTMAP_ON LIGHTMAP_SHADOW_MIXING SHADOWS_SHADOWMASK FOG_LINEAR FOG_EXP FOG_EXP2 INSTANCING_ON PROCEDURAL_INSTANCING_ON EDITOR_VISUALIZATION";
@@ -841,7 +931,7 @@ namespace KitWorks.TexZero.Core
             #pragma vertex vert
             #pragma fragment frag" + blobDef + @"
             " + pragmas + @"
-            " + extraPreInclude + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength;
+            " + extraPreInclude + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/" + passInclude + @"""
@@ -871,7 +961,7 @@ namespace KitWorks.TexZero.Core
             #pragma multi_compile_shadowcaster
             #pragma multi_compile_instancing
             #define LIL_PASS_SHADOWCASTER" + olDef + blobDef + @"
-            " + preInc + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength;
+            " + preInc + @"#define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_shadowcaster.hlsl""
@@ -896,7 +986,7 @@ namespace KitWorks.TexZero.Core
             #pragma fragment frag
             #pragma shader_feature EDITOR_VISUALIZATION
             #define LIL_PASS_META" + blobDef + @"
-            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength;
+            #define LIL_CUSTOM_PROPERTIES float _TZ_PaletteFilter; float _TZ_UseForOutline; float _TZ_AntiMosaicStrength; float _TZ_SuperResStrength; float _TZ_MicroNormalStrength; float _TZ_ProcDetailStrength; float4 _TZ_MicroDetailParams;
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pipeline_brp.hlsl""
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_common.hlsl""" + blockInclude + @"
             #include ""Packages/jp.lilxyzw.liltoon/Shader/Includes/lil_pass_meta.hlsl""

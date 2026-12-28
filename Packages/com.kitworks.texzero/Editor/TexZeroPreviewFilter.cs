@@ -238,6 +238,11 @@ namespace KitWorks.TexZero.Editor
               .Append(opt.FastForwardAdd).Append('|')
               .Append(opt.EnableAntiMosaic).Append('|')
               .Append(Mathf.RoundToInt(opt.AntiMosaicStrength * 100f)).Append('|')
+              .Append((int)opt.SuperResMode).Append('|')
+              .Append(Mathf.RoundToInt(opt.SuperResStrength * 100f)).Append('|')
+              .Append(Mathf.RoundToInt(opt.MicroNormalStrength * 100f)).Append('|')
+              .Append((int)opt.ProceduralDetailMode).Append('|')
+              .Append(Mathf.RoundToInt(opt.ProceduralDetailStrength * 100f)).Append('|')
               .Append((int)opt.DefaultSecondaryMaskPolicy).Append('|')
               .Append((int)opt.DefaultEmissionPolicy).Append('|')
               .Append((int)opt.DefaultNormalPolicy).Append('|')
@@ -266,6 +271,10 @@ namespace KitWorks.TexZero.Editor
                       .Append(':').Append((int)r.SecondaryMaskPolicy)
                       .Append(':').Append((int)r.EmissionPolicy)
                       .Append(':').Append((int)r.NormalPolicy)
+                      .Append(':').Append(r.OverrideAntiMosaic).Append(':').Append(r.EnableAntiMosaic).Append(':').Append(Mathf.RoundToInt(r.AntiMosaicStrength * 100f))
+                      .Append(':').Append(r.OverrideSuperRes).Append(':').Append((int)r.SuperResMode).Append(':').Append(Mathf.RoundToInt(r.SuperResStrength * 100f))
+                      .Append(':').Append(r.OverrideMicroNormal).Append(':').Append(Mathf.RoundToInt(r.MicroNormalStrength * 100f))
+                      .Append(':').Append(r.OverrideProceduralDetail).Append(':').Append((int)r.ProceduralDetailMode).Append(':').Append(Mathf.RoundToInt(r.ProceduralDetailStrength * 100f))
                       .Append(':').Append(r.IgnoreAnimatorGuard);
                 }
             }

@@ -40,6 +40,16 @@ namespace KitWorks.TexZero
         public bool EnableAntiMosaic = true;
         [Range(0f, 1f)] public float AntiMosaicStrength = 0.85f;
 
+        // Phase 9: Per-material High-Res Expression overrides (① Anime4K / ② RCAS / ③ Micro-Normal / ④ Procedural Detail / ⑤ Tiny SR-CNN)
+        public bool OverrideSuperRes = false;
+        public TexZeroSuperResMode SuperResMode = TexZeroSuperResMode.Off;
+        [Range(0f, 1f)] public float SuperResStrength = 0.65f;
+        public bool OverrideMicroNormal = false;
+        [Range(0f, 1f)] public float MicroNormalStrength = 0.35f;
+        public bool OverrideProceduralDetail = false;
+        public TexZeroProceduralDetailMode ProceduralDetailMode = TexZeroProceduralDetailMode.AutoByMaterial;
+        [Range(0f, 1f)] public float ProceduralDetailStrength = 0.45f;
+
         public List<TexZeroSlotRule> ExtraSlotOverrides = new List<TexZeroSlotRule>();
     }
 
@@ -73,6 +83,21 @@ namespace KitWorks.TexZero
         [Range(0f, 1f)]
         [Tooltip("Strength of runtime GPU Anti-Mosaic deblocking & directional smoothing (0.0 = OFF, 0.85 = natural smooth default, 1.0 = max smoothness).")]
         public float AntiMosaicStrength = 0.85f;
+
+        [Header("Phase 9: High-Resolution Expression (+0.00 MB VRAM)")]
+        [Tooltip("Post-decode GPU super-resolution mode (Off / RcasOnly / Anime4kEdgeAndRcas / TinySrCnn trained on original 2048px teacher).")]
+        public TexZeroSuperResMode SuperResMode = TexZeroSuperResMode.Off;
+        [Range(0f, 1f)]
+        [Tooltip("Super-resolution strength (0.0 - 1.0).")]
+        public float SuperResStrength = 0.65f;
+        [Range(0f, 1f)]
+        [Tooltip("Albedo high-frequency gradient to RNM micro-normal synthesis strength (0.0 = OFF, 0.25-0.45 = crisp natural relief).")]
+        public float MicroNormalStrength = 0.0f;
+        [Tooltip("Analytical 0 B VRAM procedural micro-detail (AutoByMaterial strictly protects Face/Eye/Skin as Off, applies HairStrands to hair and FabricWeave to costumes).")]
+        public TexZeroProceduralDetailMode ProceduralDetailMode = TexZeroProceduralDetailMode.Off;
+        [Range(0f, 1f)]
+        [Tooltip("Procedural micro-detail intensity (auto-faded at distance via fwidth to prevent moire).")]
+        public float ProceduralDetailStrength = 0.45f;
 
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
@@ -129,6 +154,46 @@ namespace KitWorks.TexZero
             }
             strength = EnableAntiMosaic ? Mathf.Clamp01(AntiMosaicStrength) : 0f;
             return EnableAntiMosaic;
+        }
+
+        public TexZeroSuperResMode ResolveSuperRes(TexZeroMaterialRule rule, out float strength)
+        {
+            if (rule != null && rule.OverrideSuperRes)
+            {
+                strength = rule.SuperResMode != TexZeroSuperResMode.Off ? Mathf.Clamp01(rule.SuperResStrength) : 0f;
+                return rule.SuperResMode;
+            }
+            strength = SuperResMode != TexZeroSuperResMode.Off ? Mathf.Clamp01(SuperResStrength) : 0f;
+            return SuperResMode;
+        }
+
+        public float ResolveMicroNormalStrength(TexZeroMaterialRule rule)
+        {
+            if (rule != null && rule.OverrideMicroNormal)
+                return Mathf.Clamp01(rule.MicroNormalStrength);
+            return Mathf.Clamp01(MicroNormalStrength);
+        }
+
+        public TexZeroProceduralDetailMode ResolveProceduralDetail(
+            TexZeroMaterialRule rule,
+            Material mat,
+            Texture2D mainTex,
+            out float strength,
+            out string reason)
+        {
+            TexZeroProceduralDetailMode requested = (rule != null && rule.OverrideProceduralDetail)
+                ? rule.ProceduralDetailMode
+                : ProceduralDetailMode;
+            float rawStr = (rule != null && rule.OverrideProceduralDetail)
+                ? Mathf.Clamp01(rule.ProceduralDetailStrength)
+                : Mathf.Clamp01(ProceduralDetailStrength);
+
+            string matName = mat != null ? (mat.name ?? string.Empty) : string.Empty;
+            string texName = mainTex != null ? (mainTex.name ?? string.Empty) : string.Empty;
+            TexZeroProceduralDetailMode eff = ProceduralMicroDetailAnalyzer.ResolveModeForMaterial(
+                requested, matName, texName, out reason);
+            strength = eff != TexZeroProceduralDetailMode.Off ? rawStr : 0f;
+            return eff;
         }
 
         public ResolvedProfilePolicies ResolveProfilePolicies()
@@ -234,7 +299,15 @@ namespace KitWorks.TexZero
                 EnableUvRepack = EnableImportanceUvRepack,
                 OverrideAntiMosaic = false,
                 EnableAntiMosaic = EnableAntiMosaic,
-                AntiMosaicStrength = AntiMosaicStrength
+                AntiMosaicStrength = AntiMosaicStrength,
+                OverrideSuperRes = false,
+                SuperResMode = SuperResMode,
+                SuperResStrength = SuperResStrength,
+                OverrideMicroNormal = false,
+                MicroNormalStrength = MicroNormalStrength > 0.001f ? MicroNormalStrength : 0.35f,
+                OverrideProceduralDetail = false,
+                ProceduralDetailMode = ProceduralDetailMode,
+                ProceduralDetailStrength = ProceduralDetailStrength
             };
             MaterialRules.Add(created);
             return created;

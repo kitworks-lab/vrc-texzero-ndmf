@@ -89,9 +89,11 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 8 — 連続＆ベクター 3方式 × 事前ベイク あり/なし (全6パターン) + Anti-Mosaic", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 9 — 高解像度表現 (Anime4K+RCAS / Micro-Normal / 微細質感 / Tiny SR-CNN) + 0 MB VRAM", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
+            EditorGUILayout.Space(4);
+            DrawPhase9HighResBar(optimizer);
             EditorGUILayout.Space(4);
             DrawBulkModeSwitchToolbar(optimizer);
             EditorGUILayout.Space(4);
@@ -110,6 +112,21 @@ namespace KitWorks.TexZero.Editor
             {
                 EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AntiMosaicStrength)), new GUIContent("  Anti-Mosaic Strength (0.0 - 1.0)"));
             }
+
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField("Phase 9: 高解像度表現パイプライン (+0.00 MB VRAM)", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.SuperResMode)), new GUIContent("①②⑤ Super-Res Mode"));
+            if (optimizer.SuperResMode != TexZeroSuperResMode.Off)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.SuperResStrength)), new GUIContent("  Super-Res Strength (0.0 - 1.0)"));
+            }
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.MicroNormalStrength)), new GUIContent("③ Micro-Normal Strength (0.0 - 1.0)"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailMode)), new GUIContent("④ Procedural Micro-Detail (Auto Protects Face/Skin)"));
+            if (optimizer.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailStrength)), new GUIContent("  Procedural Detail Strength (0.0 - 1.0)"));
+            }
+            EditorGUILayout.Space(2);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableImportanceUvRepack)), new GUIContent("Importance UV Repack (0 GPU Cost)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.UvRepackChannelMode)), new GUIContent("UV Repack Channel (Auto UV0 / UV3)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.FastForwardAdd)), new GUIContent("Fast ForwardAdd Filter (Lightweight Point Lights)"));
@@ -222,6 +239,65 @@ namespace KitWorks.TexZero.Editor
                 SceneView.RepaintAll();
             }
             EditorGUILayout.EndHorizontal();
+        }
+
+        private void DrawPhase9HighResBar(TexZeroAvatarOptimizer optimizer)
+        {
+            EditorGUILayout.BeginVertical("box");
+            EditorGUILayout.LabelField("Phase 9 高解像度表現プリセット (+0.00 MB VRAM・事前ベイク後に即時反映)", EditorStyles.miniBoldLabel);
+            EditorGUILayout.BeginHorizontal();
+            bool isOff = optimizer.SuperResMode == TexZeroSuperResMode.Off && optimizer.MicroNormalStrength <= 0.001f && optimizer.ProceduralDetailMode == TexZeroProceduralDetailMode.Off;
+            bool isA4kMn = optimizer.SuperResMode == TexZeroSuperResMode.Anime4kEdgeAndRcas && optimizer.MicroNormalStrength > 0.001f && optimizer.ProceduralDetailMode == TexZeroProceduralDetailMode.Off;
+            bool isFull = optimizer.SuperResMode == TexZeroSuperResMode.Anime4kEdgeAndRcas && optimizer.MicroNormalStrength > 0.001f && optimizer.ProceduralDetailMode == TexZeroProceduralDetailMode.AutoByMaterial;
+            bool isSrCnn = optimizer.SuperResMode == TexZeroSuperResMode.TinySrCnn;
+
+            if (DrawPresetButton("SR OFF", isOff))
+            {
+                ApplyPhase9Preset(optimizer, TexZeroSuperResMode.Off, 0.65f, 0.0f, TexZeroProceduralDetailMode.Off, 0.45f);
+            }
+            if (DrawPresetButton("①+②+③ Anime4K+RCAS+法線", isA4kMn))
+            {
+                ApplyPhase9Preset(optimizer, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.Off, 0.45f);
+            }
+            if (DrawPresetButton("①〜④ +微細質感(Auto保護)", isFull))
+            {
+                ApplyPhase9Preset(optimizer, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f);
+            }
+            if (DrawPresetButton("⑤+③ Tiny SR-CNN (2048px教師)", isSrCnn))
+            {
+                ApplyPhase9Preset(optimizer, TexZeroSuperResMode.TinySrCnn, 0.85f, 0.35f, TexZeroProceduralDetailMode.Off, 0.45f);
+            }
+            EditorGUILayout.EndHorizontal();
+            EditorGUILayout.EndVertical();
+        }
+
+        private void ApplyPhase9Preset(
+            TexZeroAvatarOptimizer optimizer,
+            TexZeroSuperResMode srMode,
+            float srStr,
+            float mnStr,
+            TexZeroProceduralDetailMode pdMode,
+            float pdStr)
+        {
+            Undo.RecordObject(optimizer, "Apply Phase 9 High-Res Preset");
+            optimizer.SuperResMode = srMode;
+            optimizer.SuperResStrength = srStr;
+            optimizer.MicroNormalStrength = mnStr;
+            optimizer.ProceduralDetailMode = pdMode;
+            optimizer.ProceduralDetailStrength = pdStr;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                TexZeroMaterialRule r = optimizer.FindRuleForMaterial(_rows[i].Material);
+                if (r != null)
+                {
+                    r.OverrideSuperRes = false;
+                    r.OverrideMicroNormal = false;
+                    r.OverrideProceduralDetail = false;
+                }
+            }
+            EditorUtility.SetDirty(optimizer);
+            ScanAvatar(optimizer);
+            SceneView.RepaintAll();
         }
 
         private void DrawBulkModeSwitchToolbar(TexZeroAvatarOptimizer optimizer)
@@ -478,9 +554,59 @@ namespace KitWorks.TexZero.Editor
                 {
                     string status = (cacheEntry != null && cacheEntry.BakedShader != null) ? "Pre-Baked: READY (Live Preview OK)" : "Pre-Baked: MISSING";
                     string uvTag = plan.UseRepackedUv ? (plan.UseUv0Overwrite ? " | UV0 Repack (+0B)" : " | UV3 Repack") : (plan.MainUvCrop.IsCropped ? $" | ActiveUV {plan.MainUvCrop.AreaFraction * 100f:F0}%" : "");
+                    string p9Tag = (plan.SuperResMode != TexZeroSuperResMode.Off || plan.MicroNormalStrength > 0.001f || plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
+                        ? $" | P9: SR={plan.SuperResMode} MN={plan.MicroNormalStrength:F2} PD={plan.ProceduralDetailMode}({plan.ProceduralDetailReason})"
+                        : "";
+                    if (cacheEntry != null && cacheEntry.SrCnnValPsnrGainDb > 0.0)
+                        p9Tag += $" [SR-CNN +{cacheEntry.SrCnnValPsnrGainDb:F2}dB]";
                     EditorGUILayout.LabelField(
-                        $"  SM5.0 Cache ({plan.CompositeBakeHash}): {status} | {plan.BlockFilter}{uvTag} | BakedSec: {plan.BakedSecondarySlots.Count}",
+                        $"  SM5.0 Cache ({plan.CompositeBakeHash}): {status} | {plan.BlockFilter}{uvTag} | BakedSec: {plan.BakedSecondarySlots.Count}{p9Tag}",
                         EditorStyles.miniLabel);
+                }
+
+                // Phase 9 per-material override foldout
+                bool curP9Override = rule != null && (rule.OverrideSuperRes || rule.OverrideMicroNormal || rule.OverrideProceduralDetail);
+                EditorGUI.BeginChangeCheck();
+                bool nextP9Override = EditorGUILayout.ToggleLeft("  Override Phase 9 High-Res (SuperRes / MicroNormal / MicroDetail)", curP9Override, EditorStyles.miniLabel);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    Undo.RecordObject(optimizer, "Toggle Phase 9 Per-Material Override");
+                    TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
+                    mutable.OverrideSuperRes = nextP9Override;
+                    mutable.OverrideMicroNormal = nextP9Override;
+                    mutable.OverrideProceduralDetail = nextP9Override;
+                    if (nextP9Override)
+                    {
+                        mutable.SuperResMode = optimizer.SuperResMode;
+                        mutable.SuperResStrength = optimizer.SuperResStrength;
+                        mutable.MicroNormalStrength = optimizer.MicroNormalStrength > 0.001f ? optimizer.MicroNormalStrength : 0.35f;
+                        mutable.ProceduralDetailMode = optimizer.ProceduralDetailMode;
+                        mutable.ProceduralDetailStrength = optimizer.ProceduralDetailStrength;
+                    }
+                    EditorUtility.SetDirty(optimizer);
+                    ScanAvatar(optimizer);
+                    SceneView.RepaintAll();
+                }
+                if (nextP9Override && rule != null)
+                {
+                    EditorGUI.BeginChangeCheck();
+                    var srM = (TexZeroSuperResMode)EditorGUILayout.EnumPopup("    Super-Res Mode", rule.SuperResMode);
+                    float srS = EditorGUILayout.Slider("    Super-Res Strength", rule.SuperResStrength, 0f, 1f);
+                    float mnS = EditorGUILayout.Slider("    Micro-Normal Strength", rule.MicroNormalStrength, 0f, 1f);
+                    var pdM = (TexZeroProceduralDetailMode)EditorGUILayout.EnumPopup("    Procedural Detail", rule.ProceduralDetailMode);
+                    float pdS = EditorGUILayout.Slider("    Procedural Strength", rule.ProceduralDetailStrength, 0f, 1f);
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        Undo.RecordObject(optimizer, "Change Per-Material Phase 9 Options");
+                        rule.SuperResMode = srM;
+                        rule.SuperResStrength = srS;
+                        rule.MicroNormalStrength = mnS;
+                        rule.ProceduralDetailMode = pdM;
+                        rule.ProceduralDetailStrength = pdS;
+                        EditorUtility.SetDirty(optimizer);
+                        ScanAvatar(optimizer);
+                        SceneView.RepaintAll();
+                    }
                 }
 
                 bool curOverride = rule != null && rule.OverrideSecondaryPolicies;

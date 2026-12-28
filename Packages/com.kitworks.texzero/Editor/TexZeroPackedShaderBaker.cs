@@ -32,6 +32,8 @@ namespace KitWorks.TexZero.Editor
             public int SolidTiles;
             public string TileStatsSummary;
             public bool UsedUvRepack;
+            public double SrCnnValPsnrGainDb;
+            public string Phase9Summary;
         }
 
         public static TexZeroBakedShaderEntry PreBakeMaterial(
@@ -141,6 +143,12 @@ namespace KitWorks.TexZero.Editor
                 StripLowPriorityAddVariants = optimizer.StripLowPriorityAddVariants,
                 EnableAntiMosaic = plan.EnableAntiMosaic,
                 AntiMosaicStrength = plan.AntiMosaicStrength,
+                SuperResMode = plan.SuperResMode,
+                SuperResStrength = plan.SuperResStrength,
+                MicroNormalStrength = plan.MicroNormalStrength,
+                ProceduralDetailMode = plan.ProceduralDetailMode,
+                ProceduralDetailStrength = plan.ProceduralDetailStrength,
+                MicroDetailParams = plan.MicroDetailParams,
                 ActiveFeatures = plan.ActiveFeatures,
                 MainUvCrop = useRepack ? UvCropRect.Full : plan.MainUvCrop
             };
@@ -150,11 +158,14 @@ namespace KitWorks.TexZero.Editor
             int activeTiles = 0, full1024Tiles = 0, midTiles = 0, solidTiles = 0;
             string tileStatsSummary = string.Empty;
             string encKind = "SecondaryBlob";
+            double srCnnGainDb = 0.0;
+            var p9Parts = new List<string>();
 
             // 1. Encode MainTex at full working resolution
             if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
             {
-                int readRes = payload.UseRepackedUv
+                bool need2048Source = payload.UseRepackedUv || plan.SuperResMode == TexZeroSuperResMode.TinySrCnn;
+                int readRes = need2048Source
                     ? 2048
                     : ((plan.MainUvCrop.IsCropped ||
                         plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
@@ -167,26 +178,58 @@ namespace KitWorks.TexZero.Editor
                 RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
                 if (mainImg == null) return null;
 
+                // Preserve 2048px teacher in the exact UV layout before encoding when Tiny SR-CNN is requested
+                RgbaImage srTeacherImg = null;
                 UvCropRect effectiveCrop = plan.MainUvCrop;
                 bool[] activeTileMask = null;
 
                 if (payload.UseRepackedUv && plan.RepackLayout != null && plan.RepackSubmeshInputs != null)
                 {
-                    mainImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg);
+                    if (plan.SuperResMode == TexZeroSuperResMode.TinySrCnn)
+                    {
+                        // Resample teacher at up to 2048px when source is 2048px, or 1024px otherwise
+                        srTeacherImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg);
+                        mainImg = srTeacherImg;
+                    }
+                    else
+                    {
+                        mainImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg);
+                    }
                     effectiveCrop = UvCropRect.Full;
                     activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(
                         plan.RepackLayout.RepackedTriangleUvs, UvCropRect.Full);
                 }
-                else if ((plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
-                          plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024 ||
-                          plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024 ||
-                          plan.BakedMainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked ||
-                          plan.BakedMainKind == BakedMainEncodingKind.TiledGaussian2DBaked ||
-                          plan.BakedMainKind == BakedMainEncodingKind.DiffusionCurvesBaked) &&
-                         users != null && users.Count > 0)
+                else
                 {
-                    List<Float2> triUvs = TexZeroTextureReader.ExtractActiveSubmeshTriangleUvs(users);
-                    activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(triUvs, effectiveCrop);
+                    if (plan.SuperResMode == TexZeroSuperResMode.TinySrCnn)
+                    {
+                        srTeacherImg = effectiveCrop.IsCropped
+                            ? mainImg.CropAndResizeBilinear(effectiveCrop, Math.Min(2048, mainImg.Width), Math.Min(2048, mainImg.Height))
+                            : mainImg;
+                    }
+                    if ((plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 ||
+                         plan.BakedMainKind == BakedMainEncodingKind.AdaptiveDct_1024 ||
+                         plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024 ||
+                         plan.BakedMainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked ||
+                         plan.BakedMainKind == BakedMainEncodingKind.TiledGaussian2DBaked ||
+                         plan.BakedMainKind == BakedMainEncodingKind.DiffusionCurvesBaked) &&
+                        users != null && users.Count > 0)
+                    {
+                        List<Float2> triUvs = TexZeroTextureReader.ExtractActiveSubmeshTriangleUvs(users);
+                        activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(triUvs, effectiveCrop);
+                    }
+                }
+
+                // Analyze dominant tangent & high-frequency energy in the exact baked UV space for ④ Procedural Micro-Detail
+                if (plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
+                {
+                    RgbaImage detailSource = (!payload.UseRepackedUv && effectiveCrop.IsCropped)
+                        ? mainImg.CropAndResizeBilinear(effectiveCrop, 256, 256)
+                        : mainImg;
+                    ProceduralMicroDetailAnalysis md = ProceduralMicroDetailAnalyzer.Analyze(
+                        detailSource, plan.ProceduralDetailMode, plan.ProceduralDetailReason);
+                    payload.MicroDetailParams = md.ToShaderParamsVector();
+                    p9Parts.Add($"PD:{md.EffectiveMode}(f={md.FrequencyScale:F0},g={md.AutoGain:F2})");
                 }
 
                 if (plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024)
@@ -371,6 +414,37 @@ namespace KitWorks.TexZero.Editor
                     tileStatsSummary = dc.BuildSummary();
                     encKind = "DiffusionCurvesBaked";
                 }
+
+                // 1b. Phase 9 ⑤: Train per-material Tiny SR-CNN (496 B) against original full-res teacher (single-threaded deterministic)
+                if (plan.SuperResMode == TexZeroSuperResMode.TinySrCnn && srTeacherImg != null)
+                {
+                    RgbaImage decodedStudent = DecodeMainPayloadForSrTraining(payload);
+                    if (decodedStudent != null)
+                    {
+                        TinySrCnnResult srModel = TinySrCnnTrainer.Train(
+                            srTeacherImg,
+                            decodedStudent,
+                            totalPatches: 6144,
+                            epochs: 120,
+                            simulateAntiMosaicOnStudent: plan.EnableAntiMosaic,
+                            antiMosaicStrength: plan.AntiMosaicStrength,
+                            activeTileMask: activeTileMask);
+                        payload.TinySrCnn = srModel;
+                        srCnnGainDb = srModel.ValPsnrGainDb;
+                        p9Parts.Add(srModel.FallbackTriggered
+                            ? $"SR-CNN(Fallback {srModel.ValPsnrBeforeDb:F2}dB)"
+                            : $"SR-CNN(+{srModel.ValPsnrGainDb:F2}dB,{srModel.TrainTimeMs:F0}ms)");
+                        Debug.Log($"[TexZero Phase 9 SR-CNN] '{plan.SourceMaterial?.name}' teacher={srTeacherImg.Width}px -> val PSNR {srModel.ValPsnrBeforeDb:F2}->{srModel.ValPsnrAfterDb:F2} dB ({(srModel.FallbackTriggered ? "FALLBACK" : $"+{srModel.ValPsnrGainDb:F2} dB")}) in {srModel.TrainTimeMs:F0}ms");
+                    }
+                }
+                else if (plan.SuperResMode != TexZeroSuperResMode.Off)
+                {
+                    p9Parts.Add("SR:" + plan.SuperResMode);
+                }
+                if (plan.MicroNormalStrength > 0.001f)
+                {
+                    p9Parts.Add($"MN:{plan.MicroNormalStrength:F2}");
+                }
             }
 
             // 2. Encode Secondary Slots into remaining uint4 budget (strictly <= hardMaxU4)
@@ -446,8 +520,23 @@ namespace KitWorks.TexZero.Editor
                 MidTiles = midTiles,
                 SolidTiles = solidTiles,
                 TileStatsSummary = tileStatsSummary,
-                UsedUvRepack = payload.UseRepackedUv
+                UsedUvRepack = payload.UseRepackedUv,
+                SrCnnValPsnrGainDb = srCnnGainDb,
+                Phase9Summary = string.Join(" + ", p9Parts)
             };
+        }
+
+        private static RgbaImage DecodeMainPayloadForSrTraining(BakedShaderPayload payload)
+        {
+            if (payload.MainAdaptiveVqBc1 != null)
+                return AdaptiveVqBc1Encoder.Decode(payload.MainAdaptiveVqBc1, 1024, 1024, bilinear: true);
+            if (payload.MainYCoCgResidual != null)
+                return YCoCgResidualEncoder.Decode(payload.MainYCoCgResidual, 1024, 1024, bilinear: true);
+            if (payload.MainVqBc1 != null)
+                return VqBc1Encoder.Decode(payload.MainVqBc1, payload.MainVqBc1.Width, payload.MainVqBc1.Height, bilinear: true);
+            if (payload.MainBlockBc1 != null)
+                return BlockBC1Encoder.Decode(payload.MainBlockBc1, payload.MainBlockBc1.Width, payload.MainBlockBc1.Height, bilinear: true);
+            return null;
         }
 
         private static TexZeroBakedShaderEntry CommitCacheEntry(
@@ -476,6 +565,8 @@ namespace KitWorks.TexZero.Editor
                 SolidTileCount = pending.SolidTiles,
                 TileStatsSummary = pending.TileStatsSummary,
                 BakedSlotsSummary = string.Join(", ", pending.Generated.BakedSlots),
+                SrCnnValPsnrGainDb = pending.SrCnnValPsnrGainDb,
+                Phase9Summary = pending.Phase9Summary,
                 BakedShader = loadedShader
             };
             cache.Upsert(entry);

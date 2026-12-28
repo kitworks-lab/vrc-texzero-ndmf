@@ -57,8 +57,104 @@ namespace KitWorks.TexZero.Core
         }
     }
 
+    /// <summary>
+    /// Quantitative perceptual sharpness metrics (Laplacian high-frequency energy &amp; Sobel Tenengrad)
+    /// and their ratio relative to the full-resolution reference image (1.00 = matches reference sharpness).
+    /// </summary>
+    public readonly struct SharpnessMetrics
+    {
+        public readonly double LaplacianEnergy;
+        public readonly double TenengradEnergy;
+        public readonly double SharpnessRatio;
+        public readonly double TenengradRatio;
+
+        public SharpnessMetrics(double laplacianEnergy, double tenengradEnergy, double sharpnessRatio, double tenengradRatio)
+        {
+            LaplacianEnergy = laplacianEnergy;
+            TenengradEnergy = tenengradEnergy;
+            SharpnessRatio = sharpnessRatio;
+            TenengradRatio = tenengradRatio;
+        }
+    }
+
     public static class ImageMetrics
     {
+        /// <summary>
+        /// Computes standalone Laplacian and Tenengrad (Sobel) sharpness energies on image luminance.
+        /// </summary>
+        public static SharpnessMetrics ComputeSharpness(RgbaImage image)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            ComputeSharpnessEnergies(image, out double lap, out double ten);
+            return new SharpnessMetrics(lap, ten, 1.0, 1.0);
+        }
+
+        /// <summary>
+        /// Computes candidate sharpness metrics and their ratios relative to the full-resolution reference image.
+        /// </summary>
+        public static SharpnessMetrics ComputeSharpness(RgbaImage reference, RgbaImage candidate)
+        {
+            if (reference == null) throw new ArgumentNullException(nameof(reference));
+            if (candidate == null) throw new ArgumentNullException(nameof(candidate));
+            if (reference.Width != candidate.Width || reference.Height != candidate.Height)
+            {
+                candidate = candidate.ResizeBilinear(reference.Width, reference.Height);
+            }
+
+            ComputeSharpnessEnergies(reference, out double refLap, out double refTen);
+            ComputeSharpnessEnergies(candidate, out double candLap, out double candTen);
+
+            double lapRatio = refLap > 1e-8 ? (candLap / refLap) : 1.0;
+            double tenRatio = refTen > 1e-8 ? (candTen / refTen) : 1.0;
+            return new SharpnessMetrics(candLap, candTen, lapRatio, tenRatio);
+        }
+
+        private static void ComputeSharpnessEnergies(RgbaImage img, out double lapEnergy, out double tenEnergy)
+        {
+            int w = img.Width;
+            int h = img.Height;
+            if (w < 3 || h < 3)
+            {
+                lapEnergy = 0.0;
+                tenEnergy = 0.0;
+                return;
+            }
+
+            float[] px = img.Pixels;
+            var luma = new double[w * h];
+            for (int i = 0; i < w * h; i++)
+            {
+                int o = i * 4;
+                luma[i] = 0.299 * px[o] + 0.587 * px[o + 1] + 0.114 * px[o + 2];
+            }
+
+            double lapSum = 0.0;
+            double tenSum = 0.0;
+            long count = 0;
+            for (int y = 1; y < h - 1; y++)
+            {
+                int r0 = (y - 1) * w;
+                int r1 = y * w;
+                int r2 = (y + 1) * w;
+                for (int x = 1; x < w - 1; x++)
+                {
+                    double y00 = luma[r0 + x - 1], y10 = luma[r0 + x], y20 = luma[r0 + x + 1];
+                    double y01 = luma[r1 + x - 1], y11 = luma[r1 + x], y21 = luma[r1 + x + 1];
+                    double y02 = luma[r2 + x - 1], y12 = luma[r2 + x], y22 = luma[r2 + x + 1];
+
+                    double lap = Math.Abs(4.0 * y11 - y10 - y12 - y01 - y21);
+                    double gx = ((y20 + 2.0 * y21 + y22) - (y00 + 2.0 * y01 + y02)) * 0.25;
+                    double gy = ((y02 + 2.0 * y12 + y22) - (y00 + 2.0 * y10 + y20)) * 0.25;
+
+                    lapSum += lap;
+                    tenSum += gx * gx + gy * gy;
+                    count++;
+                }
+            }
+
+            lapEnergy = count > 0 ? lapSum / count : 0.0;
+            tenEnergy = count > 0 ? Math.Sqrt(tenSum / count) : 0.0;
+        }
         /// <summary>
         /// Computes standalone 4x4 / 8x8 Blockiness Ratio (boundary mean abs gradient / interior mean abs gradient).
         /// Values near 1.00 indicate zero grid blockiness; values significantly above 1.00 indicate mosaic block seams.

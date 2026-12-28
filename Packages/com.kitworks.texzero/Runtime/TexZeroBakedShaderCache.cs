@@ -26,6 +26,8 @@ namespace KitWorks.TexZero
         public int SolidTileCount;
         public string TileStatsSummary;
         public string BakedSlotsSummary;
+        public double SrCnnValPsnrGainDb;
+        public string Phase9Summary;
         public Shader BakedShader;
     }
 

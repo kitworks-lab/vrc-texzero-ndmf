@@ -46,6 +46,29 @@ namespace KitWorks.TexZero.Core
         Dct512_1bpp = 1
     }
 
+    /// <summary>
+    /// Phase 9 post-decode GPU super-resolution modes (0.00 MB VRAM).
+    /// </summary>
+    public enum TexZeroSuperResMode
+    {
+        Off = 0,
+        RcasOnly = 1,
+        Anime4kEdgeAndRcas = 2,
+        TinySrCnn = 3
+    }
+
+    /// <summary>
+    /// Phase 9 analytical procedural micro-detail modes (0 B VRAM, automatic fwidth moire fadeout).
+    /// </summary>
+    public enum TexZeroProceduralDetailMode
+    {
+        Off = 0,
+        AutoByMaterial = 1,
+        HairStrands = 2,
+        FabricWeave = 3,
+        FineGrain = 4
+    }
+
     public enum TexZeroQualityPreset
     {
         Light = 0,

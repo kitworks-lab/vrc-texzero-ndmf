@@ -1415,5 +1415,198 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.True(gen.TotalUint4s <= TexZeroBakedShaderGenerator.HardMaxUint4s);
             Assert.Contains("#define TZ_MAIN_MODE_DIFFUSION_CURVES", gen.ShaderSource);
         }
+
+        [Fact]
+        public void Phase9_TinySrCnnTrainer_ConvergesDeterministically_ImprovesPsnrAndSharpness_AndSafelyFallsBackOnSolid()
+        {
+            // 1. Train against high-res 512px Anime pattern teacher vs Anti-Mosaic softened AdaptiveVQ student
+            RgbaImage teacher = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(teacher, 512, maxConstantBytes: 40000, useD4Symmetry: true, boundaryContinuityWeight: 0.45f);
+            RgbaImage decoded = AdaptiveVqBc1Encoder.Decode(avq, 512, 512, bilinear: true);
+            RgbaImage softened = TinySrCnnTrainer.ApplyAntiMosaicSimulation(decoded, 0.85f);
+
+            TinySrCnnResult r1 = TinySrCnnTrainer.Train(teacher, decoded, totalPatches: 4096, epochs: 80, simulateAntiMosaicOnStudent: true, antiMosaicStrength: 0.85f);
+            TinySrCnnResult r2 = TinySrCnnTrainer.Train(teacher, decoded, totalPatches: 4096, epochs: 80, simulateAntiMosaicOnStudent: true, antiMosaicStrength: 0.85f);
+
+            // Exact single-threaded determinism check
+            Assert.Equal(TinySrCnnResult.PackedFloat4Count, r1.PackedWeights.Length);
+            Assert.Equal(496, r1.ConstantBytes);
+            Assert.Equal(r1.ValPsnrBeforeDb, r2.ValPsnrBeforeDb);
+            Assert.Equal(r1.ValPsnrAfterDb, r2.ValPsnrAfterDb);
+            for (int i = 0; i < r1.PackedWeights.Length; i++)
+            {
+                Assert.Equal(r1.PackedWeights[i].X, r2.PackedWeights[i].X);
+                Assert.Equal(r1.PackedWeights[i].Y, r2.PackedWeights[i].Y);
+                Assert.Equal(r1.PackedWeights[i].Z, r2.PackedWeights[i].Z);
+                Assert.Equal(r1.PackedWeights[i].W, r2.PackedWeights[i].W);
+            }
+
+            Assert.False(r1.FallbackTriggered, "Expected Tiny SR-CNN to improve PSNR on textured anime pattern without fallback.");
+            Assert.True(r1.ValPsnrAfterDb > r1.ValPsnrBeforeDb + 0.15,
+                $"Expected validation PSNR gain > +0.15 dB, got {r1.ValPsnrBeforeDb:F2} -> {r1.ValPsnrAfterDb:F2} dB");
+            Assert.True(r1.TrainTimeMs < 10000.0, $"Tiny SR-CNN training too slow: {r1.TrainTimeMs:F1} ms");
+
+            // Full-image CPU inference parity check: improves BOTH PSNR and Laplacian Sharpness over softened baseline!
+            RgbaImage srOut = TinySrCnnTrainer.ApplyCpu(softened, r1, strength: 1.0f);
+            QualityMetrics qBefore = ImageMetrics.Compute(teacher, softened);
+            QualityMetrics qAfter = ImageMetrics.Compute(teacher, srOut);
+            SharpnessMetrics sBefore = ImageMetrics.ComputeSharpness(teacher, softened);
+            SharpnessMetrics sAfter = ImageMetrics.ComputeSharpness(teacher, srOut);
+
+            _output.WriteLine($"[Phase9 Tiny SR-CNN] Val PSNR: {r1.ValPsnrBeforeDb:F2}->{r1.ValPsnrAfterDb:F2} dB (+{r1.ValPsnrGainDb:F2} dB) in {r1.TrainTimeMs:F1} ms | Full Img PSNR: {qBefore.PsnrRgbDb:F2}->{qAfter.PsnrRgbDb:F2} dB | SharpnessRatio: {sBefore.SharpnessRatio:F3}->{sAfter.SharpnessRatio:F3}");
+            Assert.True(qAfter.PsnrRgbDb > qBefore.PsnrRgbDb,
+                $"Expected full-image PSNR improvement: before={qBefore.PsnrRgbDb:F2}, after={qAfter.PsnrRgbDb:F2}");
+            Assert.True(sAfter.SharpnessRatio > sBefore.SharpnessRatio,
+                $"Expected SharpnessRatio increase: before={sBefore.SharpnessRatio:F3}, after={sAfter.SharpnessRatio:F3}");
+
+            // 2. Realistic subtle avatar hair+skin texture (~32-38 dB baseline) -> must converge cleanly without false fallback!
+            var avatarTex = new RgbaImage(512, 512);
+            for (int y = 0; y < 512; y++)
+            {
+                float v = y / 511f;
+                for (int x = 0; x < 512; x++)
+                {
+                    float u = x / 511f;
+                    float strand = 0.5f + 0.5f * (float)Math.Sin((u * 90f + v * 22f + 0.3f * Math.Sin(v * 12f)) * Math.PI);
+                    float fine = 0.08f * (float)Math.Sin(u * 180f * Math.PI) * (float)Math.Cos(v * 40f * Math.PI);
+                    float r = Math.Min(1f, Math.Max(0f, 0.72f + 0.10f * strand + fine));
+                    float g = Math.Min(1f, Math.Max(0f, 0.65f + 0.09f * strand + fine));
+                    float b = Math.Min(1f, Math.Max(0f, 0.58f + 0.08f * strand + fine));
+                    avatarTex.SetPixel(x, y, new Float4(r, g, b, 1f));
+                }
+            }
+            AdaptiveVqBc1Result avqHair = AdaptiveVqBc1Encoder.Encode(avatarTex, 512, maxConstantBytes: 40000, useD4Symmetry: true, boundaryContinuityWeight: 0.45f);
+            RgbaImage decHair = AdaptiveVqBc1Encoder.Decode(avqHair, 512, 512, bilinear: true);
+            TinySrCnnResult rHair = TinySrCnnTrainer.Train(avatarTex, decHair, totalPatches: 6144, epochs: 120, simulateAntiMosaicOnStudent: true, antiMosaicStrength: 0.85f);
+            _output.WriteLine($"[Phase9 Tiny SR-CNN Hair] Val PSNR: {rHair.ValPsnrBeforeDb:F2}->{rHair.ValPsnrAfterDb:F2} dB (+{rHair.ValPsnrGainDb:F2} dB) in {rHair.TrainTimeMs:F1} ms");
+            Assert.False(rHair.FallbackTriggered, $"Expected Tiny SR-CNN to converge on subtle avatar hair texture without fallback! ({rHair.ValPsnrBeforeDb:F2}->{rHair.ValPsnrAfterDb:F2} dB)");
+            Assert.True(rHair.ValPsnrAfterDb > rHair.ValPsnrBeforeDb + 0.25, $"Expected > +0.25 dB gain on avatar hair, got +{rHair.ValPsnrGainDb:F2} dB");
+
+            // 3. Pure solid color image -> must trigger safe identity fallback (gain = 0)
+            RgbaImage solid = ProceduralTextureFactory.CreateSolidColor(128);
+            TinySrCnnResult rSolid = TinySrCnnTrainer.Train(solid, solid, totalPatches: 512, epochs: 20);
+            Assert.True(rSolid.FallbackTriggered, "Solid color image must trigger safe SR-CNN fallback.");
+            Assert.Equal(0f, rSolid.RecommendedGain);
+        }
+
+        [Fact]
+        public void Phase9_ProceduralMicroDetailAnalyzer_ProtectsFaceEyeSkin_ClassifiesHairFabric_AndEstimatesOrientation()
+        {
+            // Face / Eye / Skin / Body MUST be protected as Off under AutoByMaterial!
+            string[] protectedNames = { "Manuka_face", "Avatar_Eye_Iris", "Manuka_body", "Skin_Base", "Eyelash_Mat", "Eyebrow", "Mouth_Inner", "CheekBlush" };
+            foreach (string name in protectedNames)
+            {
+                TexZeroProceduralDetailMode m = ProceduralMicroDetailAnalyzer.ResolveModeForMaterial(
+                    TexZeroProceduralDetailMode.AutoByMaterial, name, name + "_tex", out string reason);
+                Assert.Equal(TexZeroProceduralDetailMode.Off, m);
+                Assert.Contains("AutoProtect", reason);
+            }
+
+            // Hair -> HairStrands, Costume/Cloth -> FabricWeave, Leather/Metal -> FineGrain
+            Assert.Equal(TexZeroProceduralDetailMode.HairStrands,
+                ProceduralMicroDetailAnalyzer.ResolveModeForMaterial(TexZeroProceduralDetailMode.AutoByMaterial, "Manuka_hair", "hair_tex", out _));
+            Assert.Equal(TexZeroProceduralDetailMode.FabricWeave,
+                ProceduralMicroDetailAnalyzer.ResolveModeForMaterial(TexZeroProceduralDetailMode.AutoByMaterial, "Manuka_costume", "outfit_tex", out _));
+            Assert.Equal(TexZeroProceduralDetailMode.FineGrain,
+                ProceduralMicroDetailAnalyzer.ResolveModeForMaterial(TexZeroProceduralDetailMode.AutoByMaterial, "Leather_Boots", "boot_tex", out _));
+
+            // Manual override must bypass AutoByMaterial
+            Assert.Equal(TexZeroProceduralDetailMode.HairStrands,
+                ProceduralMicroDetailAnalyzer.ResolveModeForMaterial(TexZeroProceduralDetailMode.HairStrands, "Manuka_face", "face_tex", out _));
+
+            // Dominant orientation estimation: vertical stripes (gradient along X -> strand tangent along Y = (0, ±1))
+            var vertStripes = new RgbaImage(128, 128);
+            var horizStripes = new RgbaImage(128, 128);
+            for (int y = 0; y < 128; y++)
+            {
+                for (int x = 0; x < 128; x++)
+                {
+                    float sv = 0.5f + 0.4f * (float)Math.Sin(x * 0.45);
+                    float sh = 0.5f + 0.4f * (float)Math.Sin(y * 0.45);
+                    vertStripes.SetPixel(x, y, new Float4(sv, sv, sv, 1f));
+                    horizStripes.SetPixel(x, y, new Float4(sh, sh, sh, 1f));
+                }
+            }
+
+            ProceduralMicroDetailAnalysis aVert = ProceduralMicroDetailAnalyzer.Analyze(vertStripes, TexZeroProceduralDetailMode.HairStrands);
+            ProceduralMicroDetailAnalysis aHoriz = ProceduralMicroDetailAnalyzer.Analyze(horizStripes, TexZeroProceduralDetailMode.HairStrands);
+
+            _output.WriteLine($"[Phase9 Orientation] VertStripes axis=({aVert.DominantAxisX:F3}, {aVert.DominantAxisY:F3}) coh={aVert.AnisotropyCoherence:F3} | HorizStripes axis=({aHoriz.DominantAxisX:F3}, {aHoriz.DominantAxisY:F3}) coh={aHoriz.AnisotropyCoherence:F3}");
+            Assert.True(Math.Abs(aVert.DominantAxisY) > 0.95f, $"Expected vertical tangent axis (0, ±1), got ({aVert.DominantAxisX:F3}, {aVert.DominantAxisY:F3})");
+            Assert.True(Math.Abs(aHoriz.DominantAxisX) > 0.95f, $"Expected horizontal tangent axis (±1, 0), got ({aHoriz.DominantAxisX:F3}, {aHoriz.DominantAxisY:F3})");
+            Assert.InRange(aVert.AutoGain, 0.35f, 1.0f);
+            Assert.True(aVert.FrequencyScale >= 90f);
+        }
+
+        [Fact]
+        public void Phase9_SharpnessMetrics_DistinguishesSharpFromBlurredImages()
+        {
+            RgbaImage sharp = ProceduralTextureFactory.CreateSharpLogoAndStripes(256);
+            RgbaImage blurred = sharp.ResizeBilinear(64, 64).ResizeBilinear(256, 256);
+
+            SharpnessMetrics sSelf = ImageMetrics.ComputeSharpness(sharp, sharp);
+            SharpnessMetrics sBlur = ImageMetrics.ComputeSharpness(sharp, blurred);
+
+            _output.WriteLine($"[Phase9 Sharpness] Self Lap={sSelf.LaplacianEnergy:F4} Ratio={sSelf.SharpnessRatio:F3} | Blur Lap={sBlur.LaplacianEnergy:F4} Ratio={sBlur.SharpnessRatio:F3} TenRatio={sBlur.TenengradRatio:F3}");
+            Assert.InRange(sSelf.SharpnessRatio, 0.999, 1.001);
+            Assert.InRange(sSelf.TenengradRatio, 0.999, 1.001);
+            Assert.True(sBlur.SharpnessRatio < 0.65, $"Expected blurred SharpnessRatio < 0.65, got {sBlur.SharpnessRatio:F3}");
+            Assert.True(sBlur.TenengradRatio < 0.85, $"Expected blurred TenengradRatio < 0.85, got {sBlur.TenengradRatio:F3}");
+        }
+
+        [Fact]
+        public void Phase9_BakedShaderGenerator_EmitsSuperRes_MicroNormal_ProceduralDetail_AndSrCnnCleanly()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(256);
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(anime, 256, maxConstantBytes: 32000, useD4Symmetry: true);
+            RgbaImage dec = AdaptiveVqBc1Encoder.Decode(avq, 256, 256, bilinear: true);
+            TinySrCnnResult srModel = TinySrCnnTrainer.Train(anime, dec, totalPatches: 2048, epochs: 60);
+            Assert.False(srModel.FallbackTriggered);
+
+            // Case 1: Anime4K + RCAS + MicroNormal + HairStrands on a material WITHOUT _BumpMap
+            GeneratedBlobShaderInfo g1 = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p9_a4k_mn_pd",
+                Variant = LilToonRenderVariant.TransparentOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avq,
+                ActiveFeatures = BakedLilFeatureMask.Shadow, // Notice: NO Normal1st or BumpMap originally!
+                SuperResMode = TexZeroSuperResMode.Anime4kEdgeAndRcas,
+                SuperResStrength = 0.70f,
+                MicroNormalStrength = 0.35f,
+                ProceduralDetailMode = TexZeroProceduralDetailMode.HairStrands,
+                ProceduralDetailStrength = 0.50f,
+                MicroDetailParams = new Float4(0f, 1f, 108f, 0.8f)
+            });
+
+            Assert.Contains("#define TZ_SUPERRES_MODE 2", g1.ShaderSource);
+            Assert.Contains("#define TZ_MICRO_NORMAL_ENABLED 1", g1.ShaderSource);
+            Assert.Contains("#define TZ_PROC_DETAIL_MODE 2", g1.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_NORMAL_1ST", g1.ShaderSource);
+            Assert.DoesNotContain("#define LIL_FEATURE_BumpMap", g1.ShaderSource);
+            Assert.Contains("_TZ_SuperResStrength", g1.ShaderSource);
+            Assert.Contains("_TZ_MicroNormalStrength", g1.ShaderSource);
+            Assert.Contains("_TZ_ProcDetailStrength", g1.ShaderSource);
+            Assert.Contains("_TZ_MicroDetailParams", g1.ShaderSource);
+            Assert.DoesNotContain("_TZ_SrW[31]", g1.ShaderSource);
+
+            // Case 2: Tiny SR-CNN + MicroNormal
+            GeneratedBlobShaderInfo g2 = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p9_srcnn_mn",
+                Variant = LilToonRenderVariant.TransparentOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avq,
+                SuperResMode = TexZeroSuperResMode.TinySrCnn,
+                SuperResStrength = 0.85f,
+                MicroNormalStrength = 0.35f,
+                TinySrCnn = srModel
+            });
+
+            Assert.Contains("#define TZ_SUPERRES_MODE 3", g2.ShaderSource);
+            Assert.Contains("#define TZ_HAS_SR_CNN 1", g2.ShaderSource);
+            Assert.Contains("static const float4 _TZ_SrW[31] = {", g2.ShaderSource);
+            Assert.Contains("#if defined(UNITY_PASS_FORWARDBASE)", g2.ShaderSource);
+        }
     }
 }

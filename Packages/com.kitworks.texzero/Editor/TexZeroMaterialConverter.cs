@@ -78,6 +78,13 @@ namespace KitWorks.TexZero.Editor
         public TexZeroBlockFilter BlockFilter = TexZeroBlockFilter.Rgss4x;
         public bool EnableAntiMosaic = true;
         public float AntiMosaicStrength = 0.85f;
+        public TexZeroSuperResMode SuperResMode = TexZeroSuperResMode.Off;
+        public float SuperResStrength = 0.65f;
+        public float MicroNormalStrength = 0.0f;
+        public TexZeroProceduralDetailMode ProceduralDetailMode = TexZeroProceduralDetailMode.Off;
+        public float ProceduralDetailStrength = 0.45f;
+        public string ProceduralDetailReason;
+        public Float4 MicroDetailParams = new Float4(0f, 1f, 96f, 0.7f);
         public TexZeroDctPreset DctPreset;
         public bool OutlineSharesMain;
         public UvCropRect MainUvCrop;
@@ -253,10 +260,14 @@ namespace KitWorks.TexZero.Editor
             plan.RequestedMainMode = rule != null ? rule.MainTexMode : optimizer.DefaultMainTexMode;
             plan.BlockFilter = optimizer.ResolveBlockFilter(rule);
             plan.EnableAntiMosaic = optimizer.ResolveAntiMosaic(rule, out plan.AntiMosaicStrength);
+            plan.SuperResMode = optimizer.ResolveSuperRes(rule, out plan.SuperResStrength);
+            plan.MicroNormalStrength = optimizer.ResolveMicroNormalStrength(rule);
             plan.DctPreset = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
 
             Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
             plan.MainTex = mainTex;
+            plan.ProceduralDetailMode = optimizer.ResolveProceduralDetail(
+                rule, srcMat, mainTex, out plan.ProceduralDetailStrength, out plan.ProceduralDetailReason);
             plan.OutlineSharesMain = mainTex != null && srcMat.HasProperty("_OutlineTex") && srcMat.GetTexture("_OutlineTex") == mainTex;
 
             bool hasMeshUsers = users != null && users.Count > 0;
@@ -437,6 +448,13 @@ namespace KitWorks.TexZero.Editor
                 }
             }
 
+            if (plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off && analysisImg != null)
+            {
+                ProceduralMicroDetailAnalysis mdAnalysis = ProceduralMicroDetailAnalyzer.Analyze(
+                    analysisImg, plan.ProceduralDetailMode, plan.ProceduralDetailReason);
+                plan.MicroDetailParams = mdAnalysis.ToShaderParamsVector();
+            }
+
             plan.ActiveFeatures = ComputeMinimalLilFeatures(srcMat, plan);
             plan.CompositeBakeHash = ComputeCompositeBakeHash(plan, optimizer);
             return plan;
@@ -529,6 +547,10 @@ namespace KitWorks.TexZero.Editor
             {
                 f |= BakedLilFeatureMask.Normal1st | BakedLilFeatureMask.BumpMap;
             }
+            if (plan.MicroNormalStrength > 0.001f || plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
+            {
+                f |= BakedLilFeatureMask.Normal1st;
+            }
 
             bool hasOutline = plan.RenderVariant == LilToonRenderVariant.OpaqueOutline ||
                               plan.RenderVariant == LilToonRenderVariant.CutoutOutline ||
@@ -618,6 +640,14 @@ namespace KitWorks.TexZero.Editor
                         clonedMat.SetFloat("_TZ_UseForOutline", (detachMain && plan.OutlineSharesMain) ? 1f : 0f);
                     if (clonedMat.HasProperty("_TZ_AntiMosaicStrength"))
                         clonedMat.SetFloat("_TZ_AntiMosaicStrength", plan.EnableAntiMosaic ? Mathf.Clamp01(plan.AntiMosaicStrength) : 0f);
+                    if (clonedMat.HasProperty("_TZ_SuperResStrength"))
+                        clonedMat.SetFloat("_TZ_SuperResStrength", plan.SuperResMode != TexZeroSuperResMode.Off ? Mathf.Clamp01(plan.SuperResStrength) : 0f);
+                    if (clonedMat.HasProperty("_TZ_MicroNormalStrength"))
+                        clonedMat.SetFloat("_TZ_MicroNormalStrength", Mathf.Clamp01(plan.MicroNormalStrength));
+                    if (clonedMat.HasProperty("_TZ_ProcDetailStrength"))
+                        clonedMat.SetFloat("_TZ_ProcDetailStrength", plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off ? Mathf.Clamp01(plan.ProceduralDetailStrength) : 0f);
+                    if (clonedMat.HasProperty("_TZ_MicroDetailParams") && plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off && !plan.UseRepackedUv)
+                        clonedMat.SetVector("_TZ_MicroDetailParams", ToVec4(plan.MicroDetailParams));
 
                     if (detachMain)
                         PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
@@ -1494,12 +1524,15 @@ namespace KitWorks.TexZero.Editor
         private static string ComputeCompositeBakeHash(TexZeroMaterialBakePlan plan, TexZeroAvatarOptimizer optimizer)
         {
             var sb = new StringBuilder(256);
-            sb.Append("v8a|").Append((int)plan.BakedMainKind)
+            sb.Append("v9a|").Append((int)plan.BakedMainKind)
               .Append('|').Append(plan.MainTexHash ?? "none")
               .Append('|').Append((int)optimizer.QualityPreset)
               .Append('|').Append(plan.PaletteBilinear ? "B" : "N")
               .Append("|F").Append((int)plan.BlockFilter)
               .Append("|AM").Append(plan.EnableAntiMosaic ? "1" : "0")
+              .Append("|SR").Append((int)plan.SuperResMode)
+              .Append("|MN").Append(plan.MicroNormalStrength > 0.001f ? "1" : "0")
+              .Append("|PD").Append((int)plan.ProceduralDetailMode)
               .Append('|').Append(optimizer.StripUnusedShaderVariantsOnBuild ? "S1" : "S0")
               .Append('|').Append(optimizer.StripLowPriorityAddVariants ? "LA1" : "LA0")
               .Append('|').Append(optimizer.FastForwardAdd ? "FFA1" : "FFA0")

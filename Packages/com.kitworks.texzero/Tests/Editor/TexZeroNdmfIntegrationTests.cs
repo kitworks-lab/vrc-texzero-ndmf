@@ -1454,6 +1454,226 @@ namespace KitWorks.TexZero.Tests
             }
         }
 
+        [Test]
+        public void Phase9_AllFiveFeatures_NdmfBuild_ZeroErrZeroWarn_AutoFaceProtection_LivePreview_AndUv0Overwrite()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Assert.IsNotNull(lilOpaque);
+            Assert.IsNotNull(lilOutline);
+
+            Texture2D texFace = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(256), "Manuka_face_tex");
+            Texture2D texHair = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(512), "Manuka_hair_tex");
+            Texture2D texCostume = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(512), "Manuka_costume_tex");
+            Texture2D texAcc = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(512), "Accessory_tex");
+            Texture2D texBump = CreateNormalTexture(128, "Costume_bump");
+
+            Material matFace = CreateLilMaterial(lilOutline, "Manuka_face", texFace);
+            Material matHair = CreateLilMaterial(lilOutline, "Manuka_hair", texHair);
+            Material matCostume = CreateLilMaterial(lilOutline, "Manuka_costume", texCostume);
+            matCostume.SetFloat("_UseBumpMap", 1f);
+            matCostume.SetTexture("_BumpMap", texBump);
+            Material matAcc = CreateLilMaterial(lilOpaque, "Accessory_SR", texAcc);
+
+            Mesh quadFace = CreateUnityQuadMesh(4, "QuadFace");
+            Mesh quadHair = CreateUnityQuadMesh(4, "QuadHair");
+            Mesh quadCostume = CreateUnityQuadMesh(4, "QuadCostume");
+            Mesh quadAcc = CreateUnityQuadMesh(4, "QuadAcc");
+            var dv = new Vector3[quadHair.vertexCount];
+            for (int i = 0; i < dv.Length; i++) dv[i] = new Vector3(0f, 0.01f, 0f);
+            quadHair.AddBlendShapeFrame("HairWave", 100f, dv, null, null);
+
+            var avatar = new GameObject("Phase9AllFeaturesAvatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer rFace = AddQuadChild(avatar, "Face", quadFace, matFace);
+            MeshRenderer rHair = AddQuadChild(avatar, "Hair", quadHair, matHair);
+            MeshRenderer rCostume = AddQuadChild(avatar, "Costume", quadCostume, matCostume);
+            MeshRenderer rAcc = AddQuadChild(avatar, "Accessory", quadAcc, matAcc);
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.QualityPreset = TexZeroQualityPreset.Balanced;
+            opt.DefaultMainTexMode = TexZeroMode.AdaptiveVqBc1_1024;
+            opt.DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
+            opt.EnableAntiMosaic = true;
+            opt.AntiMosaicStrength = 0.85f;
+            opt.EnableImportanceUvRepack = true;
+            opt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+            opt.SuperResMode = TexZeroSuperResMode.Anime4kEdgeAndRcas;
+            opt.SuperResStrength = 0.65f;
+            opt.MicroNormalStrength = 0.35f;
+            opt.ProceduralDetailMode = TexZeroProceduralDetailMode.AutoByMaterial;
+            opt.ProceduralDetailStrength = 0.45f;
+            opt.PreBakeOutputFolder = TempAssetDir + "/Phase9Cache";
+
+            // Per-material overrides: Face uses RcasOnly, Accessory uses TinySrCnn (⑤)
+            opt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = matFace,
+                MainTexMode = TexZeroMode.AdaptiveVqBc1_1024,
+                OverrideSuperRes = true,
+                SuperResMode = TexZeroSuperResMode.RcasOnly,
+                SuperResStrength = 0.55f
+            });
+            opt.MaterialRules.Add(new TexZeroMaterialRule
+            {
+                TargetMaterial = matAcc,
+                MainTexMode = TexZeroMode.AdaptiveVqBc1_1024,
+                OverrideSuperRes = true,
+                SuperResMode = TexZeroSuperResMode.TinySrCnn,
+                SuperResStrength = 0.85f,
+                OverrideMicroNormal = true,
+                MicroNormalStrength = 0.35f,
+                OverrideProceduralDetail = true,
+                ProceduralDetailMode = TexZeroProceduralDetailMode.FineGrain,
+                ProceduralDetailStrength = 0.35f
+            });
+
+            // Verify AutoByMaterial protects Face while assigning HairStrands & FabricWeave
+            TexZeroMaterialBakePlan facePlan = TexZeroMaterialConverter.BuildBakePlan(matFace, opt, opt.FindRuleForMaterial(matFace), null, null);
+            TexZeroMaterialBakePlan hairPlan = TexZeroMaterialConverter.BuildBakePlan(matHair, opt, opt.FindRuleForMaterial(matHair), null, null);
+            TexZeroMaterialBakePlan costPlan = TexZeroMaterialConverter.BuildBakePlan(matCostume, opt, opt.FindRuleForMaterial(matCostume), null, null);
+            Assert.AreEqual(TexZeroProceduralDetailMode.Off, facePlan.ProceduralDetailMode, "Face MUST be protected as Off in AutoByMaterial!");
+            Assert.AreEqual(TexZeroProceduralDetailMode.HairStrands, hairPlan.ProceduralDetailMode);
+            Assert.AreEqual(TexZeroProceduralDetailMode.FabricWeave, costPlan.ProceduralDetailMode);
+
+            int bakedCount = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(4, bakedCount);
+            Assert.IsNotNull(opt.BakedShaderCache);
+            foreach (var entry in opt.BakedShaderCache.Entries)
+            {
+                Assert.IsNotNull(entry.BakedShader);
+                AssertZeroShaderErrorsAndWarnings(entry.BakedShader);
+            }
+
+            // Test NDMF IRenderFilter Live Preview instantiation & teardown before destructive build
+            var previewFilter = new TexZeroPreviewFilter();
+            var proxyGo = UnityEngine.Object.Instantiate(avatar);
+            _createdObjects.Add(proxyGo);
+            Renderer[] origRends = avatar.GetComponentsInChildren<Renderer>(true);
+            Renderer[] proxyRends = proxyGo.GetComponentsInChildren<Renderer>(true);
+            var pairs = new List<(Renderer, Renderer)>();
+            for (int i = 0; i < origRends.Length; i++) pairs.Add((origRends[i], proxyRends[i]));
+            var renderGroup = RenderGroup.For(origRends).WithData(opt, ReferenceEquals);
+            Task<IRenderFilterNode> nodeTask = previewFilter.Instantiate(renderGroup, pairs, ComputeContext.NullContext);
+            Assert.IsTrue(nodeTask.IsCompleted);
+            Assert.IsNotNull(nodeTask.Result);
+            nodeTask.Result.Dispose();
+
+            // Run full NDMF build
+            AvatarProcessor.ProcessAvatar(avatar);
+            Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
+            Assert.AreEqual(4, TexZeroPlugin.LastBuildReport.ConvertedMaterials);
+            Assert.AreEqual(0L, TexZeroPlugin.LastBuildReport.TotalFinalBytes);
+
+            // Verify live Phase 9 shader properties, zero textures, UV0 overwrite (0 UV4), and BlendShape preservation
+            Assert.IsNull(rFace.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(rHair.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(rCostume.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(rCostume.sharedMaterial.GetTexture("_BumpMap"));
+            Assert.IsNull(rAcc.sharedMaterial.GetTexture("_MainTex"));
+
+            Assert.AreEqual(0.55f, rFace.sharedMaterial.GetFloat("_TZ_SuperResStrength"), 1e-4f);
+            Assert.AreEqual(0.65f, rHair.sharedMaterial.GetFloat("_TZ_SuperResStrength"), 1e-4f);
+            Assert.AreEqual(0.35f, rHair.sharedMaterial.GetFloat("_TZ_MicroNormalStrength"), 1e-4f);
+            Assert.AreEqual(0.45f, rHair.sharedMaterial.GetFloat("_TZ_ProcDetailStrength"), 1e-4f);
+            Assert.AreEqual(0.0f, rFace.sharedMaterial.GetFloat("_TZ_ProcDetailStrength"), 1e-4f);
+            Assert.AreEqual(0.85f, rAcc.sharedMaterial.GetFloat("_TZ_SuperResStrength"), 1e-4f);
+
+            Mesh outHairMesh = rHair.GetComponent<MeshFilter>().sharedMesh;
+            Assert.AreEqual(1, outHairMesh.blendShapeCount, "BlendShape must be preserved!");
+            Assert.IsTrue(outHairMesh.uv4 == null || outHairMesh.uv4.Length == 0, "UV0 overwrite must keep mesh.uv4 empty!");
+        }
+
+        [Test]
+        public void Phase9_TransparentOutline_FxcCompileTimeGuard_AllModesUnder120Seconds()
+        {
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            RgbaImage normImg = new RgbaImage(128, 128);
+            for (int y = 0; y < 128; y++)
+                for (int x = 0; x < 128; x++)
+                    normImg.SetPixel(x, y, new Float4(0.5f + 0.25f * Mathf.Sin(x * 0.2f), 0.5f + 0.25f * Mathf.Cos(y * 0.2f), 1f, 1f));
+
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(anime, 512, maxConstantBytes: 44000, useD4Symmetry: true, boundaryContinuityWeight: 0.45f);
+            RgbaImage dec = AdaptiveVqBc1Encoder.Decode(avq, 512, 512, bilinear: true);
+            TinySrCnnResult srModel = TinySrCnnTrainer.Train(anime, dec, totalPatches: 4096, epochs: 80, simulateAntiMosaicOnStudent: true, antiMosaicStrength: 0.85f);
+            Assert.False(srModel.FallbackTriggered);
+            PackedNormalBc5Result bc5 = SecondarySlotEncoder.EncodeNormalBc5(normImg, targetResolution: 128, maxUint4Budget: 320);
+
+            var cases = new (string name, BakedShaderPayload payload)[]
+            {
+                ("p9_a4k_mn_pd_trans", new BakedShaderPayload
+                {
+                    CompositeKey = "p9_a4k_mn_pd_guard",
+                    Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                    BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                    EnableAntiMosaic = true, AntiMosaicStrength = 0.85f,
+                    SuperResMode = TexZeroSuperResMode.Anime4kEdgeAndRcas, SuperResStrength = 0.65f,
+                    MicroNormalStrength = 0.35f,
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.HairStrands, ProceduralDetailStrength = 0.45f,
+                    MicroDetailParams = new Float4(0f, 1f, 108f, 0.80f),
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainAdaptiveVqBc1 = avq, BumpMapBc5 = bc5
+                }),
+                ("p9_srcnn_mn_trans", new BakedShaderPayload
+                {
+                    CompositeKey = "p9_srcnn_mn_guard",
+                    Variant = LilToonRenderVariant.TransparentOutline,
+                    MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                    BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                    EnableAntiMosaic = true, AntiMosaicStrength = 0.85f,
+                    SuperResMode = TexZeroSuperResMode.TinySrCnn, SuperResStrength = 0.85f,
+                    MicroNormalStrength = 0.35f,
+                    TinySrCnn = srModel,
+                    UseRepackedUv = true, RepackedUvOnUv0 = true, OutlineUsesMain = true,
+                    FastForwardAdd = true, StripUnusedVariants = true, StripLowPriorityAddVariants = true,
+                    MainAdaptiveVqBc1 = avq, BumpMapBc5 = bc5
+                })
+            };
+
+            if (!AssetDatabase.IsValidFolder(TempAssetDir))
+                AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+
+            string outDir = Path.Combine(Path.GetTempPath(), "TexZeroP9TransGuard_" + Guid.NewGuid().ToString("N"));
+            bool prevStrip = TexZeroShaderVariantStripper.Enabled;
+            bool prevLow = TexZeroShaderVariantStripper.StripLowPriorityAddVariants;
+            try
+            {
+                Directory.CreateDirectory(outDir);
+                TexZeroShaderVariantStripper.Enabled = true;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = true;
+
+                foreach (var c in cases)
+                {
+                    GeneratedBlobShaderInfo gen = TexZeroBakedShaderGenerator.Generate(c.payload);
+                    string shaderPath = $"{TempAssetDir}/{c.name}.shader";
+                    File.WriteAllText(shaderPath, gen.ShaderSource, new System.Text.UTF8Encoding(false));
+                    AssetDatabase.ImportAsset(shaderPath, ImportAssetOptions.ForceUpdate);
+                    Shader sh = AssetDatabase.LoadAssetAtPath<Shader>(shaderPath);
+                    Assert.IsNotNull(sh);
+                    AssertZeroShaderErrorsAndWarnings(sh);
+
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var builds = new[] { new AssetBundleBuild { assetBundleName = c.name, assetNames = new[] { shaderPath } } };
+                    BuildPipeline.BuildAssetBundles(outDir, builds, BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle, BuildTarget.StandaloneWindows64);
+                    sw.Stop();
+
+                    double sec = sw.Elapsed.TotalSeconds;
+                    long abBytes = File.Exists(Path.Combine(outDir, c.name)) ? new FileInfo(Path.Combine(outDir, c.name)).Length : 0L;
+                    Debug.Log($"[Phase9 FXC Guard] {c.name} TransparentOutline AB compiled in {sec:F2}s (AB LZ4={abBytes / 1024.0:F1} KB, Blob={gen.TotalBytes / 1024.0:F1} KB)");
+                    Assert.Less(sec, 120.0, $"Phase 9 {c.name} TransparentOutline compile exceeded 120s ({sec:F1}s)!");
+                }
+            }
+            finally
+            {
+                TexZeroShaderVariantStripper.Enabled = prevStrip;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = prevLow;
+                if (Directory.Exists(outDir)) { try { Directory.Delete(outDir, true); } catch { } }
+            }
+        }
+
         private Mesh CreateSharedVertexTwoSubmeshMesh(string name)
         {
             var mesh = new Mesh { name = name };
