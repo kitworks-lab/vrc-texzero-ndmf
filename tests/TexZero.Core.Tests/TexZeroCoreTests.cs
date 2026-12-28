@@ -2009,5 +2009,44 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Contains("Name \"SHADOW_CASTER\"", gEs.ShaderSource);
             Assert.DoesNotContain("Name \"SHADOW_CASTER_OUTLINE\"", gEs.ShaderSource);
         }
+
+        [Fact]
+        public void Phase12_YCoCgResidual_AdaptiveHighContrastPrecision_ABComparisonAndDeterminism()
+        {
+            var patterns = new (string name, RgbaImage img)[]
+            {
+                ("GRADIENT", ProceduralTextureFactory.CreateSmoothGradient(1024)),
+                ("ANIME", ProceduralTextureFactory.CreateAnimeCostumePattern(1024)),
+                ("LOGO", ProceduralTextureFactory.CreateSharpLogoAndStripes(1024)),
+                ("PLAID", ProceduralTextureFactory.CreatePlaidPattern(1024)),
+                ("HAIR", ProceduralTextureFactory.CreateHairStrandsPattern(1024))
+            };
+
+            double avgDelta = 0.0;
+            foreach (var (name, img) in patterns)
+            {
+                YCoCgResidualResult p11 = YCoCgResidualEncoder.Encode(img, targetBaseRes: 80, maxConstantBytes: 61440, adaptiveHighContrastPrecision: false);
+                YCoCgResidualResult p12 = YCoCgResidualEncoder.Encode(img, targetBaseRes: 80, maxConstantBytes: 61440, adaptiveHighContrastPrecision: true);
+                YCoCgResidualResult p12b = YCoCgResidualEncoder.Encode(img, targetBaseRes: 80, maxConstantBytes: 61440, adaptiveHighContrastPrecision: true);
+
+                Assert.True(p12.TotalUint4s <= YCoCgResidualEncoder.HardMaxUint4s);
+                Assert.Equal(p12.PackedBlockWords, p12b.PackedBlockWords);
+                Assert.Equal(p12.ShapeDictWords, p12b.ShapeDictWords);
+                Assert.Equal(p12.GainDictWords, p12b.GainDictWords);
+
+                RgbaImage dec11 = YCoCgResidualEncoder.Decode(p11, 1024, 1024, bilinear: true);
+                RgbaImage dec12 = YCoCgResidualEncoder.Decode(p12, 1024, 1024, bilinear: true);
+                QualityMetrics q11 = ImageMetrics.Compute(img, dec11);
+                QualityMetrics q12 = ImageMetrics.Compute(img, dec12);
+                BlockinessMetrics b11 = ImageMetrics.ComputeBlockiness(img, dec11);
+                BlockinessMetrics b12 = ImageMetrics.ComputeBlockiness(img, dec12);
+                double delta = q12.PsnrRgbDb - q11.PsnrRgbDb;
+                avgDelta += delta;
+                _output.WriteLine($"[P12 YCoCgRes A/B] {name,-8} | P11: {q11.PsnrRgbDb:F2} dB (SSIM {q11.Ssim:F4}, R4 {b11.BlockinessRatio4:F3}, S={p11.ShapeDictSize}, G={p11.GainDictSize}, L2={p11.Level2TileCount}, {p11.TotalConstantBytes / 1024.0:F1}KB) -> P12: {q12.PsnrRgbDb:F2} dB (SSIM {q12.Ssim:F4}, R4 {b12.BlockinessRatio4:F3}, S={p12.ShapeDictSize}, G={p12.GainDictSize}, L2={p12.Level2TileCount}, {p12.TotalConstantBytes / 1024.0:F1}KB) | Delta={delta:+0.00;-0.00} dB");
+            }
+            avgDelta /= patterns.Length;
+            _output.WriteLine($"[P12 YCoCgRes A/B] Mean PSNR Delta across 5x 1024px patterns: {avgDelta:+0.00;-0.00} dB");
+            Assert.True(avgDelta >= 0.0, $"Adaptive high-contrast precision must not regress average PSNR, got {avgDelta:+0.00;-0.00} dB");
+        }
     }
 }

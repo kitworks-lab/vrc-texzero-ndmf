@@ -124,7 +124,8 @@ namespace KitWorks.TexZero.Core
             UvCropRect? uvCrop = null,
             bool[] activeTileMask = null,
             float residualSoftShrink = 0.0055f,
-            float boundaryContinuityWeight = 0.45f)
+            float boundaryContinuityWeight = 0.45f,
+            bool adaptiveHighContrastPrecision = true)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
@@ -154,13 +155,14 @@ namespace KitWorks.TexZero.Core
             const int headerU4 = (TileCount / 2) / 4; // 512 uints = 128 uint4 = 2048 B
 
             // Step 1: Adaptive base resolution selection
-            // Phase 7: Prefer higher smooth Base (80px) so skin/cheeks/apron/hair mid-tones stay 100% mosaic-free in Layer 1;
-            // only drop to 64px on extremely dense textures (>580 high-freq tiles) or tight constant budgets.
+            // Phase 7/12: Prefer higher smooth Base (80px) so skin/cheeks/apron/hair mid-tones stay 100% mosaic-free in Layer 1;
+            // drop to 64px on dense high-frequency textures (or 48px on wall-to-wall dense patterns like tartan plaid) to free L2 1024px tiles.
             int baseRes = allSolid ? 4 : ClampInt(targetBaseRes, 32, 112);
-            if (!allSolid && baseRes > 64)
+            if (!allSolid && baseRes > 48)
             {
                 int denseTiles = CountHighFreqTiles(img1024, activeTileMask);
-                if (denseTiles > 580) baseRes = 64;
+                if (adaptiveHighContrastPrecision && denseTiles > 750) baseRes = Math.Min(baseRes, 48);
+                else if (denseTiles > (adaptiveHighContrastPrecision ? 460 : 580)) baseRes = Math.Min(baseRes, 64);
             }
             // Make sure baseRes leaves healthy budget for Layer 2 detail blocks
             while (!allSolid && baseRes > 48)
@@ -173,7 +175,7 @@ namespace KitWorks.TexZero.Core
             }
 
             // Step 1: Build bilinear-refined Layer 1 RGB888 Base Grid (sharpens box+bilinear double-blur -> +1.5-2.5 dB!)
-            uint[] baseRgbWords = BuildRefinedBaseRgb888(img1024, baseRes, allSolid, globalMean);
+            uint[] baseRgbWords = BuildRefinedBaseRgb888(img1024, baseRes, allSolid, globalMean, 2);
             int baseU4Final = (baseRgbWords.Length + 3) / 4;
 
             // Step 2: Reconstruct exact GPU-matched bilinear Base at 1024x1024 & 512x512, compute exact residuals
@@ -193,6 +195,7 @@ namespace KitWorks.TexZero.Core
 
             int activeCount = 0;
             int residualCandidateCount = 0;
+            int highDetailL2WantCount = 0;
 
             for (int ty = 0; ty < TileGrid; ty++)
             {
@@ -247,6 +250,7 @@ namespace KitWorks.TexZero.Core
                     {
                         tileNeedsResidual[tIdx] = true;
                         residualCandidateCount++;
+                        if (tileDetailLoss512[tIdx] > 0.12) highDetailL2WantCount++;
                     }
                 }
             }
@@ -271,7 +275,12 @@ namespace KitWorks.TexZero.Core
 
                 if (allSolid) break;
                 // Check if all candidate tiles could reach L2 (or at least 360 L2 tiles); if starved, step down dict to 64/32 (15b/blk)
-                int desiredBlocks = Math.Min(residualCandidateCount, 360) * 64 + Math.Max(0, residualCandidateCount - 360) * 16;
+                // Phase 12: Use true high-detail L2 demand (highDetailL2WantCount) so smooth/anime/face textures never
+                // falsely starve ShapeDict/GainDict when they actually fit inside 60 KB with full 128x128 codebooks!
+                int l2Demand = adaptiveHighContrastPrecision
+                    ? Math.Min(highDetailL2WantCount, 360)
+                    : Math.Min(residualCandidateCount, 360);
+                int desiredBlocks = l2Demand * 64 + Math.Max(0, residualCandidateCount - l2Demand) * 16;
                 if (maxBlocks >= desiredBlocks) break;
 
                 if (shapeCap > 64) { shapeCap = 64; continue; }
@@ -470,11 +479,24 @@ namespace KitWorks.TexZero.Core
 
                 for (int s = 0; s < actualShapeDict; s++)
                 {
+                    // Phase 12: Peak-unit re-normalization before 4-bit quantization recovers full [-7..+7] precision (0 extra bits!)
+                    float scaleNorm = 1f;
+                    if (adaptiveHighContrastPrecision)
+                    {
+                        float maxAbsC = 0f;
+                        for (int k = 0; k < 16; k++)
+                        {
+                            float av = Math.Abs(shapeCentroids[s][k]);
+                            if (av > maxAbsC) maxAbsC = av;
+                        }
+                        if (maxAbsC > 1e-4f) scaleNorm = 1f / maxAbsC;
+                    }
+
                     uint w0 = 0u, w1 = 0u;
                     float normSq = 0f;
                     for (int k = 0; k < 16; k++)
                     {
-                        float v = ClampSigned1(shapeCentroids[s][k]);
+                        float v = ClampSigned1(shapeCentroids[s][k] * scaleNorm);
                         int qSigned = ClampInt((int)Math.Round(v * 7f), -7, 7);
                         uint qStored = (uint)(qSigned + 7); // 0..14
                         if (k < 8) w0 |= (qStored << (k * 4));
@@ -565,7 +587,14 @@ namespace KitWorks.TexZero.Core
                     blockGains[b * 3] = gr;
                     blockGains[b * 3 + 1] = gg;
                     blockGains[b * 3 + 2] = gb;
-                    gainWeights[b] = Math.Max(0.05f, denom);
+                    if (adaptiveHighContrastPrecision)
+                    {
+                        gainWeights[b] = blockSoftShrunk[b] ? 1e-5f : Math.Max(0.05f, denom);
+                    }
+                    else
+                    {
+                        gainWeights[b] = Math.Max(0.05f, denom);
+                    }
                 }
 
                 // 6c. Cluster 3D RGB gains via weighted LBG-TSVQ + global refinement
@@ -630,7 +659,7 @@ namespace KitWorks.TexZero.Core
                     blockSign[b] = bestSign;
                 }
 
-                // 6d-2. Phase 7 Boundary-Aware Residual Assignment (suppresses 4x4 residual block seams!)
+                // 6d-2. Phase 7/12 Boundary-Aware Residual Assignment (suppresses 4x4 seams on smooth areas while keeping high-contrast edges crisp!)
                 if (boundaryContinuityWeight > 1e-5f && actualShapeDict > 1)
                 {
                     RefineResidualBoundaryContinuity(
@@ -639,7 +668,8 @@ namespace KitWorks.TexZero.Core
                         qShapes, qShapeNormSq, actualShapeDict,
                         qGains, actualGainDict,
                         blockShapeIdx, blockSym, blockSign, blockGainIdx,
-                        boundaryContinuityWeight);
+                        boundaryContinuityWeight,
+                        adaptiveHighContrastPrecision);
                 }
 
                 // 6e. Pack bit stream
@@ -953,7 +983,7 @@ namespace KitWorks.TexZero.Core
             return true;
         }
 
-        private static uint[] BuildRefinedBaseRgb888(RgbaImage img1024, int baseRes, bool allSolid, Float4 solidMean)
+        private static uint[] BuildRefinedBaseRgb888(RgbaImage img1024, int baseRes, bool allSolid, Float4 solidMean, int refineIters = 2)
         {
             int pixelCount = baseRes * baseRes;
             int totalBytes = pixelCount * 3;
@@ -1010,7 +1040,7 @@ namespace KitWorks.TexZero.Core
             var wAcc = new float[pixelCount];
             float invRef = 1f / refRes;
 
-            for (int iter = 0; iter < 2; iter++)
+            for (int iter = 0; iter < refineIters; iter++)
             {
                 Array.Clear(errAcc, 0, errAcc.Length);
                 Array.Clear(wAcc, 0, wAcc.Length);
@@ -1095,7 +1125,8 @@ namespace KitWorks.TexZero.Core
             byte[] blockSym,
             byte[] blockSign,
             int[] blockGainIdx,
-            float boundaryWeight)
+            float boundaryWeight,
+            bool adaptiveHighContrast = false)
         {
             var prevTileRowBottom = new float[TileGrid * 32 * 3];
             var curTileRowBottom = new float[TileGrid * 32 * 3];
@@ -1221,13 +1252,19 @@ namespace KitWorks.TexZero.Core
                             float curGr = qGains[curG * 3], curGg = qGains[curG * 3 + 1], curGb = qGains[curG * 3 + 2];
                             if (curSign != 0) { curGr = -curGr; curGg = -curGg; curGb = -curGb; }
 
+                            // Phase 12: Gentle contrast-adaptive boundary weight (keeps full anti-seam on smooth skin/hair, slightly crisper on high-contrast edges)
+                            float gainSq = curGr * curGr + curGg * curGg + curGb * curGb;
+                            float effBoundaryWeight = adaptiveHighContrast
+                                ? (boundaryWeight / (1f + 1.5f * gainSq))
+                                : boundaryWeight;
+
                             int bestS = curS;
                             byte bestSym = curSym;
                             byte bestSign = curSign;
                             int bestG = curG;
                             float bestCost = EvaluateResidualCost(
                                 blockResidRgb, rOff, qShapes, curS, curSym, curGr, curGg, curGb,
-                                hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                hasTop, targetTop, hasLeft, targetLeft, effBoundaryWeight);
 
                             // Quickly shortlist Top-6 shapes matching curSym by correlation with current gain direction
                             int foundS = 0;
@@ -1238,7 +1275,7 @@ namespace KitWorks.TexZero.Core
                                 if (qShapeNormSq[s] < 1e-6f) continue;
                                 float cCost = EvaluateResidualCost(
                                     blockResidRgb, rOff, qShapes, s, curSym, curGr, curGg, curGb,
-                                    hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                    hasTop, targetTop, hasLeft, targetLeft, effBoundaryWeight);
                                 if (cCost < bestCost)
                                 {
                                     bestCost = cCost;
@@ -1280,12 +1317,12 @@ namespace KitWorks.TexZero.Core
                                 {
                                     float cPos = EvaluateResidualCost(
                                         blockResidRgb, rOff, qShapes, s, sym, curGr, curGg, curGb,
-                                        hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                        hasTop, targetTop, hasLeft, targetLeft, effBoundaryWeight);
                                     if (cPos < bestCost) { bestCost = cPos; bestS = s; bestSym = sym; bestSign = curSign; bestG = curG; }
 
                                     float cNeg = EvaluateResidualCost(
                                         blockResidRgb, rOff, qShapes, s, sym, -curGr, -curGg, -curGb,
-                                        hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                        hasTop, targetTop, hasLeft, targetLeft, effBoundaryWeight);
                                     if (cNeg < bestCost) { bestCost = cNeg; bestS = s; bestSym = sym; bestSign = (byte)(curSign ^ 1); bestG = curG; }
                                 }
                             }
@@ -1319,7 +1356,7 @@ namespace KitWorks.TexZero.Core
                                 if (nearSign != 0) { nGr = -nGr; nGg = -nGg; nGb = -nGb; }
                                 float nearCost = EvaluateResidualCost(
                                     blockResidRgb, rOff, qShapes, bestS, bestSym, nGr, nGg, nGb,
-                                    hasTop, targetTop, hasLeft, targetLeft, boundaryWeight);
+                                    hasTop, targetTop, hasLeft, targetLeft, effBoundaryWeight);
                                 if (nearCost < bestCost)
                                 {
                                     bestG = nearG;

@@ -19,6 +19,10 @@ namespace KitWorks.TexZero.Editor
     {
         /// <summary>Diagnostics/benchmarking only: disables #1 tile header cache for A/B GPU ablation.</summary>
         public static bool DiagnosticDisableTileHeaderCache = false;
+        /// <summary>Diagnostics/benchmarking only: disables Phase 12 adaptive high-contrast precision in YCoCgResidual for strict A/B comparison.</summary>
+        public static bool DiagnosticDisableAdaptiveYCoCg = false;
+        /// <summary>Diagnostics/benchmarking only: disables Phase 12 split constant arrays for strict A/B FXC comparison.</summary>
+        public static bool DiagnosticDisableSplitArrays = false;
         private sealed class PendingBakedShader
         {
             public TexZeroMaterialBakePlan Plan;
@@ -158,6 +162,7 @@ namespace KitWorks.TexZero.Editor
                 CrispEdgeStrength = plan.CrispEdgeStrength,
                 CrispEdgeThreshold = plan.CrispEdgeThreshold,
                 DisableTileHeaderCache = DiagnosticDisableTileHeaderCache,
+                UseSplitConstantArrays = !DiagnosticDisableSplitArrays,
                 ActiveFeatures = plan.ActiveFeatures,
                 MainUvCrop = useRepack ? UvCropRect.Full : plan.MainUvCrop
             };
@@ -252,7 +257,8 @@ namespace KitWorks.TexZero.Editor
                         effectiveCrop,
                         activeTileMask,
                         residualSoftShrink: plan.EnableAntiMosaic ? 0.0055f : 0f,
-                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f);
+                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
+                        adaptiveHighContrastPrecision: !DiagnosticDisableAdaptiveYCoCg);
                     payload.MainYCoCgResidual = res;
                     usedU4 += res.TotalUint4s;
                     gridW = res.Width;
