@@ -75,10 +75,11 @@ namespace KitWorks.TexZero.Core
         public bool DisableBlockShare = false; // Diagnostics/testing only: verifies 0.00 dB parity
         public bool DisableTileHeaderCache = false; // Phase 10 #1 diagnostics/testing: verifies 0.0000 diff parity & GPU ablation
 
-        // Phase 10: GPU Perf Tier (#2 BalancedFast5 / #3 UltraFastQuad), #4 Parabolic Wave, #6 CrispColorBoundary
+        // Phase 10/11: GPU Perf Tier (#2 BalancedFast5 / #3 UltraFastQuad), #4 Parabolic Wave, #6 CrispColorBoundary (v1/v2)
         public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
         public bool ProceduralDetailFastApprox = true;
         public bool EnableCrispColorBoundary = false;
+        public TexZeroCrispBoundaryVersion CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V1_AxisDiag;
         public float CrispEdgeStrength = 0.85f;
         public float CrispEdgeThreshold = 0.12f;
 
@@ -190,9 +191,12 @@ namespace KitWorks.TexZero.Core
             defines.AppendLine("        #define TZ_GPU_PERF_TIER " + (int)payload.GpuPerfTier);
             bool effCrispBoundary = payload.EnableCrispColorBoundary && payload.CrispEdgeStrength > 0.001f;
             defines.AppendLine("        #define TZ_CRISP_BOUNDARY_ENABLED " + (effCrispBoundary ? "1" : "0"));
+            defines.AppendLine("        #define TZ_CRISP_BOUNDARY_VERSION " + (int)payload.CrispBoundaryVersion);
             if (effCrispBoundary)
             {
-                bakedSlots.Add("CrispBoundary");
+                bakedSlots.Add(payload.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V2_DualDiagLineart
+                    ? "CrispBoundary(v2)"
+                    : "CrispBoundary(v1)");
             }
             if (srCnnActive)
             {
