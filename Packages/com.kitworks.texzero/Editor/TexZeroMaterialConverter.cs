@@ -1822,7 +1822,9 @@ namespace KitWorks.TexZero.Editor
                     string useProp = prop == "_BumpMap" ? "_UseBumpMap" : "_UseBump2ndMap";
                     string scaleProp = prop == "_BumpMap" ? "_BumpScale" : "_Bump2ndScale";
                     if (plan.NormalPolicy == TexZeroNormalPolicy.StripToFlat &&
-                        TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, scaleProp))
+                        TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, scaleProp) &&
+                        TexZeroGuardPolicy.CanBakeSecondarySlot(plan.Guard, plan.RespectGuard, prop) &&
+                        !(plan.RespectGuard && plan.Guard != null && plan.Guard.IsUvAnimatedForSlot(prop)))
                         continue;
                     return false;
                 }
@@ -1831,11 +1833,10 @@ namespace KitWorks.TexZero.Editor
                 {
                     string useProp = prop == "_EmissionMap" ? "_UseEmission" : "_UseEmission2nd";
                     string colProp = prop == "_EmissionMap" ? "_EmissionColor" : "_Emission2ndColor";
-                    if (plan.EmissionPolicy == TexZeroEmissionPolicy.Strip &&
-                        TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, useProp, colProp))
-                        continue;
-                    if (plan.EmissionPolicy == TexZeroEmissionPolicy.ReduceToScalar &&
-                        TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, colProp))
+                    bool isSecEmi = prop == "_Emission2ndMap";
+                    if ((plan.EmissionPolicy == TexZeroEmissionPolicy.Strip ||
+                         plan.EmissionPolicy == TexZeroEmissionPolicy.ReduceToScalar) &&
+                        TexZeroGuardPolicy.CanStripOrFoldEmission(plan.Guard, plan.RespectGuard, prop, useProp, colProp, isSecEmi))
                         continue;
                     return false;
                 }
@@ -1847,11 +1848,16 @@ namespace KitWorks.TexZero.Editor
                 {
                     SecondarySlotSpec spec = SecondaryMaskSlots[s];
                     if (spec.TexProp != prop) continue;
+                    bool slotUnprotected =
+                        TexZeroGuardPolicy.CanBakeSecondarySlot(plan.Guard, plan.RespectGuard, spec.TexProp) &&
+                        !(plan.RespectGuard && plan.Guard != null && plan.Guard.IsUvAnimatedForSlot(spec.TexProp));
+                    if (!slotUnprotected) break;
+
                     if (plan.MaskPolicy == TexZeroSecondaryMaskPolicy.ReduceToScalar ||
                         plan.MaskPolicy == TexZeroSecondaryMaskPolicy.BakeToShader)
                     {
                         if (spec.IsShadowColorTex ||
-                            (spec.IsAlphaMask && TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, "_AlphaMaskMode", "_AlphaMaskValue")) ||
+                            (spec.IsAlphaMask && TexZeroGuardPolicy.CanStripOrFoldAlphaMask(plan.Guard, plan.RespectGuard)) ||
                             (!spec.IsAlphaMask && TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp)))
                         {
                             willBeRemoved = true;
@@ -1860,8 +1866,10 @@ namespace KitWorks.TexZero.Editor
                     else if (plan.MaskPolicy == TexZeroSecondaryMaskPolicy.FoldConstantOnly)
                     {
                         RgbaImage img = spec.IsColor ? TexZeroTextureReader.ReadRgbaImage(tex, 64) : TexZeroTextureReader.ReadLinearMaskImage(tex, 64);
-                        if (img != null && SecondarySlotEncoder.AnalyzeForReduction(img, constantTol).IsConstant &&
-                            TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp))
+                        bool canFold = spec.IsAlphaMask
+                            ? TexZeroGuardPolicy.CanStripOrFoldAlphaMask(plan.Guard, plan.RespectGuard)
+                            : TexZeroGuardPolicy.CanModifyPairedProperty(plan.Guard, plan.RespectGuard, spec.ColorOrFloatProp);
+                        if (img != null && SecondarySlotEncoder.AnalyzeForReduction(img, constantTol).IsConstant && canFold)
                         {
                             willBeRemoved = true;
                         }
