@@ -80,15 +80,36 @@ namespace KitWorks.TexZero.Editor
             bool anim(string p) => guard != null && guard.IsPropertyAnimated(p);
 
             snap.UseAudioLink = flagOn("_UseAudioLink");
-            snap.AudioLinkAnimated = anim("_UseAudioLink") || anim("_AudioLinkDefaultValue");
+            snap.AudioLinkAnimated = anim("_UseAudioLink") || anim("_AudioLinkDefaultValue") || anim("_AudioLinkUVParams") ||
+                                     anim("_AudioLink2Emission") || anim("_AudioLink2Emission2nd") ||
+                                     anim("_AudioLink2Main2nd") || anim("_AudioLink2Main3rd") ||
+                                     anim("_AudioLink2Vertex") || anim("_AudioLinkAsLocal") ||
+                                     anim("_AudioLinkMask_ST") || anim("_AudioLinkMask_ScrollRotate");
+            bool alActive = snap.UseAudioLink || snap.AudioLinkAnimated;
+            snap.AudioLinkUsesLocal = alActive && (flagOn("_AudioLinkAsLocal") || anim("_AudioLinkAsLocal"));
+            snap.AudioLinkUsesVertex = alActive && (flagOn("_AudioLink2Vertex") || anim("_AudioLink2Vertex"));
+            int alUvMode = mat.HasProperty("_AudioLinkUVMode") ? Mathf.RoundToInt(mat.GetFloat("_AudioLinkUVMode")) : 1;
+            int alMaskUvMode = mat.HasProperty("_AudioLinkMask_UVMode") ? Mathf.RoundToInt(mat.GetFloat("_AudioLinkMask_UVMode")) : 0;
+            int alVertUvMode = mat.HasProperty("_AudioLinkVertexUVMode") ? Mathf.RoundToInt(mat.GetFloat("_AudioLinkVertexUVMode")) : 1;
+            bool alFragUsesUv0 = alUvMode == 2 || ((alUvMode == 3 || alUvMode == 4) && alMaskUvMode == 0);
+            bool alVertUsesUv0 = snap.AudioLinkUsesVertex && (alVertUvMode == 2 || (alVertUvMode == 3 && alMaskUvMode == 0));
+            snap.AudioLinkUsesUv0 = alActive && (alFragUsesUv0 || alVertUsesUv0 || snap.AudioLinkAnimated);
 
             snap.UseDissolve = mat.HasProperty("_DissolveParams") && mat.GetVector("_DissolveParams").x > 0.5f;
             snap.UseMain2ndDissolve = flagOn("_UseMain2ndTex") && mat.HasProperty("_Main2ndDissolveParams") && mat.GetVector("_Main2ndDissolveParams").x > 0.5f;
             snap.UseMain3rdDissolve = flagOn("_UseMain3rdTex") && mat.HasProperty("_Main3rdDissolveParams") && mat.GetVector("_Main3rdDissolveParams").x > 0.5f;
-            snap.DissolveAnimated = anim("_DissolveParams") || anim("_Main2ndDissolveParams") || anim("_Main3rdDissolveParams");
+            snap.DissolveAnimated = anim("_DissolveParams") || anim("_Main2ndDissolveParams") || anim("_Main3rdDissolveParams") ||
+                                    anim("_DissolvePos") || anim("_DissolveColor") || anim("_DissolveNoiseStrength") ||
+                                    anim("_DissolveMask_ST") || anim("_DissolveNoiseMask_ST") || anim("_DissolveNoiseMask_ScrollRotate");
+            snap.DissolveUsesUv0 = snap.UseDissolve || snap.UseMain2ndDissolve || snap.UseMain3rdDissolve || snap.DissolveAnimated;
 
             snap.UseGlitter = flagOn("_UseGlitter");
-            snap.GlitterAnimated = anim("_UseGlitter") || anim("_GlitterColor");
+            snap.GlitterAnimated = anim("_UseGlitter") || anim("_GlitterColor") || anim("_GlitterParams1") || anim("_GlitterParams2") || anim("_GlitterColorTex_ST");
+            int glitterUvMode = mat.HasProperty("_GlitterUVMode") ? Mathf.RoundToInt(mat.GetFloat("_GlitterUVMode")) : 0;
+            int glitterColorUvMode = mat.HasProperty("_GlitterColorTex_UVMode") ? Mathf.RoundToInt(mat.GetFloat("_GlitterColorTex_UVMode")) : 0;
+            bool hasGlitterColorTex = mat.HasProperty("_GlitterColorTex") && mat.GetTexture("_GlitterColorTex") != null;
+            snap.GlitterUsesUv0 = (snap.UseGlitter || snap.GlitterAnimated) &&
+                                  (glitterUvMode == 0 || (hasGlitterColorTex && glitterColorUvMode == 0) || snap.GlitterAnimated);
 
             snap.UseParallax = flagOn("_UseParallax");
             snap.ParallaxAnimated = anim("_UseParallax") || anim("_Parallax");
@@ -150,8 +171,8 @@ namespace KitWorks.TexZero.Editor
                 (flagOn("_UseBump2ndMap") && mat.HasProperty("_Bump2ndMap_UVMode") && Mathf.RoundToInt(mat.GetFloat("_Bump2ndMap_UVMode")) == 3) ||
                 (mat.HasProperty("_OutlineVectorTex") && mat.GetTexture("_OutlineVectorTex") != null &&
                  mat.HasProperty("_OutlineVectorUVMode") && Mathf.RoundToInt(mat.GetFloat("_OutlineVectorUVMode")) == 3) ||
-                (flagOn("_UseAudioLink") && mat.HasProperty("_AudioLinkMask_UVMode") && Mathf.RoundToInt(mat.GetFloat("_AudioLinkMask_UVMode")) == 3) ||
-                (flagOn("_UseGlitter") && mat.HasProperty("_GlitterColorTex_UVMode") && Mathf.RoundToInt(mat.GetFloat("_GlitterColorTex_UVMode")) == 3) ||
+                (alActive && alMaskUvMode == 3) ||
+                ((snap.UseGlitter || snap.GlitterAnimated) && (glitterColorUvMode == 3 || glitterUvMode == 3)) ||
                 (snap.UseUdimDiscard && mat.HasProperty("_UDIMDiscardUV") && Mathf.RoundToInt(mat.GetFloat("_UDIMDiscardUV")) == 3) ||
                 (snap.UseIdMask && mat.HasProperty("_IDMaskFrom") && Mathf.RoundToInt(mat.GetFloat("_IDMaskFrom")) == 3);
 

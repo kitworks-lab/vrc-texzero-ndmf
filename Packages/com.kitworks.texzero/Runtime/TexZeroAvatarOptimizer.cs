@@ -162,7 +162,7 @@ namespace KitWorks.TexZero
         [Header("Protection & High-Fidelity Options")]
         [Tooltip("Protect FX/Gesture/Action Animator material swaps, UV animations, and animated properties.")]
         public bool RespectAnimatorGuards = true;
-        [Tooltip("Phase 15: Automatically skip materials with active unsupported special lilToon features (AudioLink, Dissolve, Glitter, Parallax, Anisotropy, EmissionGradation, ShadowLUT, Dither, DistanceFade, IDMask, UDIMDiscard, MatCapCustomNormal) to prevent gimmick breakage.")]
+        [Tooltip("Phase 15/16: Automatically skip materials with active unsupported special lilToon features (Parallax, Anisotropy, EmissionGradation, ShadowLUT, Dither, DistanceFade, IDMask, UDIMDiscard, MatCapCustomNormal) to prevent gimmick breakage. AudioLink, Dissolve, and Glitter are natively supported.")]
         public bool ProtectUnsupportedLilToonFeatures = true;
         [Tooltip("In PracticalAuto / HighCompression profiles, automatically keep _MainTex on delicate face/eye materials.")]
         public bool ProtectDelicatePartsInAuto = true;

@@ -37,15 +37,22 @@ namespace KitWorks.TexZero.Core
     /// </summary>
     public sealed class TexZeroLilToonFeatureSnapshot
     {
-        // Special / advanced lilToon features that require dedicated shader compilation
+        // Features natively supported since Phase 16 (Glitter / Dissolve / AudioLink) — tracked for UV0/UV3 safety & Baked pruning
         public bool UseAudioLink;
         public bool AudioLinkAnimated;
+        public bool AudioLinkUsesUv0;
+        public bool AudioLinkUsesLocal;
+        public bool AudioLinkUsesVertex;
         public bool UseDissolve;
         public bool UseMain2ndDissolve;
         public bool UseMain3rdDissolve;
         public bool DissolveAnimated;
+        public bool DissolveUsesUv0;
         public bool UseGlitter;
         public bool GlitterAnimated;
+        public bool GlitterUsesUv0;
+
+        // Special / advanced lilToon features that require dedicated shader compilation (auto-protected)
         public bool UseParallax;
         public bool ParallaxAnimated;
         public bool UseAnisotropy;
@@ -61,7 +68,7 @@ namespace KitWorks.TexZero.Core
         public bool UseIdMask;
         public bool UseUdimDiscard;
 
-        // Features natively supported by Phase 15 TexZero shaders (recorded for diagnostics / pruning)
+        // Features natively supported since Phase 15 TexZero shaders (recorded for diagnostics / pruning)
         public bool UseBump2ndMap;
         public bool UseEmission2nd;
         public bool UseMatCap2nd;
@@ -83,10 +90,11 @@ namespace KitWorks.TexZero.Core
     }
 
     /// <summary>
-    /// Phase 15 pure-C# policy for strict lilToon shader variant whitelisting,
-    /// special lilToon feature compatibility guarding, and effect renderer classification.
+    /// Phase 15/16 pure-C# policy for strict lilToon shader variant whitelisting,
+    /// special lilToon feature compatibility guarding, UV0/UV3 safety, and effect renderer classification.
+    /// AudioLink, Dissolve (main + Main2nd/3rd layer dissolve), and Glitter are natively supported since Phase 16.
     /// Guarantees zero destructive conversion of Fur / Refraction / Gem / FakeShadow / Overlay /
-    /// TwoPassTransparent / OnePassTransparent / Lite / Tessellation / AudioLink / Dissolve / Glitter / etc.
+    /// TwoPassTransparent / OnePassTransparent / Lite / Tessellation / Parallax / Anisotropy / DistanceFade / etc.
     /// </summary>
     public static class TexZeroLilToonPolicy
     {
@@ -291,16 +299,14 @@ namespace KitWorks.TexZero.Core
         /// <summary>
         /// Evaluates whether a standard lilToon material enables advanced / specialized lilToon features
         /// that are intentionally not compiled into TexZero shaders (to keep FXC compile fast and avoid breaking gimmicks).
-        /// Any detected active feature triggers safe auto-skip unless explicitly overridden by the user.
+        /// Phase 16 natively supports AudioLink, Dissolve (main + Main2nd/3rd), and Glitter across Fixed/DataTex/Baked shaders.
+        /// Any remaining unsupported active feature triggers safe auto-skip unless explicitly overridden by the user.
         /// </summary>
         public static TexZeroFeatureCompatibilityResult EvaluateFeatureCompatibility(TexZeroLilToonFeatureSnapshot snap)
         {
             var res = new TexZeroFeatureCompatibilityResult();
             if (snap == null) return res;
 
-            if (snap.UseAudioLink || snap.AudioLinkAnimated) res.UnsupportedFeatures.Add("AudioLink");
-            if (snap.UseDissolve || snap.UseMain2ndDissolve || snap.UseMain3rdDissolve || snap.DissolveAnimated) res.UnsupportedFeatures.Add("Dissolve");
-            if (snap.UseGlitter || snap.GlitterAnimated) res.UnsupportedFeatures.Add("Glitter");
             if (snap.UseParallax || snap.ParallaxAnimated) res.UnsupportedFeatures.Add("Parallax");
             if (snap.UseAnisotropy || snap.AnisotropyAnimated) res.UnsupportedFeatures.Add("Anisotropy");
             if (snap.UseMatCapCustomNormal) res.UnsupportedFeatures.Add("MatCapCustomNormal");
@@ -319,6 +325,28 @@ namespace KitWorks.TexZero.Core
             }
 
             return res;
+        }
+
+        /// <summary>
+        /// Pure-C# safety check: returns true when active lilToon features require the mesh's original UV0
+        /// coordinates to remain unmodified (preventing UV0 Repack overwrite and forcing automatic UV3 fallback).
+        /// Covers Dissolve (main &amp; Main2nd/3rd), Glitter on UV0, AudioLink on UV0, and secondary UV ScrollRotate.
+        /// </summary>
+        public static bool RequiresOriginalUv0(TexZeroLilToonFeatureSnapshot snap)
+        {
+            if (snap == null) return false;
+            return snap.UseDissolve ||
+                   snap.UseMain2ndDissolve ||
+                   snap.UseMain3rdDissolve ||
+                   snap.DissolveAnimated ||
+                   snap.DissolveUsesUv0 ||
+                   snap.GlitterUsesUv0 ||
+                   snap.GlitterAnimated ||
+                   snap.AudioLinkUsesUv0 ||
+                   snap.AudioLinkAnimated ||
+                   snap.HasEmissionScrollRotate ||
+                   snap.HasEmissionMaskScrollRotate ||
+                   snap.HasOutlineScrollRotate;
         }
 
         /// <summary>

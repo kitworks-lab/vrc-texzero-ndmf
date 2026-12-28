@@ -191,7 +191,7 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.FastForwardAdd)), new GUIContent("Fast ForwardAdd Filter (Lightweight Point Lights)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultDctPreset)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.RespectAnimatorGuards)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectUnsupportedLilToonFeatures)), new GUIContent("Auto-Protect Special lilToon Features (AudioLink/Dissolve/Glitter/etc.)"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectUnsupportedLilToonFeatures)), new GUIContent("Auto-Protect Unsupported lilToon Features (Parallax/Anisotropy/DistanceFade/etc.)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectDelicatePartsInAuto)));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableActiveUvCrop)));
 

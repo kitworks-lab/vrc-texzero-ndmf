@@ -718,7 +718,7 @@ namespace KitWorks.TexZero.Editor
 
             // 1. Importance-Based UV Repacking (writes to UV0 directly when safe -> +0 B mesh overhead, else UV3 fallback!)
             bool wantUvRepack = optimizer.ResolveUvRepack(rule);
-            bool allowUv3Fallback = !IsMaterialUsingUv3(srcMat);
+            bool allowUv3Fallback = !(plan.FeatureSnapshot != null ? plan.FeatureSnapshot.UsesUv3Channel : IsMaterialUsingUv3(srcMat));
             if (wantUvRepack && supportsUvOptimization && !disableUvCrop && hasMeshUsers &&
                 analysisImg != null && !hasScrollRotate && identitySt)
             {
@@ -967,6 +967,47 @@ namespace KitWorks.TexZero.Editor
                         f |= BakedLilFeatureMask.OutlineToneCorrection;
                 }
                 if (hasTex("_OutlineWidthMask") && !isBaked("_OutlineWidthMask")) f |= BakedLilFeatureMask.OutlineWidthMask;
+            }
+
+            // Phase 16: On-demand Glitter, Dissolve (main + Main2nd/3rd), and AudioLink defines (0 overhead when unused!)
+            TexZeroLilToonFeatureSnapshot snap = plan.FeatureSnapshot ?? TexZeroShaderResolver.BuildFeatureSnapshot(mat, g);
+            if (snap.UseGlitter || snap.GlitterAnimated)
+            {
+                f |= BakedLilFeatureMask.Glitter;
+                if (hasTex("_GlitterColorTex") || anim("_GlitterColorTex_ST"))
+                    f |= BakedLilFeatureMask.GlitterColorTex;
+                if (IsFeatureActive(mat, "_GlitterApplyShape") || hasTex("_GlitterShapeTex"))
+                    f |= BakedLilFeatureMask.GlitterShapeTex;
+            }
+
+            if (snap.UseDissolve || anim("_DissolveParams") || anim("_DissolvePos") || anim("_DissolveColor") ||
+                anim("_DissolveNoiseStrength") || anim("_DissolveMask_ST") || anim("_DissolveNoiseMask_ST"))
+            {
+                f |= BakedLilFeatureMask.Dissolve;
+                if (hasTex("_DissolveMask")) f |= BakedLilFeatureMask.DissolveMask;
+                if (hasTex("_DissolveNoiseMask")) f |= BakedLilFeatureMask.DissolveNoiseMask;
+            }
+
+            if (snap.UseMain2ndDissolve || snap.UseMain3rdDissolve ||
+                anim("_Main2ndDissolveParams") || anim("_Main3rdDissolveParams") ||
+                anim("_Main2ndDissolveColor") || anim("_Main3rdDissolveColor"))
+            {
+                f |= BakedLilFeatureMask.LayerDissolve;
+                if (snap.UseMain2ndDissolve || anim("_Main2ndDissolveParams") || anim("_Main2ndDissolveColor"))
+                    f |= BakedLilFeatureMask.Main2nd;
+                if (snap.UseMain3rdDissolve || anim("_Main3rdDissolveParams") || anim("_Main3rdDissolveColor"))
+                    f |= BakedLilFeatureMask.Main3rd;
+            }
+
+            if (snap.UseAudioLink || snap.AudioLinkAnimated)
+            {
+                f |= BakedLilFeatureMask.AudioLink;
+                if (hasTex("_AudioLinkMask") || snap.AudioLinkUsesLocal || anim("_AudioLinkMask_ST") || anim("_AudioLinkMask_ScrollRotate"))
+                    f |= BakedLilFeatureMask.AudioLinkMask;
+                if (snap.AudioLinkUsesLocal || hasTex("_AudioLinkLocalMap"))
+                    f |= BakedLilFeatureMask.AudioLinkLocal;
+                if (snap.AudioLinkUsesVertex)
+                    f |= BakedLilFeatureMask.AudioLinkVertex;
             }
 
             return f;
@@ -2284,6 +2325,11 @@ namespace KitWorks.TexZero.Editor
             if (texProp.StartsWith("_Shadow", StringComparison.Ordinal)) return "_UseShadow";
             if (texProp == "_SmoothnessTex" || texProp == "_MetallicGlossMap" || texProp == "_ReflectionColorTex") return "_UseReflection";
             if (texProp == "_AlphaMask") return "_AlphaMaskMode";
+            if (texProp == "_GlitterColorTex" || texProp == "_GlitterShapeTex") return "_UseGlitter";
+            if (texProp == "_AudioLinkMask" || texProp == "_AudioLinkLocalMap") return "_UseAudioLink";
+            if (texProp.StartsWith("_Main2nd", StringComparison.Ordinal)) return "_UseMain2ndTex";
+            if (texProp.StartsWith("_Main3rd", StringComparison.Ordinal)) return "_UseMain3rdTex";
+            // _DissolveMask / _DissolveNoiseMask have no bool toggle (controlled by _DissolveParams.x), so never auto-strip them
             return null;
         }
 
@@ -2306,10 +2352,7 @@ namespace KitWorks.TexZero.Editor
                 return false;
             if (plan.RepackSourceMeshes == null || plan.RepackSourceMeshes.Count == 0 || plan.RepackSubmeshInputs == null)
                 return false;
-            if (plan.FeatureSnapshot != null &&
-                (plan.FeatureSnapshot.HasEmissionScrollRotate ||
-                 plan.FeatureSnapshot.HasEmissionMaskScrollRotate ||
-                 plan.FeatureSnapshot.HasOutlineScrollRotate))
+            if (TexZeroLilToonPolicy.RequiresOriginalUv0(plan.FeatureSnapshot))
                 return false;
 
             // Phase 13 AAO compatibility: if any referencing Renderer has AAO RemoveMeshByMask or RemoveMeshByUVTile,
@@ -2489,7 +2532,7 @@ namespace KitWorks.TexZero.Editor
               .Append('|').Append(plan.UseRepackedUv && plan.RepackLayout != null
                   ? ((plan.UseUv0Overwrite ? "UVR0:" : "UVR3:") + plan.RepackLayout.LayoutHash)
                   : "UV0")
-              .Append('|').Append(((ulong)plan.ActiveFeatures).ToString("X12"))
+              .Append('|').Append(((ulong)plan.ActiveFeatures).ToString("X14"))
               .Append(plan.UsesDataTexture ? ("|DT" + (int)plan.DataTexBudget) : "")
               .Append('|').Append(plan.MainUvCrop.ToHashTag());
             for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)

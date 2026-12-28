@@ -149,7 +149,10 @@ namespace KitWorks.TexZero.Core
             }
             else if (baseProp == "_AlphaMask_ST" || baseProp == "_AlphaMask_ScrollRotate" || baseProp == "_AlphaMaskScaleOffset" ||
                      baseProp == "_BumpMap_ST" || baseProp == "_Bump2ndMap_ST" ||
-                     baseProp == "_OutlineTex_ST" || baseProp == "_OutlineTex_ScrollRotate")
+                     baseProp == "_OutlineTex_ST" || baseProp == "_OutlineTex_ScrollRotate" ||
+                     baseProp == "_DissolveMask_ST" || baseProp == "_DissolveNoiseMask_ST" || baseProp == "_DissolveNoiseMask_ScrollRotate" ||
+                     baseProp == "_AudioLinkMask_ST" || baseProp == "_AudioLinkMask_ScrollRotate" ||
+                     baseProp == "_GlitterColorTex_ST")
             {
                 info.AddReason("Secondary UV anim (" + baseProp + ")");
             }
@@ -162,9 +165,14 @@ namespace KitWorks.TexZero.Core
                      baseProp == "_ShadowStrength" || baseProp == "_RimColor" ||
                      baseProp == "_OutlineWidth" || baseProp == "_OutlineColor" || baseProp == "_AlphaMaskMode" ||
                      baseProp == "_AlphaMaskValue" || baseProp == "_AlphaMaskScale" ||
-                     baseProp == "_UseAudioLink" || baseProp == "_AudioLinkDefaultValue" ||
-                     baseProp == "_DissolveParams" || baseProp == "_Main2ndDissolveParams" || baseProp == "_Main3rdDissolveParams" ||
-                     baseProp == "_UseGlitter" || baseProp == "_GlitterColor" ||
+                     baseProp == "_UseAudioLink" || baseProp == "_AudioLinkDefaultValue" || baseProp == "_AudioLinkUVParams" ||
+                     baseProp == "_AudioLink2Emission" || baseProp == "_AudioLink2Emission2nd" ||
+                     baseProp == "_AudioLink2Main2nd" || baseProp == "_AudioLink2Main3rd" ||
+                     baseProp == "_AudioLink2Vertex" || baseProp == "_AudioLinkAsLocal" || baseProp == "_AudioLinkLocalMapParams" ||
+                     baseProp == "_DissolveParams" || baseProp == "_DissolvePos" || baseProp == "_DissolveColor" || baseProp == "_DissolveNoiseStrength" ||
+                     baseProp == "_Main2ndDissolveParams" || baseProp == "_Main3rdDissolveParams" ||
+                     baseProp == "_Main2ndDissolveColor" || baseProp == "_Main3rdDissolveColor" ||
+                     baseProp == "_UseGlitter" || baseProp == "_GlitterColor" || baseProp == "_GlitterParams1" || baseProp == "_GlitterParams2" ||
                      baseProp == "_UseParallax" || baseProp == "_Parallax" ||
                      baseProp == "_UseAnisotropy" || baseProp == "_UseDither" || baseProp == "_DistanceFade")
             {
