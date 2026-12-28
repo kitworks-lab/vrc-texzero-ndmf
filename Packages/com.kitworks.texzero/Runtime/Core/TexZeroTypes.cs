@@ -26,7 +26,109 @@ namespace KitWorks.TexZero.Core
         DiffusionCurvesBaked = 17,
         Tex2DCrispEdge = 18,
         AutoHybridZeroTex = 19,
-        HybridFaceTex2D_ZeroRest = 20
+        HybridFaceTex2D_ZeroRest = 20,
+        AutoHybridDataTex = 21,
+        YCoCgResidualDataTex = 22,
+        AdaptiveVqBc1DataTex = 23,
+        HybridFaceTex2D_DataTexRest = 24
+    }
+
+    /// <summary>
+    /// Phase 14: Per-material DataTexture byte budget (zero pre-bake, fixed shared shaders,
+    /// linear uncompressed RGBA32 Texture2D with width=256 and exact tight row height).
+    /// </summary>
+    public enum TexZeroDataTexBudget
+    {
+        /// <summary>~60 KB/mat (~0.24 MB / -99.4% VRAM): bit-exact 0-Diff parity with Baked 60KB.</summary>
+        Budget60KB = 0,
+        /// <summary>~128 KB/mat (~0.50 MB / -98.7% VRAM): unlocked 60KB ceiling (96px Base, larger dicts/L2, higher-res secondaries).</summary>
+        Budget128KB = 1,
+        /// <summary>~256 KB/mat (~1.00 MB / -97.5% VRAM): unlocked high-fidelity mode (128px Base, up to 100% L2 1024px, 256px secondaries).</summary>
+        Budget256KB = 2
+    }
+
+    public sealed class TexZeroDataTexBudgetProfile
+    {
+        public TexZeroDataTexBudget Budget;
+        public int TotalBudgetBytes;
+        public int TotalBudgetUint4s;
+        public int ResidualBaseResolution;
+        public int ResidualShapeDictSize;
+        public int ResidualGainDictSize;
+        public int AdaptiveVqDictSize;
+        public int SecondaryMaskResolution;
+        public int SecondaryEmissionResolution;
+        public int SecondaryNormalBc5Resolution;
+        public int ReservedSecNormalU4;
+        public int ReservedSecColorU4;
+        public int ReservedSecMaskU4;
+        public int MinMainBudgetU4;
+
+        public static TexZeroDataTexBudgetProfile Resolve(TexZeroDataTexBudget budget, TexZeroPresetSettings preset)
+        {
+            preset = preset ?? TexZeroPresetSettings.ForPreset(TexZeroQualityPreset.Balanced);
+            switch (budget)
+            {
+                case TexZeroDataTexBudget.Budget128KB:
+                    return new TexZeroDataTexBudgetProfile
+                    {
+                        Budget = budget,
+                        TotalBudgetBytes = 131072,
+                        TotalBudgetUint4s = 8192,
+                        ResidualBaseResolution = 96,
+                        ResidualShapeDictSize = 256,
+                        ResidualGainDictSize = 256,
+                        AdaptiveVqDictSize = 512,
+                        SecondaryMaskResolution = 160,
+                        SecondaryEmissionResolution = 192,
+                        SecondaryNormalBc5Resolution = 192,
+                        ReservedSecNormalU4 = 1024,
+                        ReservedSecColorU4 = 1152,
+                        ReservedSecMaskU4 = 800,
+                        MinMainBudgetU4 = 4608
+                    };
+                case TexZeroDataTexBudget.Budget256KB:
+                    return new TexZeroDataTexBudgetProfile
+                    {
+                        Budget = budget,
+                        TotalBudgetBytes = 262144,
+                        TotalBudgetUint4s = 16384,
+                        ResidualBaseResolution = 128,
+                        ResidualShapeDictSize = 256,
+                        ResidualGainDictSize = 256,
+                        AdaptiveVqDictSize = 1024,
+                        SecondaryMaskResolution = 256,
+                        SecondaryEmissionResolution = 256,
+                        SecondaryNormalBc5Resolution = 256,
+                        ReservedSecNormalU4 = 2048,
+                        ReservedSecColorU4 = 2048,
+                        ReservedSecMaskU4 = 2048,
+                        MinMainBudgetU4 = 9216
+                    };
+                case TexZeroDataTexBudget.Budget60KB:
+                default:
+                {
+                    int hardMaxU4 = Math.Min(BlockBC1Encoder.HardMaxUint4s, preset.ShaderMaxConstantBytes / 16);
+                    return new TexZeroDataTexBudgetProfile
+                    {
+                        Budget = TexZeroDataTexBudget.Budget60KB,
+                        TotalBudgetBytes = hardMaxU4 * 16,
+                        TotalBudgetUint4s = hardMaxU4,
+                        ResidualBaseResolution = preset.ResidualBaseResolution,
+                        ResidualShapeDictSize = preset.ResidualShapeDictSize,
+                        ResidualGainDictSize = preset.ResidualGainDictSize,
+                        AdaptiveVqDictSize = preset.AdaptiveVqDictSize,
+                        SecondaryMaskResolution = preset.SecondaryMaskResolution,
+                        SecondaryEmissionResolution = preset.SecondaryEmissionResolution,
+                        SecondaryNormalBc5Resolution = preset.SecondaryNormalBc5Resolution,
+                        ReservedSecNormalU4 = 512,
+                        ReservedSecColorU4 = 512,
+                        ReservedSecMaskU4 = 288,
+                        MinMainBudgetU4 = 2048
+                    };
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -585,7 +687,19 @@ namespace KitWorks.TexZero.Core
         {
             if (mode == TexZeroMode.KeepTexture || mode == TexZeroMode.Tex2DCrispEdge)
                 return EstimateTextureBytes(width, height, format, mipMaps);
+            if (mode == TexZeroMode.AutoHybridDataTex ||
+                mode == TexZeroMode.YCoCgResidualDataTex ||
+                mode == TexZeroMode.AdaptiveVqBc1DataTex)
+                return 61440L;
             return 0L;
+        }
+
+        public static bool IsDataTextureMode(TexZeroMode mode)
+        {
+            return mode == TexZeroMode.AutoHybridDataTex ||
+                   mode == TexZeroMode.YCoCgResidualDataTex ||
+                   mode == TexZeroMode.AdaptiveVqBc1DataTex ||
+                   mode == TexZeroMode.HybridFaceTex2D_DataTexRest;
         }
 
         public static double BytesToMegabytes(long bytes) => bytes / (1024.0 * 1024.0);

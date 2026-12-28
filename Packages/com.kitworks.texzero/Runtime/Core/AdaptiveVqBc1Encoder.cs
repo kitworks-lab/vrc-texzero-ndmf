@@ -74,6 +74,7 @@ namespace KitWorks.TexZero.Core
         public const int TilePixels = NativeResolution / TileGrid; // 32
         public const int HardMaxUint4s = BlockBC1Encoder.HardMaxUint4s;
         public const int HardMaxConstantBytes = HardMaxUint4s * 16;
+        public const int ExtendedMaxConstantBytes = TexZeroDataTexturePacker.MaxSupportedBudgetBytes;
 
         // Perceptual RGB weights (Y-priority: G=2.0, R=1.2, B=0.8) for LBG clustering & global refinement
         private const float WeightR = 1.2f;
@@ -121,36 +122,88 @@ namespace KitWorks.TexZero.Core
             int triCount = triangleUvs.Count / 3;
             bool anyActive = false;
 
+            float invCropW = 1f / crop.Width;
+            float invCropH = 1f / crop.Height;
+            bool cropped = crop.IsCropped;
+
             for (int t = 0; t < triCount; t++)
             {
-                Float2 p0 = crop.RemapUv(triangleUvs[t * 3].X, triangleUvs[t * 3].Y);
-                Float2 p1 = crop.RemapUv(triangleUvs[t * 3 + 1].X, triangleUvs[t * 3 + 1].Y);
-                Float2 p2 = crop.RemapUv(triangleUvs[t * 3 + 2].X, triangleUvs[t * 3 + 2].Y);
+                Float2 a = triangleUvs[t * 3];
+                Float2 b = triangleUvs[t * 3 + 1];
+                Float2 c = triangleUvs[t * 3 + 2];
 
-                float minU = Math.Min(p0.X, Math.Min(p1.X, p2.X)) - marginUv;
-                float maxU = Math.Max(p0.X, Math.Max(p1.X, p2.X)) + marginUv;
-                float minV = Math.Min(p0.Y, Math.Min(p1.Y, p2.Y)) - marginUv;
-                float maxV = Math.Max(p0.Y, Math.Max(p1.Y, p2.Y)) + marginUv;
+                float rawMinU = Math.Min(a.X, Math.Min(b.X, c.X));
+                float rawMaxU = Math.Max(a.X, Math.Max(b.X, c.X));
+                float rawMinV = Math.Min(a.Y, Math.Min(b.Y, c.Y));
+                float rawMaxV = Math.Max(a.Y, Math.Max(b.Y, c.Y));
 
-                int tx0 = ClampInt((int)Math.Floor(minU * TileGrid), 0, TileGrid - 1);
-                int tx1 = ClampInt((int)Math.Floor(maxU * TileGrid), 0, TileGrid - 1);
-                int ty0 = ClampInt((int)Math.Floor(minV * TileGrid), 0, TileGrid - 1);
-                int ty1 = ClampInt((int)Math.Floor(maxV * TileGrid), 0, TileGrid - 1);
-
-                for (int ty = ty0; ty <= ty1; ty++)
+                // Preserve exact [0, 1] UV triangles (including vertices at u=1.0 / v=1.0!) without frac(1.0)->0.0 collapse!
+                int cellU0, cellU1, cellV0, cellV1;
+                if (rawMinU >= -1e-5f && rawMaxU <= 1f + 1e-5f)
                 {
-                    float tileV0 = (float)ty / TileGrid - marginUv;
-                    float tileV1 = (float)(ty + 1) / TileGrid + marginUv;
-                    for (int tx = tx0; tx <= tx1; tx++)
+                    cellU0 = 0; cellU1 = 0;
+                }
+                else
+                {
+                    cellU0 = (int)Math.Floor(rawMinU);
+                    cellU1 = (int)Math.Ceiling(rawMaxU) - 1;
+                    if (cellU1 < cellU0) cellU1 = cellU0;
+                    if (cellU1 - cellU0 > 3) cellU1 = cellU0 + 3;
+                }
+
+                if (rawMinV >= -1e-5f && rawMaxV <= 1f + 1e-5f)
+                {
+                    cellV0 = 0; cellV1 = 0;
+                }
+                else
+                {
+                    cellV0 = (int)Math.Floor(rawMinV);
+                    cellV1 = (int)Math.Ceiling(rawMaxV) - 1;
+                    if (cellV1 < cellV0) cellV1 = cellV0;
+                    if (cellV1 - cellV0 > 3) cellV1 = cellV0 + 3;
+                }
+
+                for (int cv = cellV0; cv <= cellV1; cv++)
+                {
+                    for (int cu = cellU0; cu <= cellU1; cu++)
                     {
-                        int idx = ty * TileGrid + tx;
-                        if (mask[idx]) continue;
-                        float tileU0 = (float)tx / TileGrid - marginUv;
-                        float tileU1 = (float)(tx + 1) / TileGrid + marginUv;
-                        if (TriangleIntersectsAabb(p0, p1, p2, tileU0, tileV0, tileU1, tileV1))
+                        Float2 p0 = cropped
+                            ? new Float2((a.X - cu - crop.UMin) * invCropW, (a.Y - cv - crop.VMin) * invCropH)
+                            : new Float2(a.X - cu, a.Y - cv);
+                        Float2 p1 = cropped
+                            ? new Float2((b.X - cu - crop.UMin) * invCropW, (b.Y - cv - crop.VMin) * invCropH)
+                            : new Float2(b.X - cu, b.Y - cv);
+                        Float2 p2 = cropped
+                            ? new Float2((c.X - cu - crop.UMin) * invCropW, (c.Y - cv - crop.VMin) * invCropH)
+                            : new Float2(c.X - cu, c.Y - cv);
+
+                        float minU = Math.Min(p0.X, Math.Min(p1.X, p2.X)) - marginUv;
+                        float maxU = Math.Max(p0.X, Math.Max(p1.X, p2.X)) + marginUv;
+                        float minV = Math.Min(p0.Y, Math.Min(p1.Y, p2.Y)) - marginUv;
+                        float maxV = Math.Max(p0.Y, Math.Max(p1.Y, p2.Y)) + marginUv;
+                        if (maxU < 0f || minU > 1f || maxV < 0f || minV > 1f) continue;
+
+                        int tx0 = ClampInt((int)Math.Floor(minU * TileGrid), 0, TileGrid - 1);
+                        int tx1 = ClampInt((int)Math.Floor(maxU * TileGrid), 0, TileGrid - 1);
+                        int ty0 = ClampInt((int)Math.Floor(minV * TileGrid), 0, TileGrid - 1);
+                        int ty1 = ClampInt((int)Math.Floor(maxV * TileGrid), 0, TileGrid - 1);
+
+                        for (int ty = ty0; ty <= ty1; ty++)
                         {
-                            mask[idx] = true;
-                            anyActive = true;
+                            float tileV0 = (float)ty / TileGrid - marginUv;
+                            float tileV1 = (float)(ty + 1) / TileGrid + marginUv;
+                            for (int tx = tx0; tx <= tx1; tx++)
+                            {
+                                int idx = ty * TileGrid + tx;
+                                if (mask[idx]) continue;
+                                float tileU0 = (float)tx / TileGrid - marginUv;
+                                float tileU1 = (float)(tx + 1) / TileGrid + marginUv;
+                                if (TriangleIntersectsAabb(p0, p1, p2, tileU0, tileV0, tileU1, tileV1))
+                                {
+                                    mask[idx] = true;
+                                    anyActive = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -165,14 +218,17 @@ namespace KitWorks.TexZero.Core
             UvCropRect? uvCrop = null,
             bool[] activeTileMask = null,
             bool useD4Symmetry = true,
-            float boundaryContinuityWeight = 0.45f)
+            float boundaryContinuityWeight = 0.45f,
+            bool allowExtendedBudget = false)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
 
             UvCropRect crop = uvCrop ?? UvCropRect.Full;
-            int budgetBytes = Math.Min(Math.Max(8192, maxConstantBytes), HardMaxConstantBytes);
+            int hardCap = allowExtendedBudget ? ExtendedMaxConstantBytes : HardMaxConstantBytes;
+            int budgetBytes = Math.Min(Math.Max(8192, maxConstantBytes), hardCap);
             int budgetUint4s = budgetBytes / 16;
+            bool isExtended = allowExtendedBudget && budgetBytes > HardMaxConstantBytes;
 
             ImageAnalysisMetrics metrics = ImageAnalyzer.Analyze(image);
             bool hasSmoothAlpha = metrics.HasVaryingAlpha && !metrics.IsBinaryAlpha;
@@ -276,8 +332,8 @@ namespace KitWorks.TexZero.Core
 
             // Step 2: Determine exact uint4 budget for headers, optional smooth alpha, dictionary, and block index stream
             const int headerU4 = TileCount / 4; // 256 uint4 = 4096 B
-            int alphaW = hasSmoothAlpha ? 128 : 0;
-            int alphaH = hasSmoothAlpha ? 128 : 0;
+            int alphaW = hasSmoothAlpha ? (isExtended ? (budgetBytes >= 200000 ? 256 : 192) : 128) : 0;
+            int alphaH = alphaW;
             int alphaU4 = hasSmoothAlpha ? (((alphaW * alphaH + 7) / 8 + 3) / 4) : 0;
             if (hasSmoothAlpha && headerU4 + alphaU4 + 320 > budgetUint4s)
             {
@@ -286,11 +342,13 @@ namespace KitWorks.TexZero.Core
                 alphaU4 = ((alphaW * alphaH + 7) / 8 + 3) / 4;
             }
 
-            int dictCap = ClampInt(maxDictSize, 128, 1024);
-            // When D4 8-symmetry is active, D=512 gives 4,096 virtual blocks with 4 KB smaller dict & 12-bit index (vs 13-bit at D=1024).
-            if (useD4Symmetry && dictCap > 512) dictCap = 512;
-            // Normalize dictCap to power of two (128, 256, 512, 1024) for optimal bit packing
-            if (dictCap > 512) dictCap = 1024;
+            int dictCap = ClampInt(maxDictSize, 128, isExtended ? 2048 : 1024);
+            // At 60KB, D=512 with D4 gives 4,096 virtual blocks with 4 KB smaller dict & 12-bit index (vs 13-bit at D=1024).
+            // At 128KB/256KB (isExtended), unlock D=1024/2048 with D4 (8,192–16,384 virtual BC1 blocks)!
+            if (useD4Symmetry && !isExtended && dictCap > 512) dictCap = 512;
+            // Normalize dictCap to power of two (128, 256, 512, 1024, 2048) for optimal bit packing
+            if (dictCap > 1024) dictCap = 2048;
+            else if (dictCap > 512) dictCap = 1024;
             else if (dictCap > 256) dictCap = 512;
             else if (dictCap > 128) dictCap = 256;
             else dictCap = 128;
@@ -310,12 +368,19 @@ namespace KitWorks.TexZero.Core
                     int availIdxWords = availIdxU4 * 4 - 1;
                     maxBlocks = (int)(((long)availIdxWords * 32L) / bpi);
 
-                    // Prefer stepping D=1024 -> D=512 (no-D4) or D=512 -> D=256 (with D4: 11b/blk, 2 KB dict, 2048 virtual blocks!)
+                    // Prefer stepping D=1024 -> D=512 (no-D4) or D=512 -> D=256 (with D4 at 60KB)
                     // whenever keeping the larger dict starves Level 2 (1024px) tiles on dense avatar textures!
-                    int minDesiredBlocks = nonSolidActiveCount * 16 + Math.Min(nonSolidActiveCount, 480) * 48;
-                    if (useD4Symmetry && dictCap == 512 && maxBlocks < minDesiredBlocks)
+                    int l2Floor = isExtended ? Math.Min(nonSolidActiveCount, 768) : Math.Min(nonSolidActiveCount, 480);
+                    int minDesiredBlocks = nonSolidActiveCount * 16 + l2Floor * 48;
+                    if (!isExtended && useD4Symmetry && dictCap == 512 && maxBlocks < minDesiredBlocks)
                     {
                         dictCap = 256;
+                        budgetConstrained = true;
+                        continue;
+                    }
+                    if (isExtended && dictCap >= 1024 && maxBlocks < minDesiredBlocks)
+                    {
+                        dictCap /= 2;
                         budgetConstrained = true;
                         continue;
                     }
@@ -603,16 +668,16 @@ namespace KitWorks.TexZero.Core
                         boundaryContinuityWeight);
                 }
 
-                int totalBits = totalBlocks * bitsPerIndex;
-                packedIndexWords = new uint[(totalBits + 31) / 32 + 1];
+                long totalBits = (long)totalBlocks * bitsPerIndex;
+                packedIndexWords = new uint[(int)((totalBits + 31L) / 32L) + 1];
                 for (int b = 0; b < totalBlocks; b++)
                 {
                     uint code = (uint)blockToDict[b];
                     if (useD4Symmetry)
                         code |= ((uint)blockSym[b] << dictIndexBits);
-                    int bitPos = b * bitsPerIndex;
-                    int wIdx = bitPos >> 5;
-                    int bOff = bitPos & 31;
+                    long bitPos = (long)b * bitsPerIndex;
+                    int wIdx = (int)(bitPos >> 5);
+                    int bOff = (int)(bitPos & 31L);
                     packedIndexWords[wIdx] |= (code << bOff);
                     if (bOff + bitsPerIndex > 32)
                         packedIndexWords[wIdx + 1] |= (code >> (32 - bOff));

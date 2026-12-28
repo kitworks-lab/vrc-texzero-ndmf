@@ -84,6 +84,7 @@ namespace KitWorks.TexZero.Core
         public const int TilePixels = NativeResolution / TileGrid; // 32
         public const int HardMaxUint4s = BlockBC1Encoder.HardMaxUint4s;
         public const int HardMaxConstantBytes = HardMaxUint4s * 16;
+        public const int ExtendedMaxConstantBytes = TexZeroDataTexturePacker.MaxSupportedBudgetBytes;
 
         // Precomputed D4 coordinate transform tables: D4Map[sym, ly*4 + lx] = cy*4 + cx
         // Matches HLSL: sx = (sym&1)?(3-lx):lx; sy = (sym&2)?(3-ly):ly; if (sym&4) swap(sx, sy);
@@ -125,14 +126,17 @@ namespace KitWorks.TexZero.Core
             bool[] activeTileMask = null,
             float residualSoftShrink = 0.0055f,
             float boundaryContinuityWeight = 0.45f,
-            bool adaptiveHighContrastPrecision = true)
+            bool adaptiveHighContrastPrecision = true,
+            bool allowExtendedBudget = false)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
 
             UvCropRect crop = uvCrop ?? UvCropRect.Full;
-            int budgetBytes = Math.Min(Math.Max(8192, maxConstantBytes), HardMaxConstantBytes);
+            int hardCap = allowExtendedBudget ? ExtendedMaxConstantBytes : HardMaxConstantBytes;
+            int budgetBytes = Math.Min(Math.Max(8192, maxConstantBytes), hardCap);
             int budgetUint4s = budgetBytes / 16;
+            bool isExtended = allowExtendedBudget && budgetBytes > HardMaxConstantBytes;
 
             ImageAnalysisMetrics metrics = ImageAnalyzer.Analyze(image);
             bool hasAlpha = metrics.HasVaryingAlpha;
@@ -142,8 +146,8 @@ namespace KitWorks.TexZero.Core
             // Check if near-solid across all active pixels -> tiny 4x4 RGB888 base, 0 residual tiles -> 54+ dB in ~2.2 KB!
             bool allSolid = CheckAllActiveSolid(img1024, activeTileMask, out Float4 globalMean);
 
-            int alphaW = hasAlpha ? 128 : 0;
-            int alphaH = hasAlpha ? 128 : 0;
+            int alphaW = hasAlpha ? (isExtended ? (budgetBytes >= 200000 ? 256 : 192) : 128) : 0;
+            int alphaH = alphaW;
             int alphaU4 = hasAlpha ? (((alphaW * alphaH + 7) / 8 + 3) / 4) : 0;
             if (hasAlpha && alphaU4 + 1200 > budgetUint4s)
             {
@@ -157,19 +161,21 @@ namespace KitWorks.TexZero.Core
             // Step 1: Adaptive base resolution selection
             // Phase 7/12: Prefer higher smooth Base (80px) so skin/cheeks/apron/hair mid-tones stay 100% mosaic-free in Layer 1;
             // drop to 64px on dense high-frequency textures (or 48px on wall-to-wall dense patterns like tartan plaid) to free L2 1024px tiles.
-            int baseRes = allSolid ? 4 : ClampInt(targetBaseRes, 32, 112);
-            if (!allSolid && baseRes > 48)
+            // Phase 14 Extended (128KB/256KB): Keep full 96px/128px RGB888 Base because Layer 2 already has ample block headroom!
+            int baseRes = allSolid ? 4 : ClampInt(targetBaseRes, 32, isExtended ? 160 : 112);
+            if (!allSolid && !isExtended && baseRes > 48)
             {
                 int denseTiles = CountHighFreqTiles(img1024, activeTileMask);
                 if (adaptiveHighContrastPrecision && denseTiles > 750) baseRes = Math.Min(baseRes, 48);
                 else if (denseTiles > (adaptiveHighContrastPrecision ? 460 : 580)) baseRes = Math.Min(baseRes, 64);
             }
             // Make sure baseRes leaves healthy budget for Layer 2 detail blocks
+            int minLayer2U4 = isExtended ? Math.Max(2000, budgetUint4s / 2) : 1000;
             while (!allSolid && baseRes > 48)
             {
                 int baseWords = (baseRes * baseRes * 3 + 3) / 4;
                 int baseU4 = (baseWords + 3) / 4;
-                if (baseU4 + headerU4 + alphaU4 + 1000 <= budgetUint4s)
+                if (baseU4 + headerU4 + alphaU4 + minLayer2U4 <= budgetUint4s)
                     break;
                 baseRes = Math.Max(48, baseRes - 16);
             }
@@ -257,9 +263,11 @@ namespace KitWorks.TexZero.Core
 
             // Step 3: Normalize shape & gain dictionary capacities and adaptively step down bits/block when budget-constrained
             // so dense high-frequency textures (logos, plaid, hair) maximize 1024px L2 tile coverage!
-            int shapeCap = NormalizePow2(ClampInt(maxShapeDict, 16, 256));
-            int gainCap = NormalizePow2(ClampInt(maxGainDict, 16, 256));
+            int shapeCap = NormalizePow2(ClampInt(maxShapeDict, 16, isExtended ? 512 : 256));
+            int gainCap = NormalizePow2(ClampInt(maxGainDict, 16, isExtended ? 512 : 256));
             int shapeBits, gainBits, bitsPerBlock, maxBlocks;
+            int minShapeFloor = isExtended ? 128 : 64;
+            int minGainFloor = isExtended ? 128 : 32;
 
             while (true)
             {
@@ -277,14 +285,15 @@ namespace KitWorks.TexZero.Core
                 // Check if all candidate tiles could reach L2 (or at least 360 L2 tiles); if starved, step down dict to 64/32 (15b/blk)
                 // Phase 12: Use true high-detail L2 demand (highDetailL2WantCount) so smooth/anime/face textures never
                 // falsely starve ShapeDict/GainDict when they actually fit inside 60 KB with full 128x128 codebooks!
+                int l2CapTarget = isExtended ? 512 : 360;
                 int l2Demand = adaptiveHighContrastPrecision
-                    ? Math.Min(highDetailL2WantCount, 360)
-                    : Math.Min(residualCandidateCount, 360);
+                    ? Math.Min(highDetailL2WantCount, l2CapTarget)
+                    : Math.Min(residualCandidateCount, l2CapTarget);
                 int desiredBlocks = l2Demand * 64 + Math.Max(0, residualCandidateCount - l2Demand) * 16;
                 if (maxBlocks >= desiredBlocks) break;
 
-                if (shapeCap > 64) { shapeCap = 64; continue; }
-                if (gainCap > 32) { gainCap = Math.Max(32, gainCap / 2); continue; }
+                if (shapeCap > minShapeFloor) { shapeCap = Math.Max(minShapeFloor, shapeCap / 2); continue; }
+                if (gainCap > minGainFloor) { gainCap = Math.Max(minGainFloor, gainCap / 2); continue; }
                 break;
             }
 
@@ -672,10 +681,10 @@ namespace KitWorks.TexZero.Core
                         adaptiveHighContrastPrecision);
                 }
 
-                // 6e. Pack bit stream
+                // 6e. Pack bit stream (use 64-bit bitPos arithmetic so extended 128KB/256KB budgets can never overflow)
                 bitsPerBlock = shapeBits + 3 + 1 + gainBits;
-                int totalBits = totalBlocks * bitsPerBlock;
-                packedBlockWords = new uint[(totalBits + 31) / 32 + 1];
+                long totalBits = (long)totalBlocks * bitsPerBlock;
+                packedBlockWords = new uint[(int)((totalBits + 31L) / 32L) + 1];
                 int symShift = shapeBits;
                 int signShift = shapeBits + 3;
                 int gainShift = shapeBits + 4;
@@ -686,9 +695,9 @@ namespace KitWorks.TexZero.Core
                               | ((uint)blockSym[b] << symShift)
                               | ((uint)blockSign[b] << signShift)
                               | ((uint)blockGainIdx[b] << gainShift);
-                    int bitPos = b * bitsPerBlock;
-                    int wIdx = bitPos >> 5;
-                    int bOff = bitPos & 31;
+                    long bitPos = (long)b * bitsPerBlock;
+                    int wIdx = (int)(bitPos >> 5);
+                    int bOff = (int)(bitPos & 31L);
                     packedBlockWords[wIdx] |= (code << bOff);
                     if (bOff + bitsPerBlock > 32)
                         packedBlockWords[wIdx + 1] |= (code >> (32 - bOff));

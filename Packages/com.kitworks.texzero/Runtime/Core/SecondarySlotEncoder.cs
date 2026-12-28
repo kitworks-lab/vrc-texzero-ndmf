@@ -91,7 +91,7 @@ namespace KitWorks.TexZero.Core
             int maxUint4Budget = 512)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
-            int res = ClampInt(targetResolution, 16, 128);
+            int res = ClampInt(targetResolution, 16, 256);
             while (res > 16)
             {
                 int words = (res * res + 7) / 8;
@@ -262,7 +262,7 @@ namespace KitWorks.TexZero.Core
         {
             if (normalRgba == null) throw new ArgumentNullException(nameof(normalRgba));
             int budgetU4 = Math.Max(64, maxUint4Budget);
-            int res = AlignTo4(ClampInt(targetResolution, 32, 192));
+            int res = AlignTo4(ClampInt(targetResolution, 32, 256));
 
             // Check if Direct BC5-96 fits cleanly (zero VQ loss!)
             int directBlocks = (res / 4) * (res / 4);
@@ -272,12 +272,13 @@ namespace KitWorks.TexZero.Core
             int dictCap = 0;
             if (useVq)
             {
-                // Pick largest resolution <= res that fits a strong VQ-BC5 dictionary (D >= 128..512) inside budgetU4
+                // Pick largest resolution <= res that fits a strong VQ-BC5 dictionary (D >= 128..1024) inside budgetU4
+                int[] candidates = budgetU4 > 512
+                    ? new[] { 1024, 512, 384, 256, 192, 128 }
+                    : new[] { 512, 384, 256, 192, 128 };
                 while (res >= 64)
                 {
                     int blks = (res / 4) * (res / 4);
-                    // Try D = 512 -> 384 -> 256 -> 192 -> 128
-                    int[] candidates = { 512, 384, 256, 192, 128 };
                     bool found = false;
                     for (int ci = 0; ci < candidates.Length; ci++)
                     {
