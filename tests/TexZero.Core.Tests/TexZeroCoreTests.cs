@@ -2124,5 +2124,128 @@ namespace KitWorks.TexZero.Core.Tests
 
             _output.WriteLine($"[P12 Hybrid] Grad={cGrad.BuildSummary()} | Face={cFace.BuildSummary()} | Anime={cAnime.BuildSummary()} | Plaid={cPlaid.BuildSummary()} | Hair={cHair.BuildSummary()} | Logo={cLogo.BuildSummary()}");
         }
+
+        [Fact]
+        public void Phase13_NonSquareTextures_EncodeAndClassifySafelyWithoutExceptions()
+        {
+            // Wide 2:1 (512x256) and tall 1:2 (256x512) non-square images
+            var wide = new RgbaImage(512, 256);
+            var tall = new RgbaImage(256, 512);
+            for (int y = 0; y < 256; y++)
+                for (int x = 0; x < 512; x++)
+                    wide.SetPixel(x, y, new Float4(x / 511f, y / 255f, ((x / 16 + y / 16) & 1) == 0 ? 0.8f : 0.2f, 1f));
+            for (int y = 0; y < 512; y++)
+                for (int x = 0; x < 256; x++)
+                    tall.SetPixel(x, y, new Float4(0.9f - 0.3f * (y / 511f), 0.78f - 0.15f * (x / 255f), 0.72f, 1f));
+
+            HybridClassificationResult cw = HybridMaterialClassifier.ClassifyZeroTex(wide);
+            HybridClassificationResult ct = HybridMaterialClassifier.ClassifyZeroTex(tall);
+            Assert.NotNull(cw);
+            Assert.NotNull(ct);
+
+            YCoCgResidualResult resW = YCoCgResidualEncoder.Encode(wide, targetBaseRes: 64, maxShapeDict: 64, maxGainDict: 32, maxConstantBytes: 61440);
+            AdaptiveVqBc1Result avqT = AdaptiveVqBc1Encoder.Encode(tall, maxDictSize: 256, maxConstantBytes: 61440);
+            BlockBC1Result bc1W = BlockBC1Encoder.Encode(wide, targetResolution: 128);
+            Assert.True(resW.TotalConstantBytes <= 61440);
+            Assert.True(avqT.TotalConstantBytes <= 61440);
+            Assert.True(bc1W.TotalConstantBytes <= 61440);
+
+            RgbaImage decW = YCoCgResidualEncoder.Decode(resW, 256, 128, bilinear: true);
+            RgbaImage decT = AdaptiveVqBc1Encoder.Decode(avqT, 128, 256, bilinear: true);
+            Assert.True(ImageMetrics.Compute(wide.ResizeBilinear(256, 128), decW).PsnrRgbDb > 22.0);
+            Assert.True(ImageMetrics.Compute(tall.ResizeBilinear(128, 256), decT).PsnrRgbDb > 28.0);
+        }
+
+        [Fact]
+        public void Phase13_OutOfRangeUvs_SafelySkipRepackAndCrop_WithoutThrowing()
+        {
+            RgbaImage img = ProceduralTextureFactory.CreateAnimeCostumePattern(128);
+            var tilingUvs = new[]
+            {
+                new Float2(-0.5f, 0.0f), new Float2(1.5f, 0.0f),
+                new Float2(1.5f, 2.0f), new Float2(-0.5f, 2.0f)
+            };
+            var sm = new UvSubmeshInput
+            {
+                MeshIndex = 0,
+                SubmeshIndex = 0,
+                Uv0 = tilingUvs,
+                Triangles = new[] { 0, 1, 2, 0, 2, 3 }
+            };
+
+            UvCropRect crop = UvCropRect.ComputeFromUvs(tilingUvs, targetResolution: 512);
+            Assert.False(crop.IsCropped, "Tiled/out-of-range UVs must NEVER be cropped.");
+
+            UvRepackLayout layout = UvImportanceRepacker.ComputeLayout(new[] { sm }, img, targetResolution: 512, padding: 6);
+            Assert.True(layout.WasSkipped, "Tiled/out-of-range UVs must safely skip UV repacking.");
+            Assert.Contains("outside [0,1]", layout.SkipReason);
+        }
+
+        [Fact]
+        public void Phase13_FxAnimatorGuardPolicy_CoversTextureSwap_AlphaMaskScaleOffset_EmissionStrength_AndUvAnim()
+        {
+            // 1. PPtrCurve _MainTex texture swap forces KeepTexture and disables UV crop/repack
+            var texSwap = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(texSwap, "ClipTexSwap", "material._MainTex", isObjectReferenceCurve: true);
+            Assert.True(texSwap.HasMainTexTextureSwap);
+            Assert.True(texSwap.IsTextureSwapped("_MainTex"));
+            Assert.Equal(TexZeroMode.KeepTexture,
+                TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.YCoCgResidual1024, texSwap, true, out bool disCrop1, out _));
+            Assert.True(disCrop1);
+
+            // 2. _MainTex_ST animation disables UV crop/repack and forbids VertexColorBake, while allowing YCoCgResidual1024
+            var uvAnim = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(uvAnim, "ClipUv", "material._MainTex_ST.z", isObjectReferenceCurve: false);
+            Assert.True(uvAnim.HasMainTexUvAnimation);
+            Assert.Equal(TexZeroMode.YCoCgResidual1024,
+                TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.YCoCgResidual1024, uvAnim, true, out bool disCrop2, out _));
+            Assert.True(disCrop2);
+            Assert.Equal(TexZeroMode.KeepTexture,
+                TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.VertexColorBake, uvAnim, true, out _, out _));
+
+            // 3. _AlphaMaskScaleOffset blocks stripping/folding _AlphaMask and triggers IsUvAnimatedForSlot
+            var alphaAnim = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(alphaAnim, "ClipAlpha", "material._AlphaMaskScaleOffset.z", isObjectReferenceCurve: false);
+            Assert.True(alphaAnim.IsUvAnimatedForSlot("_AlphaMask"));
+            Assert.False(TexZeroGuardPolicy.CanStripOrFoldAlphaMask(alphaAnim, respectGuards: true));
+
+            // 4. _EmissionStrength / _EmissionBlend blocks stripping/folding _EmissionMap
+            var emiAnim = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(emiAnim, "ClipEmi", "material._EmissionStrength", isObjectReferenceCurve: false);
+            Assert.False(TexZeroGuardPolicy.CanStripOrFoldEmission(emiAnim, true, "_EmissionMap", "_UseEmission", "_EmissionColor"));
+
+            // 5. _Color, _Cutoff, _OutlineColor, _OutlineWidth stay safe for ZeroTex modes (not constant-folded)
+            var propAnim = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(propAnim, "ClipProps", "material._Color.a", isObjectReferenceCurve: false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(propAnim, "ClipProps", "material._Cutoff", isObjectReferenceCurve: false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(propAnim, "ClipProps", "material._OutlineWidth", isObjectReferenceCurve: false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(propAnim, "ClipProps", "material._OutlineColor.r", isObjectReferenceCurve: false);
+            Assert.True(propAnim.IsPropertyAnimated("_Color"));
+            Assert.True(propAnim.IsPropertyAnimated("_Cutoff"));
+            Assert.True(propAnim.IsPropertyAnimated("_OutlineWidth"));
+            Assert.True(propAnim.IsPropertyAnimated("_OutlineColor"));
+            Assert.Equal(TexZeroMode.YCoCgResidual1024,
+                TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.YCoCgResidual1024, propAnim, true, out bool disCrop3, out _));
+            Assert.False(disCrop3);
+        }
+
+        [Fact]
+        public void Phase13_MobileBuildPolicy_ResolvesCorrectActionAcrossDesktopAndroidAndIos()
+        {
+            Assert.Equal(TexZeroMobileExecutionAction.RunNormalPcPipeline,
+                TexZeroGuardPolicy.ResolveMobileExecutionAction(TexZeroTargetPlatformKind.DesktopPC, TexZeroMobileBuildPolicy.SkipOnMobile));
+            Assert.Equal(TexZeroMobileExecutionAction.RunNormalPcPipeline,
+                TexZeroGuardPolicy.ResolveMobileExecutionAction(TexZeroTargetPlatformKind.DesktopPC, TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile));
+
+            Assert.Equal(TexZeroMobileExecutionAction.SkipConversion,
+                TexZeroGuardPolicy.ResolveMobileExecutionAction(TexZeroTargetPlatformKind.MobileAndroidQuest, TexZeroMobileBuildPolicy.SkipOnMobile));
+            Assert.Equal(TexZeroMobileExecutionAction.DownscaleTexturesOnly,
+                TexZeroGuardPolicy.ResolveMobileExecutionAction(TexZeroTargetPlatformKind.MobileAndroidQuest, TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile));
+
+            Assert.Equal(TexZeroMobileExecutionAction.SkipConversion,
+                TexZeroGuardPolicy.ResolveMobileExecutionAction(TexZeroTargetPlatformKind.MobileIos, TexZeroMobileBuildPolicy.SkipOnMobile));
+            Assert.Equal(TexZeroMobileExecutionAction.DownscaleTexturesOnly,
+                TexZeroGuardPolicy.ResolveMobileExecutionAction(TexZeroTargetPlatformKind.MobileIos, TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile));
+        }
     }
 }

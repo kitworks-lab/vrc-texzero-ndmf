@@ -13,8 +13,90 @@ using UnityEditor.Animations;
 using UnityEngine;
 using UnityEngine.TestTools;
 
+[assembly: ExportsPlugin(typeof(KitWorks.TexZero.Tests.Phase13MockMaPlugin))]
+[assembly: ExportsPlugin(typeof(KitWorks.TexZero.Tests.Phase13MockAaoPlugin))]
+
 namespace KitWorks.TexZero.Tests
 {
+    internal static class Phase13CoexistenceProbe
+    {
+        public static bool Active;
+        public static readonly List<string> ExecutionOrder = new List<string>();
+        public static GameObject OutfitPrefabToMerge;
+        public static AnimationClip FxClipToMerge;
+        public static int AaoPreservedTzPropertyCount;
+        public static int AaoDetectedBlendShapeCount;
+    }
+
+    internal sealed class Phase13MockMaPlugin : Plugin<Phase13MockMaPlugin>
+    {
+        public override string QualifiedName => "com.kitworks.texzero.tests.mock-ma";
+        public override string DisplayName => "Phase 13 Mock MA";
+
+        protected override void Configure()
+        {
+            InPhase(BuildPhase.Transforming)
+                .Run("Mock MA MergeOutfit & MergeAnimator", ctx =>
+                {
+                    if (!Phase13CoexistenceProbe.Active) return;
+                    Phase13CoexistenceProbe.ExecutionOrder.Add("MA_Transforming");
+
+                    if (Phase13CoexistenceProbe.OutfitPrefabToMerge != null)
+                    {
+                        GameObject merged = UnityEngine.Object.Instantiate(Phase13CoexistenceProbe.OutfitPrefabToMerge, ctx.AvatarRootTransform, false);
+                        merged.name = "MA_MergedOutfit";
+                    }
+                    if (Phase13CoexistenceProbe.FxClipToMerge != null)
+                    {
+                        var anim = ctx.AvatarRootObject.GetComponent<Animator>();
+                        if (anim != null && anim.runtimeAnimatorController is AnimatorController ac && ac.layers.Length > 0)
+                        {
+                            AnimatorState s = ac.layers[0].stateMachine.AddState("MA_MergedFX");
+                            s.motion = Phase13CoexistenceProbe.FxClipToMerge;
+                        }
+                    }
+                });
+        }
+    }
+
+    internal sealed class Phase13MockAaoPlugin : Plugin<Phase13MockAaoPlugin>
+    {
+        public override string QualifiedName => "com.kitworks.texzero.tests.mock-aao";
+        public override string DisplayName => "Phase 13 Mock AAO";
+
+        protected override void Configure()
+        {
+            InPhase(BuildPhase.Optimizing)
+                .AfterPlugin("com.kitworks.texzero")
+                .Run("Mock AAO RemoveUnusedProps & InspectBlendShapes", ctx =>
+                {
+                    if (!Phase13CoexistenceProbe.Active) return;
+                    Phase13CoexistenceProbe.ExecutionOrder.Add("AAO_Optimizing");
+
+                    int tzProps = 0;
+                    int bsTotal = 0;
+                    foreach (Renderer r in ctx.AvatarRootObject.GetComponentsInChildren<Renderer>(true))
+                    {
+                        if (r is SkinnedMeshRenderer smr && smr.sharedMesh != null)
+                            bsTotal += smr.sharedMesh.blendShapeCount;
+                        foreach (Material m in r.sharedMaterials)
+                        {
+                            if (m == null || m.shader == null) continue;
+                            int pCount = m.shader.GetPropertyCount();
+                            for (int i = 0; i < pCount; i++)
+                            {
+                                string pName = m.shader.GetPropertyName(i);
+                                if (pName.StartsWith("_TZ_", StringComparison.Ordinal))
+                                    tzProps++;
+                            }
+                        }
+                    }
+                    Phase13CoexistenceProbe.AaoPreservedTzPropertyCount = tzProps;
+                    Phase13CoexistenceProbe.AaoDetectedBlendShapeCount = bsTotal;
+                });
+        }
+    }
+
     public sealed class TexZeroNdmfIntegrationTests
     {
         private readonly List<UnityEngine.Object> _createdObjects = new List<UnityEngine.Object>();
@@ -2795,6 +2877,665 @@ namespace KitWorks.TexZero.Tests
             var mr = go.AddComponent<MeshRenderer>();
             mr.sharedMaterial = mat;
             return mr;
+        }
+
+        [Test]
+        public void Phase13_InactiveOptionAndSharedMainTex_PreBakeAndNdmfMatch100PercentWithZeroFallbacks()
+        {
+            // Reproduces the exact Phase 12 Manuka_option bug:
+            //   - Main face material (active) + Auxiliary option material (on an INACTIVE GameObject)
+            //   - Both share the EXACT SAME non-readable 512x512 Texture2D (_MainTex)
+            //   - AutoHybridZeroTex + UV0 Repack ON
+            // Previously, TexZeroTextureReader's session cache returned CPU ResizeBilinear(256) after a 512/2048px read,
+            // causing Manuka_option's CompositeBakeHash to diverge between PreBake and NDMF Execute!
+            Shader lilTransOutline = Shader.Find("Hidden/lilToonTransparentOutline");
+            Shader lilTrans = Shader.Find("Hidden/lilToonTransparent");
+            Assert.IsNotNull(lilTransOutline);
+            Assert.IsNotNull(lilTrans);
+
+            // Create a genuine NON-READABLE 512x512 texture so Graphics.Blit path is exercised!
+            Texture2D sharedFaceTex = TexZeroTextureReader.ToUnityTexture(ProceduralTextureFactory.CreateSmoothGradient(512), "P13SharedFaceTex");
+            sharedFaceTex.Apply(false, makeNoLongerReadable: true);
+            _createdObjects.Add(sharedFaceTex);
+            Assert.IsFalse(sharedFaceTex.isReadable, "Test requires a Read/Write Disabled Texture2D to exercise GPU Blit session cache.");
+
+            Material matFace = CreateLilMaterial(lilTransOutline, "P13_face", sharedFaceTex);
+            Material matOption = CreateLilMaterial(lilTrans, "P13_option", sharedFaceTex);
+
+            Mesh faceMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P13FaceMesh");
+            Mesh optMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P13OptionMesh");
+
+            var avatar = new GameObject("P13SharedTexInactiveAvatar");
+            _createdObjects.Add(avatar);
+
+            var faceGo = new GameObject("Body_Face");
+            faceGo.transform.SetParent(avatar.transform, false);
+            var smrFace = faceGo.AddComponent<SkinnedMeshRenderer>();
+            smrFace.sharedMesh = faceMesh;
+            smrFace.sharedMaterial = matFace;
+
+            // Inactive option GameObject (toggled on at runtime by FX Animator!)
+            var optGo = new GameObject("Option_Accessory");
+            optGo.transform.SetParent(avatar.transform, false);
+            optGo.SetActive(false);
+            var smrOpt = optGo.AddComponent<SkinnedMeshRenderer>();
+            smrOpt.sharedMesh = optMesh;
+            smrOpt.sharedMaterial = matOption;
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.AutoHybridZeroTex;
+            opt.EnableImportanceUvRepack = true;
+            opt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+            opt.PreBakeOutputFolder = TempAssetDir + "/P13SharedFaceCache";
+
+            int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(2, baked, "Both active Face and inactive Option materials must be pre-baked.");
+
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
+            Assert.AreEqual(0, TexZeroPlugin.LastBuildReport.FallbackMaterials,
+                "Inactive auxiliary material sharing _MainTex MUST NOT trigger Missing pre-bake fallback!");
+            Assert.AreEqual(2, TexZeroPlugin.LastBuildReport.ConvertedMaterials);
+            Assert.AreEqual(0L, TexZeroPlugin.LastBuildReport.UniqueAvatarFinalBytes);
+
+            Assert.IsTrue(smrFace.sharedMaterial.shader.name.StartsWith("Hidden/TexZero/Baked_"));
+            Assert.IsTrue(smrOpt.sharedMaterial.shader.name.StartsWith("Hidden/TexZero/Baked_"),
+                "Inactive Option GO must receive its pre-baked shader, not fallback Parametric2DGS!");
+            Assert.IsNull(smrOpt.sharedMaterial.GetTexture("_MainTex"));
+            Assert.AreEqual(1, smrOpt.sharedMesh.blendShapeCount);
+        }
+
+        [Test]
+        public void Phase13_SharedMeshDifferentMaterials_AndSharedMaterialMultipleMeshes_PreserveUvsSafely()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            Texture2D texA = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(256), "P13TexA");
+            Texture2D texB = CreateTexture(ProceduralTextureFactory.CreatePlaidPattern(256), "P13TexB");
+            Texture2D texShared = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(256), "P13TexShared");
+
+            Material matA = CreateLilMaterial(lilOpaque, "P13MatA", texA);
+            Material matB = CreateLilMaterial(lilOpaque, "P13MatB", texB);
+            Material matShared = CreateLilMaterial(lilOpaque, "P13MatShared", texShared);
+
+            // Case 1: TWO distinct Renderers share the EXACT SAME Mesh asset with DIFFERENT materials (MatA vs MatB)
+            Mesh sharedMeshAsset = CreateMultiIslandSkinnedMeshWithBlendShape("P13SharedMeshAsset");
+            Vector2[] origSharedMeshUvs = (Vector2[])sharedMeshAsset.uv.Clone();
+
+            // Case 2: ONE Material (MatShared) is shared across TWO different Meshes (Mesh1 & Mesh2)
+            Mesh mesh1 = CreateMultiIslandSkinnedMeshWithBlendShape("P13MatSharedMesh1");
+            Mesh mesh2 = CreateMultiIslandSkinnedMeshWithBlendShape("P13MatSharedMesh2");
+
+            var avatar = new GameObject("P13SharedMeshMatAvatar");
+            _createdObjects.Add(avatar);
+
+            var goA = new GameObject("RendA");
+            goA.transform.SetParent(avatar.transform, false);
+            var smrA = goA.AddComponent<SkinnedMeshRenderer>();
+            smrA.sharedMesh = sharedMeshAsset;
+            smrA.sharedMaterial = matA;
+
+            var goB = new GameObject("RendB");
+            goB.transform.SetParent(avatar.transform, false);
+            var smrB = goB.AddComponent<SkinnedMeshRenderer>();
+            smrB.sharedMesh = sharedMeshAsset;
+            smrB.sharedMaterial = matB;
+
+            var goS1 = new GameObject("RendShared1");
+            goS1.transform.SetParent(avatar.transform, false);
+            var smrS1 = goS1.AddComponent<SkinnedMeshRenderer>();
+            smrS1.sharedMesh = mesh1;
+            smrS1.sharedMaterial = matShared;
+
+            var goS2 = new GameObject("RendShared2");
+            goS2.transform.SetParent(avatar.transform, false);
+            var smrS2 = goS2.AddComponent<SkinnedMeshRenderer>();
+            smrS2.sharedMesh = mesh2;
+            smrS2.sharedMaterial = matShared;
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.BlockBC1Shader;
+            opt.EnableImportanceUvRepack = true;
+            opt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+            opt.PreBakeOutputFolder = TempAssetDir + "/P13SharedMeshCache";
+
+            int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(3, baked);
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            Assert.AreEqual(0, TexZeroPlugin.LastBuildReport.FallbackMaterials);
+            // Case 1: RendA and RendB MUST get SEPARATE cloned meshes so MatB never clobbers MatA's UV0!
+            Assert.AreNotSame(sharedMeshAsset, smrA.sharedMesh);
+            Assert.AreNotSame(sharedMeshAsset, smrB.sharedMesh);
+            Assert.AreNotSame(smrA.sharedMesh, smrB.sharedMesh,
+                "Two Renderers sharing one Mesh asset with DIFFERENT materials must receive isolated cloned meshes!");
+            // Source mesh UV0 must remain untouched
+            for (int i = 0; i < origSharedMeshUvs.Length; i++)
+                Assert.Less(Vector2.Distance(origSharedMeshUvs[i], sharedMeshAsset.uv[i]), 1e-6f);
+
+            // Case 2: Both Mesh1 and Mesh2 referencing MatShared must be remapped cleanly and share the same converted material
+            Assert.AreSame(smrS1.sharedMaterial, smrS2.sharedMaterial);
+            Assert.AreNotSame(mesh1, smrS1.sharedMesh);
+            Assert.AreNotSame(mesh2, smrS2.sharedMesh);
+            Assert.AreEqual(1, smrS1.sharedMesh.blendShapeCount);
+            Assert.AreEqual(1, smrS2.sharedMesh.blendShapeCount);
+        }
+
+        [Test]
+        public void Phase13_NonSquare_OutOfRangeUv_NonIdentitySt_ReadWriteDisabled_AndNonLilToon_AreAllHandledSafely()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Shader stdShader = Shader.Find("Standard");
+            Shader unlitShader = Shader.Find("Unlit/Texture");
+            Assert.IsNotNull(lilOpaque);
+            Assert.IsNotNull(stdShader);
+
+            // 1. Non-square 512x256 texture with Read/Write Disabled
+            var nonSqImg = new RgbaImage(512, 256);
+            for (int y = 0; y < 256; y++)
+                for (int x = 0; x < 512; x++)
+                    nonSqImg.SetPixel(x, y, new Float4(x / 511f, y / 255f, 0.4f, 1f));
+            Texture2D texNonSq = TexZeroTextureReader.ToUnityTexture(nonSqImg, "P13NonSquare512x256");
+            texNonSq.Apply(false, makeNoLongerReadable: true);
+            _createdObjects.Add(texNonSq);
+
+            // 2. Out-of-range UV mesh ([-0.5..2.0])
+            Mesh tilingMesh = CreateUnityQuadMesh(2, "P13TilingMesh");
+            Vector2[] tiledUvs = tilingMesh.uv;
+            for (int i = 0; i < tiledUvs.Length; i++)
+                tiledUvs[i] = new Vector2(tiledUvs[i].x * 2.5f - 0.5f, tiledUvs[i].y * 2.0f - 0.25f);
+            tilingMesh.uv = tiledUvs;
+
+            // 3. Non-identity _MainTex_ST material
+            Texture2D texSt = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(128), "P13NonIdentityStTex");
+            Material matNonSq = CreateLilMaterial(lilOpaque, "P13MatNonSquare", texNonSq);
+            Material matTiledUv = CreateLilMaterial(lilOpaque, "P13MatTiledUv", texSt);
+            Material matNonIdentitySt = CreateLilMaterial(lilOpaque, "P13MatNonIdentitySt", texSt);
+            matNonIdentitySt.SetTextureScale("_MainTex", new Vector2(2f, 3f));
+            matNonIdentitySt.SetTextureOffset("_MainTex", new Vector2(0.25f, 0.5f));
+
+            // 4. Non-lilToon materials (Standard + Unlit/Texture)
+            var matStd = new Material(stdShader) { name = "P13MatStandard" };
+            matStd.SetTexture("_MainTex", texSt);
+            _createdObjects.Add(matStd);
+            Material matUnlit = null;
+            if (unlitShader != null)
+            {
+                matUnlit = new Material(unlitShader) { name = "P13MatUnlit" };
+                matUnlit.SetTexture("_MainTex", texSt);
+                _createdObjects.Add(matUnlit);
+            }
+
+            Mesh quad = CreateUnityQuadMesh(4, "P13SafeQuad");
+            var avatar = new GameObject("P13EdgeCasesAvatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer rNonSq = AddQuadChild(avatar, "PartNonSq", quad, matNonSq);
+            MeshRenderer rTiled = AddQuadChild(avatar, "PartTiled", tilingMesh, matTiledUv);
+            MeshRenderer rSt = AddQuadChild(avatar, "PartNonIdSt", quad, matNonIdentitySt);
+            MeshRenderer rStd = AddQuadChild(avatar, "PartStd", quad, matStd);
+            MeshRenderer rUnlit = matUnlit != null ? AddQuadChild(avatar, "PartUnlit", quad, matUnlit) : null;
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.BlockBC1Shader;
+            opt.EnableImportanceUvRepack = true;
+            opt.EnableActiveUvCrop = true;
+            opt.PreBakeOutputFolder = TempAssetDir + "/P13EdgeCache";
+            // Explicitly request VertexColorBake on non-identity ST -> must safely avoid VertexColorBake!
+            opt.MaterialRules.Add(new TexZeroMaterialRule { TargetMaterial = matNonIdentitySt, MainTexMode = TexZeroMode.VertexColorBake });
+
+            int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(2, baked, "NonSquare and TiledUv lilToon materials should pre-bake cleanly.");
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
+            Assert.AreEqual(0, TexZeroPlugin.LastBuildReport.FallbackMaterials);
+            Assert.GreaterOrEqual(TexZeroPlugin.LastBuildReport.SkippedNonLilToonMaterials.Count, matUnlit != null ? 2 : 1,
+                "Non-lilToon materials must be explicitly tracked as skipped in build report!");
+
+            // Non-lilToon shaders 100% untouched (NDMF clones non-persistent materials, so assert shader/name/texture intact & no _TexZero suffix)
+            Assert.AreEqual("P13MatStandard", rStd.sharedMaterial.name);
+            Assert.AreEqual("Standard", rStd.sharedMaterial.shader.name);
+            Assert.IsNotNull(rStd.sharedMaterial.GetTexture("_MainTex"));
+            Assert.AreEqual("P13NonIdentityStTex", rStd.sharedMaterial.GetTexture("_MainTex").name);
+            if (rUnlit != null)
+            {
+                Assert.AreEqual("P13MatUnlit", rUnlit.sharedMaterial.name);
+                Assert.AreEqual("Unlit/Texture", rUnlit.sharedMaterial.shader.name);
+            }
+
+            // Non-square Read/Write Disabled texture converted cleanly with 0 texture bytes left
+            Assert.IsNull(rNonSq.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsTrue(rNonSq.sharedMaterial.shader.name.StartsWith("Hidden/TexZero/Baked_"));
+
+            // Tiled UV converted cleanly with UV Repack & ActiveUV Crop safely skipped (mesh untouched!)
+            Assert.IsNull(rTiled.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsFalse(rTiled.GetComponent<MeshFilter>().sharedMesh.name.Contains("_TexZeroUV"), "Tiled UV mesh must not be UV-repacked.");
+
+            // Non-identity ST safely avoided VertexColorBake
+            Assert.AreEqual("lilToon", rSt.sharedMaterial.shader.name);
+            Assert.AreEqual(new Vector2(2f, 3f), rSt.sharedMaterial.GetTextureScale("_MainTex"));
+        }
+
+        [Test]
+        public void Phase13_FxAnimatorGuard_RecursiveSubStateMachine_NestedBlendTree_MaterialSwap_UvRepackDisable_AndAnimatedProps()
+        {
+            Shader lilCutoutOutline = Shader.Find("Hidden/lilToonCutoutOutline");
+            Assert.IsNotNull(lilCutoutOutline);
+
+            Texture2D texMain = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(256), "P13FxMain");
+            Texture2D texMask = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(64), "P13FxMask");
+            Texture2D texEmi = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(64), "P13FxEmi");
+
+            Material matSwap = CreateLilMaterial(lilCutoutOutline, "P13FxSwap", texMain);
+            Material matSwapAlt = CreateLilMaterial(lilCutoutOutline, "P13FxSwapAlt", texEmi);
+            Material matUvRepackGuarded = CreateLilMaterial(lilCutoutOutline, "P13FxUvScroll", texMain);
+            Material matPropsLive = CreateLilMaterial(lilCutoutOutline, "P13FxPropsLive", texMain);
+            matPropsLive.SetColor("_Color", new Color(0.9f, 0.8f, 0.7f, 1f));
+            matPropsLive.SetFloat("_Cutoff", 0.45f);
+            matPropsLive.SetFloat("_OutlineWidth", 0.25f);
+            matPropsLive.SetColor("_OutlineColor", new Color(0.2f, 0.1f, 0.3f, 1f));
+            matPropsLive.SetFloat("_UseEmission", 1f);
+            matPropsLive.SetTexture("_EmissionMap", texEmi);
+            matPropsLive.SetFloat("_AlphaMaskMode", 1f);
+            matPropsLive.SetTexture("_AlphaMask", texMask);
+
+            Mesh multiMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P13FxMultiMesh");
+            var avatar = new GameObject("P13FxGuardAvatar");
+            _createdObjects.Add(avatar);
+
+            var swapGo = new GameObject("FxSwapObj");
+            swapGo.transform.SetParent(avatar.transform, false);
+            swapGo.SetActive(false); // Inactive GO with material swap!
+            var smrSwap = swapGo.AddComponent<SkinnedMeshRenderer>();
+            smrSwap.sharedMesh = multiMesh;
+            smrSwap.sharedMaterial = matSwap;
+
+            var uvGo = new GameObject("FxUvObj");
+            uvGo.transform.SetParent(avatar.transform, false);
+            var smrUv = uvGo.AddComponent<SkinnedMeshRenderer>();
+            smrUv.sharedMesh = multiMesh;
+            smrUv.sharedMaterial = matUvRepackGuarded;
+
+            var propsGo = new GameObject("FxPropsObj");
+            propsGo.transform.SetParent(avatar.transform, false);
+            var smrProps = propsGo.AddComponent<SkinnedMeshRenderer>();
+            smrProps.sharedMesh = multiMesh;
+            smrProps.sharedMaterial = matPropsLive;
+
+            // Clip 1 (deep inside SubStateMachine -> 2D BlendTree -> Direct BlendTree): PPtr Material swap on inactive GO!
+            var clipSwap = new AnimationClip { name = "FX_DeepBlendTree_MatSwap" };
+            _createdObjects.Add(clipSwap);
+            var swapBind = EditorCurveBinding.PPtrCurve("FxSwapObj", typeof(SkinnedMeshRenderer), "m_Materials.Array.data[0]");
+            AnimationUtility.SetObjectReferenceCurve(clipSwap, swapBind, new[]
+            {
+                new ObjectReferenceKeyframe { time = 0f, value = matSwap },
+                new ObjectReferenceKeyframe { time = 1f, value = matSwapAlt }
+            });
+
+            // Clip 2 (inside nested BlendTree): _MainTex_ST UV animation -> MUST disable UV0 Repack!
+            var clipUv = new AnimationClip { name = "FX_NestedBlendTree_MainTexST" };
+            _createdObjects.Add(clipUv);
+            clipUv.SetCurve("FxUvObj", typeof(SkinnedMeshRenderer), "material._MainTex_ST.z", AnimationCurve.Linear(0f, 0f, 1f, 0.5f));
+
+            // Clip 3 (inside SubStateMachine): animated _Color, _EmissionStrength, _Cutoff, _OutlineColor, _OutlineWidth, _AlphaMaskScaleOffset
+            var clipProps = new AnimationClip { name = "FX_SubSM_AnimatedProps" };
+            _createdObjects.Add(clipProps);
+            clipProps.SetCurve("FxPropsObj", typeof(SkinnedMeshRenderer), "material._Color.r", AnimationCurve.Linear(0f, 0.2f, 1f, 1f));
+            clipProps.SetCurve("FxPropsObj", typeof(SkinnedMeshRenderer), "material._EmissionStrength", AnimationCurve.Linear(0f, 0f, 1f, 2f));
+            clipProps.SetCurve("FxPropsObj", typeof(SkinnedMeshRenderer), "material._Cutoff", AnimationCurve.Linear(0f, 0.1f, 1f, 0.9f));
+            clipProps.SetCurve("FxPropsObj", typeof(SkinnedMeshRenderer), "material._OutlineWidth", AnimationCurve.Linear(0f, 0.05f, 1f, 0.4f));
+            clipProps.SetCurve("FxPropsObj", typeof(SkinnedMeshRenderer), "material._OutlineColor.b", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            clipProps.SetCurve("FxPropsObj", typeof(SkinnedMeshRenderer), "material._AlphaMaskScaleOffset.z", AnimationCurve.Linear(0f, 0f, 1f, 0.5f));
+
+            // Build nested Controller: Layer 0 -> SubStateMachine -> Nested BlendTree (2D + Direct)
+            var controller = new AnimatorController { name = "FX_DeepNestedController" };
+            _createdObjects.Add(controller);
+            controller.AddParameter("Blend", AnimatorControllerParameterType.Float);
+            controller.AddParameter("BlendX", AnimatorControllerParameterType.Float);
+            controller.AddParameter("BlendY", AnimatorControllerParameterType.Float);
+            controller.AddParameter("DirectW", AnimatorControllerParameterType.Float);
+            controller.AddLayer("FX_Layer");
+
+            AnimatorStateMachine subSm = controller.layers[0].stateMachine.AddStateMachine("SubSM_Expressions");
+            var innerDirectBt = new BlendTree { name = "InnerDirectBT", blendType = BlendTreeType.Direct, blendParameter = "Blend" };
+            _createdObjects.Add(innerDirectBt);
+            innerDirectBt.AddChild(clipSwap);
+            innerDirectBt.AddChild(clipUv);
+            ChildMotion[] directChildren = innerDirectBt.children;
+            for (int ci = 0; ci < directChildren.Length; ci++)
+                directChildren[ci].directBlendParameter = "DirectW";
+            innerDirectBt.children = directChildren;
+
+            var outer2dBt = new BlendTree { name = "Outer2DBT", blendType = BlendTreeType.SimpleDirectional2D, blendParameter = "BlendX", blendParameterY = "BlendY" };
+            _createdObjects.Add(outer2dBt);
+            outer2dBt.AddChild(innerDirectBt, Vector2.zero);
+
+            AnimatorState btState = subSm.AddState("BlendTreeState");
+            btState.motion = outer2dBt;
+            AnimatorState propState = subSm.AddState("PropsState");
+            propState.motion = clipProps;
+
+            var anim = avatar.AddComponent<Animator>();
+            anim.runtimeAnimatorController = controller;
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.OptimizationProfile = TexZeroOptimizationProfile.Custom;
+            opt.DefaultMainTexMode = TexZeroMode.BlockBC1Shader;
+            opt.DefaultEmissionPolicy = TexZeroEmissionPolicy.Strip;
+            opt.DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.ReduceToScalar;
+            opt.EnableImportanceUvRepack = true;
+            opt.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+            opt.RespectAnimatorGuards = true;
+            opt.PreBakeOutputFolder = TempAssetDir + "/P13FxGuardCache";
+
+            int baked = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt);
+            Assert.AreEqual(2, baked, "Swap material must be skipped; UV-animated and Props-animated materials should pre-bake.");
+
+            AvatarProcessor.ProcessAvatar(avatar);
+
+            Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
+            Assert.AreEqual(0, TexZeroPlugin.LastBuildReport.FallbackMaterials);
+            Assert.GreaterOrEqual(TexZeroPlugin.LastBuildReport.ScannedAnimationClips, 3,
+                "All 3 clips inside SubStateMachine + nested 2D/Direct BlendTree must be discovered!");
+
+            // 1. Inactive GO Material swap -> 100% protected (original lilToon shader & texture kept)
+            Assert.AreEqual("Hidden/lilToonCutoutOutline", smrSwap.sharedMaterial.shader.name);
+            Assert.IsFalse(smrSwap.sharedMaterial.name.EndsWith("_TexZero"));
+            Assert.IsNotNull(smrSwap.sharedMaterial.GetTexture("_MainTex"));
+            Assert.AreEqual("P13FxMain", smrSwap.sharedMaterial.GetTexture("_MainTex").name);
+
+            // 2. _MainTex_ST in nested BlendTree -> UV0 Repack MUST be disabled (mesh not UV-repacked!) while shader still bakes
+            Assert.IsTrue(smrUv.sharedMaterial.shader.name.StartsWith("Hidden/TexZero/Baked_"));
+            Assert.IsFalse(smrUv.sharedMesh.name.Contains("_TexZeroUV"),
+                "_MainTex_ST animation inside nested BlendTree MUST disable UV0 Repack so mesh UVs are never modified!");
+
+            // 3. Animated _Color / _EmissionStrength / _Cutoff / _OutlineWidth / _OutlineColor / _AlphaMaskScaleOffset
+            Material outProps = smrProps.sharedMaterial;
+            Assert.IsTrue(outProps.shader.name.StartsWith("Hidden/TexZero/Baked_"));
+            Assert.AreEqual(0.9f, outProps.GetColor("_Color").r, 1e-4f);
+            Assert.AreEqual(0.45f, outProps.GetFloat("_Cutoff"), 1e-4f);
+            Assert.AreEqual(0.25f, outProps.GetFloat("_OutlineWidth"), 1e-4f);
+            Assert.AreEqual(0.3f, outProps.GetColor("_OutlineColor").b, 1e-4f);
+            // Animated _EmissionStrength prevented Strip -> _EmissionMap stays intact!
+            Assert.IsNotNull(outProps.GetTexture("_EmissionMap"), "Animated _EmissionStrength must prevent stripping _EmissionMap!");
+            Assert.AreEqual("P13FxEmi", outProps.GetTexture("_EmissionMap").name);
+            // Animated _AlphaMaskScaleOffset prevented ReduceToScalar -> _AlphaMask stays intact!
+            Assert.IsNotNull(outProps.GetTexture("_AlphaMask"), "Animated _AlphaMaskScaleOffset must prevent folding/stripping _AlphaMask!");
+            Assert.AreEqual("P13FxMask", outProps.GetTexture("_AlphaMask").name);
+            // Because _EmissionMap & _AlphaMask remained active textures, UV0 overwrite was also safely avoided!
+            Assert.IsFalse(smrProps.sharedMesh.name.Contains("_TexZeroUV0"));
+        }
+
+        [Test]
+        public void Phase13_MaAndAaoCoexistence_ExecutesInCorrectNdmfOrder_ConvertsMergedOutfit_ProtectsMergedFx_AndPreservesTzPropsAndBlendShapes()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            Texture2D texBody = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(128), "P13CoexBody");
+            Texture2D texOutfit = CreateTexture(ProceduralTextureFactory.CreateSolidColor(128), "P13CoexOutfit");
+            Material matBody = CreateLilMaterial(lilOpaque, "P13CoexBodyMat", texBody);
+            Material matOutfit = CreateLilMaterial(lilOpaque, "P13CoexOutfitMat", texOutfit);
+            Material matOutfitAlt = CreateLilMaterial(lilOpaque, "P13CoexOutfitAltMat", texBody);
+
+            Mesh bodyMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P13CoexBodyMesh");
+            Mesh outfitMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P13CoexOutfitMesh");
+
+            // Outfit prefab merged by Mock MA during BuildPhase.Transforming
+            var outfitPrefab = new GameObject("OutfitSource");
+            _createdObjects.Add(outfitPrefab);
+            var outfitSmr = outfitPrefab.AddComponent<SkinnedMeshRenderer>();
+            outfitSmr.sharedMesh = outfitMesh;
+            outfitSmr.sharedMaterial = matOutfit;
+
+            // FX clip merged by Mock MA during BuildPhase.Transforming (material swap on merged outfit!)
+            var mergedFxClip = new AnimationClip { name = "MA_Merged_OutfitSwap" };
+            _createdObjects.Add(mergedFxClip);
+            var swapBind = EditorCurveBinding.PPtrCurve("MA_MergedOutfit", typeof(SkinnedMeshRenderer), "m_Materials.Array.data[0]");
+            AnimationUtility.SetObjectReferenceCurve(mergedFxClip, swapBind, new[]
+            {
+                new ObjectReferenceKeyframe { time = 0f, value = matOutfit },
+                new ObjectReferenceKeyframe { time = 1f, value = matOutfitAlt }
+            });
+
+            var avatar = new GameObject("P13MaAaoAvatar");
+            _createdObjects.Add(avatar);
+            var bodyGo = new GameObject("Body");
+            bodyGo.transform.SetParent(avatar.transform, false);
+            var bodySmr = bodyGo.AddComponent<SkinnedMeshRenderer>();
+            bodySmr.sharedMesh = bodyMesh;
+            bodySmr.sharedMaterial = matBody;
+
+            var ctrl = new AnimatorController { name = "BaseFX" };
+            _createdObjects.Add(ctrl);
+            ctrl.AddLayer("FX");
+            var anim = avatar.AddComponent<Animator>();
+            anim.runtimeAnimatorController = ctrl;
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.DefaultMainTexMode = TexZeroMode.Parametric2DGS;
+            opt.RespectAnimatorGuards = true;
+
+            Phase13CoexistenceProbe.Active = true;
+            Phase13CoexistenceProbe.ExecutionOrder.Clear();
+            Phase13CoexistenceProbe.OutfitPrefabToMerge = outfitPrefab;
+            Phase13CoexistenceProbe.FxClipToMerge = mergedFxClip;
+            Phase13CoexistenceProbe.AaoPreservedTzPropertyCount = 0;
+            Phase13CoexistenceProbe.AaoDetectedBlendShapeCount = 0;
+            try
+            {
+                AvatarProcessor.ProcessAvatar(avatar);
+
+                // 1. Verify exact phase ordering: MA (Transforming) -> TexZero (Optimizing) -> AAO (Optimizing)
+                Assert.AreEqual(2, Phase13CoexistenceProbe.ExecutionOrder.Count);
+                Assert.AreEqual("MA_Transforming", Phase13CoexistenceProbe.ExecutionOrder[0]);
+                Assert.AreEqual("AAO_Optimizing", Phase13CoexistenceProbe.ExecutionOrder[1]);
+
+                // 2. Body converted to TexZero/lilToon with 0 textures; merged MA outfit detected AND protected by MA-merged FX swap clip!
+                Assert.AreEqual("TexZero/lilToon", bodySmr.sharedMaterial.shader.name);
+                Assert.IsNull(bodySmr.sharedMaterial.GetTexture("_MainTex"));
+
+                Transform mergedT = avatar.transform.Find("MA_MergedOutfit");
+                Assert.IsNotNull(mergedT, "Mock MA must have merged the outfit before TexZero ran.");
+                var mergedSmr = mergedT.GetComponent<SkinnedMeshRenderer>();
+                Assert.AreEqual("lilToon", mergedSmr.sharedMaterial.shader.name,
+                    "TexZero must detect FX clips merged by MA in Transforming and protect swapped outfit materials!");
+
+                // 3. AAO saw ALL _TZ_* shader properties declared (not stripped!) AND all BlendShapes preserved (1 body + 1 outfit = 2)!
+                Assert.Greater(Phase13CoexistenceProbe.AaoPreservedTzPropertyCount, 60,
+                    "All _TZ_* properties must be declared in Shader Properties {} so AAO RemoveUnusedMaterialProperties preserves them!");
+                Assert.AreEqual(2, Phase13CoexistenceProbe.AaoDetectedBlendShapeCount,
+                    "All BlendShapes on Body and MA-merged Outfit must survive intact for AAO!");
+            }
+            finally
+            {
+                Phase13CoexistenceProbe.Active = false;
+                Phase13CoexistenceProbe.OutfitPrefabToMerge = null;
+                Phase13CoexistenceProbe.FxClipToMerge = null;
+            }
+        }
+
+        [Test]
+        public void Phase13_QuestAndroidMobilePolicies_SkipOnMobile_AndDownscaleTexturesOnlyOnMobile_WorkSafely()
+        {
+            Shader mobileShader = Shader.Find("VRChat/Mobile/Toon Lit") ?? Shader.Find("Unlit/Texture") ?? Shader.Find("Standard");
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(mobileShader);
+            Assert.IsNotNull(lilOpaque);
+
+            Texture2D tex1024A = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(1024), "P13QuestTexA");
+            Texture2D tex1024B = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(1024), "P13QuestTexB");
+            Mesh quad = CreateUnityQuadMesh(4, "P13QuestQuad");
+
+            // === Case 1: SkipOnMobile (safe default) ===
+            var matMobile1 = new Material(mobileShader) { name = "P13MobileMat1" };
+            matMobile1.SetTexture("_MainTex", tex1024A);
+            _createdObjects.Add(matMobile1);
+            Material matLil1 = CreateLilMaterial(lilOpaque, "P13LilOnMobile1", tex1024B);
+
+            var avSkip = new GameObject("P13QuestSkipAvatar");
+            _createdObjects.Add(avSkip);
+            MeshRenderer rSkipMob = AddQuadChild(avSkip, "MobPart", quad, matMobile1);
+            MeshRenderer rSkipLil = AddQuadChild(avSkip, "LilPart", quad, matLil1);
+            var optSkip = avSkip.AddComponent<TexZeroAvatarOptimizer>();
+            optSkip.DefaultMainTexMode = TexZeroMode.Parametric2DGS;
+            optSkip.MobileBuildPolicy = TexZeroMobileBuildPolicy.SkipOnMobile;
+
+            TexZeroPlugin.DiagnosticBuildTargetOverride = BuildTarget.Android;
+            try
+            {
+                AvatarProcessor.ProcessAvatar(avSkip);
+                Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
+                Assert.IsTrue(TexZeroPlugin.LastBuildReport.SkippedForMobileBuild);
+                Assert.AreEqual("Android", TexZeroPlugin.LastBuildReport.EffectiveBuildTargetName);
+                Assert.AreEqual(0, TexZeroPlugin.LastBuildReport.ConvertedMaterials);
+                Assert.AreEqual("P13MobileMat1", rSkipMob.sharedMaterial.name, "SkipOnMobile must leave mobile materials 100% untouched!");
+                Assert.AreEqual("P13LilOnMobile1", rSkipLil.sharedMaterial.name, "SkipOnMobile must skip PC-only SM5.0 conversion completely!");
+                Assert.AreEqual(mobileShader.name, rSkipMob.sharedMaterial.shader.name);
+                Assert.AreEqual(lilOpaque.name, rSkipLil.sharedMaterial.shader.name);
+                Assert.IsNotNull(rSkipMob.sharedMaterial.GetTexture("_MainTex"));
+                Assert.AreEqual(1024, rSkipMob.sharedMaterial.GetTexture("_MainTex").width);
+
+                // === Case 2: DownscaleTexturesOnlyOnMobile (shader untouched + measurable VRAM reduction) ===
+                var matMobile2 = new Material(mobileShader) { name = "P13MobileMat2" };
+                matMobile2.SetTexture("_MainTex", tex1024A);
+                _createdObjects.Add(matMobile2);
+                Material matLil2 = CreateLilMaterial(lilOpaque, "P13LilOnMobile2", tex1024B);
+
+                var avDown = new GameObject("P13QuestDownscaleAvatar");
+                _createdObjects.Add(avDown);
+                MeshRenderer rDownMob = AddQuadChild(avDown, "MobPart2", quad, matMobile2);
+                MeshRenderer rDownLil = AddQuadChild(avDown, "LilPart2", quad, matLil2);
+                var optDown = avDown.AddComponent<TexZeroAvatarOptimizer>();
+                optDown.DefaultMainTexMode = TexZeroMode.Parametric2DGS;
+                optDown.MobileBuildPolicy = TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile;
+                optDown.MobileDownscaleMaxSize = TexZeroMobileTextureMaxSize.Max256;
+
+                AvatarProcessor.ProcessAvatar(avDown);
+                TexZeroBuildReport rep = TexZeroPlugin.LastBuildReport;
+                Assert.IsNotNull(rep);
+                Assert.IsTrue(rep.MobileDownscaledOnly);
+                Assert.IsFalse(rep.SkippedForMobileBuild);
+                Assert.AreEqual(2, rep.MobileDownscaledTextureCount);
+                Assert.Less(rep.UniqueAvatarFinalBytes, rep.UniqueAvatarOriginalBytes,
+                    "DownscaleTexturesOnlyOnMobile must measurably reduce Quest texture VRAM!");
+
+                // Original shaders MUST be 100% preserved (NEVER replaced with PC SM5.0 shader!)
+                Assert.AreEqual(mobileShader.name, rDownMob.sharedMaterial.shader.name);
+                Assert.AreEqual(lilOpaque.name, rDownLil.sharedMaterial.shader.name);
+                var outTexA = rDownMob.sharedMaterial.GetTexture("_MainTex") as Texture2D;
+                var outTexB = rDownLil.sharedMaterial.GetTexture("_MainTex") as Texture2D;
+                Assert.IsNotNull(outTexA);
+                Assert.IsNotNull(outTexB);
+                Assert.LessOrEqual(outTexA.width, 256);
+                Assert.LessOrEqual(outTexB.width, 256);
+
+                // Source materials & textures untouched (non-destructive)
+                Assert.IsNotNull(matMobile2.GetTexture("_MainTex"));
+                Assert.AreEqual(1024, matMobile2.GetTexture("_MainTex").width);
+                Assert.AreEqual(1024, tex1024A.width);
+            }
+            finally
+            {
+                TexZeroPlugin.DiagnosticBuildTargetOverride = null;
+            }
+        }
+
+        [Test]
+        public void Phase13_VrcAvatarDescriptorPlayableLayers_FxGestureActionAdditive_AreAllScannedByAnimationGuard()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            Texture2D tex = CreateTexture(ProceduralTextureFactory.CreateSolidColor(64), "P13PlayableTex");
+            Material matFx = CreateLilMaterial(lilOpaque, "P13MatFX", tex);
+            Material matGesture = CreateLilMaterial(lilOpaque, "P13MatGesture", tex);
+            Material matAction = CreateLilMaterial(lilOpaque, "P13MatAction", tex);
+            Material matAdditive = CreateLilMaterial(lilOpaque, "P13MatAdditive", tex);
+            Material matSwapAlt = CreateLilMaterial(lilOpaque, "P13MatSwapAlt", tex);
+
+            Mesh quad = CreateUnityQuadMesh(2, "P13PlayableQuad");
+            var avatar = new GameObject("P13PlayableLayersAvatar");
+            _createdObjects.Add(avatar);
+            AddQuadChild(avatar, "ObjFX", quad, matFx);
+            AddQuadChild(avatar, "ObjGesture", quad, matGesture);
+            AddQuadChild(avatar, "ObjAction", quad, matAction);
+            AddQuadChild(avatar, "ObjAdditive", quad, matAdditive);
+
+            // Attach real VRCAvatarDescriptor via reflection across loaded assemblies (no hard VRC.SDK3A assembly ref required)
+            Type vrcDescType = null;
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                vrcDescType = asm.GetType("VRC.SDK3.Avatars.Components.VRCAvatarDescriptor", throwOnError: false);
+                if (vrcDescType != null) break;
+            }
+            Assert.IsNotNull(vrcDescType, "VRCAvatarDescriptor should exist in TexZero-Review.");
+            Component desc = avatar.AddComponent(vrcDescType);
+            var layersField = vrcDescType.GetField("baseAnimationLayers");
+            Assert.IsNotNull(layersField);
+            Type elemType = layersField.FieldType.GetElementType();
+            Assert.IsNotNull(elemType);
+            Type layerTypeEnum = elemType.GetField("type").FieldType;
+
+            AnimationClip MakeSwapClip(string clipName, string objPath, Material origMat)
+            {
+                var c = new AnimationClip { name = clipName };
+                _createdObjects.Add(c);
+                var b = EditorCurveBinding.PPtrCurve(objPath, typeof(MeshRenderer), "m_Materials.Array.data[0]");
+                AnimationUtility.SetObjectReferenceCurve(c, b, new[]
+                {
+                    new ObjectReferenceKeyframe { time = 0f, value = origMat },
+                    new ObjectReferenceKeyframe { time = 1f, value = matSwapAlt }
+                });
+                return c;
+            }
+
+            AnimatorController MakeCtrl(string ctrlName, AnimationClip clip)
+            {
+                var ac = new AnimatorController { name = ctrlName };
+                _createdObjects.Add(ac);
+                ac.AddLayer("L0");
+                ac.layers[0].stateMachine.AddState("S0").motion = clip;
+                return ac;
+            }
+
+            // Populate Additive, Gesture, Action, FX playable layers
+            var layerEntries = new (string layerName, string obj, Material mat)[]
+            {
+                ("Additive", "ObjAdditive", matAdditive),
+                ("Gesture", "ObjGesture", matGesture),
+                ("Action", "ObjAction", matAction),
+                ("FX", "ObjFX", matFx)
+            };
+
+            Array layers = Array.CreateInstance(elemType, layerEntries.Length);
+            for (int i = 0; i < layerEntries.Length; i++)
+            {
+                object elem = Activator.CreateInstance(elemType);
+                elemType.GetField("type").SetValue(elem, Enum.Parse(layerTypeEnum, layerEntries[i].layerName));
+                elemType.GetField("isDefault").SetValue(elem, false);
+                AnimatorController ctrl = MakeCtrl("Ctrl_" + layerEntries[i].layerName, MakeSwapClip("Clip_" + layerEntries[i].layerName, layerEntries[i].obj, layerEntries[i].mat));
+                elemType.GetField("animatorController").SetValue(elem, ctrl);
+                layers.SetValue(elem, i);
+            }
+            layersField.SetValue(desc, layers);
+
+            TexZeroAvatarGuardScanResult scan = TexZeroAnimationGuard.ScanAvatar(avatar);
+            Assert.GreaterOrEqual(scan.ScannedControllers, 4);
+            Assert.GreaterOrEqual(scan.ScannedClips, 4);
+            Assert.IsTrue(scan.GetGuardForMaterial(matFx)?.HasMaterialSwap == true, "FX layer material swap must be detected!");
+            Assert.IsTrue(scan.GetGuardForMaterial(matGesture)?.HasMaterialSwap == true, "Gesture layer material swap must be detected!");
+            Assert.IsTrue(scan.GetGuardForMaterial(matAction)?.HasMaterialSwap == true, "Action layer material swap must be detected!");
+            Assert.IsTrue(scan.GetGuardForMaterial(matAdditive)?.HasMaterialSwap == true, "Additive layer material swap must be detected!");
+            Assert.IsTrue(scan.GetGuardForMaterial(matSwapAlt)?.HasMaterialSwap == true, "Swap target material must also be marked!");
         }
     }
 }
