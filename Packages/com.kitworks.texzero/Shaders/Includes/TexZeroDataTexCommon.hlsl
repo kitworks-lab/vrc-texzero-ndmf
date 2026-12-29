@@ -268,20 +268,28 @@ float TexZeroDtSampleMask4BitBilinear(uint baseWordOffset, uint width, uint heig
     uint wx1 = (uint)clamp(x0 + 1, 0, (int)width - 1);
     uint wy0 = (uint)clamp(y0, 0, (int)height - 1);
     uint wy1 = (uint)clamp(y0 + 1, 0, (int)height - 1);
-    float m00 = 0.0, m10 = 0.0, m01 = 0.0, m11 = 0.0;
-    [loop] for (uint i = 0u; i < 4u; i++)
-    {
-        uint wx = ((i & 1u) == 0u) ? wx0 : wx1;
-        uint wy = ((i & 2u) == 0u) ? wy0 : wy1;
-        uint idx = wy * width + wx;
-        uint word = TexZeroDtReadUint(baseWordOffset + (idx >> 3u));
-        float m = (float)((word >> ((idx & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
-        if (i == 0u) m00 = m;
-        else if (i == 1u) m10 = m;
-        else if (i == 2u) m01 = m;
-        else m11 = m;
-    }
-    return lerp(lerp(m00, m10, tx), lerp(m01, m11, tx), ty);
+
+    // Phase 17: Word-cached 4-bit mask bilinear (8 horizontal texels per uint32 -> cuts .Load() from 4 to ~2.1!)
+    uint i00 = wy0 * width + wx0;
+    uint i10 = wy0 * width + wx1;
+    uint w00Idx = baseWordOffset + (i00 >> 3u);
+    uint w10Idx = baseWordOffset + (i10 >> 3u);
+    uint w00 = TexZeroDtReadUint(w00Idx);
+    uint w10 = (w10Idx == w00Idx) ? w00 : TexZeroDtReadUint(w10Idx);
+    float m00 = (float)((w00 >> ((i00 & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
+    float m10 = (float)((w10 >> ((i10 & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
+    float row0 = lerp(m00, m10, tx);
+    if (wy0 == wy1) return row0;
+
+    uint i01 = wy1 * width + wx0;
+    uint i11 = wy1 * width + wx1;
+    uint w01Idx = baseWordOffset + (i01 >> 3u);
+    uint w11Idx = baseWordOffset + (i11 >> 3u);
+    uint w01 = (w01Idx == w00Idx) ? w00 : ((w01Idx == w10Idx) ? w10 : TexZeroDtReadUint(w01Idx));
+    uint w11 = (w11Idx == w01Idx) ? w01 : ((w11Idx == w10Idx) ? w10 : TexZeroDtReadUint(w11Idx));
+    float m01 = (float)((w01 >> ((i01 & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
+    float m11 = (float)((w11 >> ((i11 & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
+    return lerp(row0, lerp(m01, m11, tx), ty);
 }
 
 float TexZeroDtSampleMainAlphaBilinear(float2 ruv)
@@ -300,20 +308,28 @@ float TexZeroDtSampleMainAlphaBilinear(float2 ruv)
     uint wx1 = (uint)clamp(x0 + 1, 0, (int)width - 1);
     uint wy0 = (uint)clamp(y0, 0, (int)height - 1);
     uint wy1 = (uint)clamp(y0 + 1, 0, (int)height - 1);
-    float m00 = 1.0, m10 = 1.0, m01 = 1.0, m11 = 1.0;
-    [loop] for (uint i = 0u; i < 4u; i++)
-    {
-        uint wx = ((i & 1u) == 0u) ? wx0 : wx1;
-        uint wy = ((i & 2u) == 0u) ? wy0 : wy1;
-        uint idx = wy * width + wx;
-        uint word = TexZeroDtReadUint(baseWordOffset + (idx >> 3u));
-        float m = (float)((word >> ((idx & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
-        if (i == 0u) m00 = m;
-        else if (i == 1u) m10 = m;
-        else if (i == 2u) m01 = m;
-        else m11 = m;
-    }
-    return lerp(lerp(m00, m10, tx), lerp(m01, m11, tx), ty);
+
+    // Phase 17: Word-cached 4-bit smooth alpha bilinear (cuts .Load() from 4 to ~2.1!)
+    uint i00 = wy0 * width + wx0;
+    uint i10 = wy0 * width + wx1;
+    uint w00Idx = baseWordOffset + (i00 >> 3u);
+    uint w10Idx = baseWordOffset + (i10 >> 3u);
+    uint w00 = TexZeroDtReadUint(w00Idx);
+    uint w10 = (w10Idx == w00Idx) ? w00 : TexZeroDtReadUint(w10Idx);
+    float m00 = (float)((w00 >> ((i00 & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
+    float m10 = (float)((w10 >> ((i10 & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
+    float row0 = lerp(m00, m10, tx);
+    if (wy0 == wy1) return row0;
+
+    uint i01 = wy1 * width + wx0;
+    uint i11 = wy1 * width + wx1;
+    uint w01Idx = baseWordOffset + (i01 >> 3u);
+    uint w11Idx = baseWordOffset + (i11 >> 3u);
+    uint w01 = (w01Idx == w00Idx) ? w00 : ((w01Idx == w10Idx) ? w10 : TexZeroDtReadUint(w01Idx));
+    uint w11 = (w11Idx == w01Idx) ? w01 : ((w11Idx == w10Idx) ? w10 : TexZeroDtReadUint(w11Idx));
+    float m01 = (float)((w01 >> ((i01 & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
+    float m11 = (float)((w11 >> ((i11 & 7u) * 4u)) & 0xFu) * (1.0 / 15.0);
+    return lerp(row0, lerp(m01, m11, tx), ty);
 }
 
 float4 TexZeroDtSampleBc1Grid(uint baseWordOffset, uint width, uint height, uint blocksX, float2 uv, uint flags)
@@ -329,36 +345,51 @@ float4 TexZeroDtSampleBc1Grid(uint baseWordOffset, uint width, uint height, uint
     uint wx1 = (uint)clamp(x0 + 1, 0, (int)width - 1);
     uint wy0 = (uint)clamp(y0, 0, (int)height - 1);
     uint wy1 = (uint)clamp(y0 + 1, 0, (int)height - 1);
-    bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
 
-    float4 s0 = float4(0.0, 0.0, 0.0, 1.0);
-    float4 s1 = float4(0.0, 0.0, 0.0, 1.0);
-    float4 s2 = float4(0.0, 0.0, 0.0, 1.0);
-    float4 s3 = float4(0.0, 0.0, 0.0, 1.0);
-    uint cKey = 0xFFFFFFFFu;
-    TexZeroDtBc1Palette cPal = (TexZeroDtBc1Palette)0;
-
-    [loop] for (uint i = 0u; i < 4u; i++)
+    float4 c00, c10, c01, c11;
+    if ((wx0 >> 2u) == (wx1 >> 2u) && (wy0 >> 2u) == (wy1 >> 2u))
     {
-        uint wx = (i == 0u) ? wx0 : ((i == 1u) ? (colFirst ? wx0 : wx1) : ((i == 2u) ? wx1 : (colFirst ? wx1 : wx0)));
-        uint wy = (i == 0u) ? wy0 : ((i == 1u) ? (colFirst ? wy1 : wy0) : ((i == 2u) ? wy1 : (colFirst ? wy0 : wy1)));
-        uint bIdx = (wy >> 2u) * blocksX + (wx >> 2u);
-        if (bIdx != cKey)
+        // Phase 17: Same-4x4-block fast path (56.25% of fragments -> 1 block load, 0 loop!)
+        uint bIdx = (wy0 >> 2u) * blocksX + (wx0 >> 2u);
+        TexZeroDtBc1Palette pal = TexZeroDtUnpackBc1Palette(TexZeroDtReadBc1Block(baseWordOffset, bIdx));
+        uint lx0 = wx0 & 3u, lx1 = wx1 & 3u, ly0 = wy0 & 3u, ly1 = wy1 & 3u;
+        c00 = TexZeroDtPickBc1Palette(pal, lx0, ly0);
+        c10 = TexZeroDtPickBc1Palette(pal, lx1, ly0);
+        c01 = TexZeroDtPickBc1Palette(pal, lx0, ly1);
+        c11 = TexZeroDtPickBc1Palette(pal, lx1, ly1);
+    }
+    else
+    {
+        bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+        float4 s0 = float4(0.0, 0.0, 0.0, 1.0);
+        float4 s1 = float4(0.0, 0.0, 0.0, 1.0);
+        float4 s2 = float4(0.0, 0.0, 0.0, 1.0);
+        float4 s3 = float4(0.0, 0.0, 0.0, 1.0);
+        uint cKey = 0xFFFFFFFFu;
+        TexZeroDtBc1Palette cPal = (TexZeroDtBc1Palette)0;
+
+        [loop] for (uint i = 0u; i < 4u; i++)
         {
-            cKey = bIdx;
-            cPal = TexZeroDtUnpackBc1Palette(TexZeroDtReadBc1Block(baseWordOffset, bIdx));
+            uint wx = (i == 0u) ? wx0 : ((i == 1u) ? (colFirst ? wx0 : wx1) : ((i == 2u) ? wx1 : (colFirst ? wx1 : wx0)));
+            uint wy = (i == 0u) ? wy0 : ((i == 1u) ? (colFirst ? wy1 : wy0) : ((i == 2u) ? wy1 : (colFirst ? wy0 : wy1)));
+            uint bIdx = (wy >> 2u) * blocksX + (wx >> 2u);
+            if (bIdx != cKey)
+            {
+                cKey = bIdx;
+                cPal = TexZeroDtUnpackBc1Palette(TexZeroDtReadBc1Block(baseWordOffset, bIdx));
+            }
+            float4 c = TexZeroDtPickBc1Palette(cPal, wx & 3u, wy & 3u);
+            if (i == 0u) s0 = c;
+            else if (i == 1u) s1 = c;
+            else if (i == 2u) s2 = c;
+            else s3 = c;
         }
-        float4 c = TexZeroDtPickBc1Palette(cPal, wx & 3u, wy & 3u);
-        if (i == 0u) s0 = c;
-        else if (i == 1u) s1 = c;
-        else if (i == 2u) s2 = c;
-        else s3 = c;
+        c00 = s0;
+        c10 = colFirst ? s3 : s1;
+        c01 = colFirst ? s1 : s3;
+        c11 = s2;
     }
 
-    float4 c00 = s0;
-    float4 c10 = colFirst ? s3 : s1;
-    float4 c01 = colFirst ? s1 : s3;
-    float4 c11 = s2;
     float4 col = saturate(lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty));
     #if !defined(UNITY_COLORSPACE_GAMMA)
         col.rgb = lilSRGBToLinear(col.rgb);
@@ -367,7 +398,7 @@ float4 TexZeroDtSampleBc1Grid(uint baseWordOffset, uint width, uint height, uint
 }
 
 //--------------------------------------------------------------------------------------------------
-// 1. Main Decoder: YCoCgResidual1024 (mainKind == 1)
+// 1. Main Decoder: YCoCgResidual (1024px / Native 2048px L3, mainKind == 1)
 //--------------------------------------------------------------------------------------------------
 float3 TexZeroDtSampleBaseRgb888Bilinear(float2 ruv, uint baseWordOff, uint baseW, uint baseH)
 {
@@ -384,37 +415,14 @@ float3 TexZeroDtSampleBaseRgb888Bilinear(float2 ruv, uint baseWordOff, uint base
     uint wy1 = (uint)clamp(y0 + 1, 0, (int)baseH - 1);
 
     uint bOff0 = (wy0 * baseW + wx0) * 3u;
-    uint bOff1 = (wy1 * baseW + wx0) * 3u;
     uint wBase0 = baseWordOff + (bOff0 >> 2u);
-    uint wBase1 = baseWordOff + (bOff1 >> 2u);
     uint rem0 = bOff0 & 3u;
-    uint rem1 = bOff1 & 3u;
     bool sameX = (wx0 == wx1);
-    bool sameY = (wy0 == wy1);
-    uint cnt0 = sameX ? ((rem0 > 1u) ? 2u : 1u) : ((rem0 == 3u) ? 3u : 2u);
-    uint cnt1 = sameY ? 0u : (sameX ? ((rem1 > 1u) ? 2u : 1u) : ((rem1 == 3u) ? 3u : 2u));
 
-    uint r0w0 = 0u, r0w1 = 0u, r0w2 = 0u;
-    uint r1w0 = 0u, r1w1 = 0u, r1w2 = 0u;
-    uint totalReads = cnt0 + cnt1;
-    [loop] for (uint k = 0u; k < totalReads; k++)
-    {
-        bool isRow1 = (k >= cnt0);
-        uint localK = isRow1 ? (k - cnt0) : k;
-        uint wv = TexZeroDtReadUint((isRow1 ? wBase1 : wBase0) + localK);
-        if (!isRow1)
-        {
-            if (localK == 0u) r0w0 = wv;
-            else if (localK == 1u) r0w1 = wv;
-            else r0w2 = wv;
-        }
-        else
-        {
-            if (localK == 0u) r1w0 = wv;
-            else if (localK == 1u) r1w1 = wv;
-            else r1w2 = wv;
-        }
-    }
+    // Phase 17: Unrolled branch-minimal Row 0 & Row 1 loads (zero loop overhead, minimal exact .Load() count!)
+    uint r0w0 = TexZeroDtReadUint(wBase0);
+    uint r0w1 = (sameX && rem0 <= 1u) ? 0u : TexZeroDtReadUint(wBase0 + 1u);
+    uint r0w2 = (!sameX && rem0 == 3u) ? TexZeroDtReadUint(wBase0 + 2u) : 0u;
 
     uint sh0 = rem0 * 8u;
     uint p00 = (rem0 <= 1u) ? (r0w0 >> sh0) : ((r0w0 >> sh0) | (r0w1 << (32u - sh0)));
@@ -428,23 +436,27 @@ float3 TexZeroDtSampleBaseRgb888Bilinear(float2 ruv, uint baseWordOff, uint base
     float3 c00 = TexZeroDtUnpackRgb888Low24(p00);
     float3 c10 = TexZeroDtUnpackRgb888Low24(p10);
     float3 row0 = lerp(c00, c10, tx);
-    float3 outRgb = row0;
-    if (!sameY)
+    if (wy0 == wy1) return row0;
+
+    uint bOff1 = (wy1 * baseW + wx0) * 3u;
+    uint wBase1 = baseWordOff + (bOff1 >> 2u);
+    uint rem1 = bOff1 & 3u;
+    uint r1w0 = TexZeroDtReadUint(wBase1);
+    uint r1w1 = (sameX && rem1 <= 1u) ? 0u : TexZeroDtReadUint(wBase1 + 1u);
+    uint r1w2 = (!sameX && rem1 == 3u) ? TexZeroDtReadUint(wBase1 + 2u) : 0u;
+
+    uint sh1 = rem1 * 8u;
+    uint p01 = (rem1 <= 1u) ? (r1w0 >> sh1) : ((r1w0 >> sh1) | (r1w1 << (32u - sh1)));
+    uint p11 = p01;
+    if (!sameX)
     {
-        uint sh1 = rem1 * 8u;
-        uint p01 = (rem1 <= 1u) ? (r1w0 >> sh1) : ((r1w0 >> sh1) | (r1w1 << (32u - sh1)));
-        uint p11 = p01;
-        if (!sameX)
-        {
-            if (rem1 == 0u) p11 = (r1w0 >> 24u) | (r1w1 << 8u);
-            else if (rem1 <= 2u) p11 = r1w1 >> ((rem1 - 1u) * 8u);
-            else p11 = (r1w1 >> 16u) | (r1w2 << 16u);
-        }
-        float3 c01 = TexZeroDtUnpackRgb888Low24(p01);
-        float3 c11 = TexZeroDtUnpackRgb888Low24(p11);
-        outRgb = lerp(row0, lerp(c01, c11, tx), ty);
+        if (rem1 == 0u) p11 = (r1w0 >> 24u) | (r1w1 << 8u);
+        else if (rem1 <= 2u) p11 = r1w1 >> ((rem1 - 1u) * 8u);
+        else p11 = (r1w1 >> 16u) | (r1w2 << 16u);
     }
-    return outRgb;
+    float3 c01 = TexZeroDtUnpackRgb888Low24(p01);
+    float3 c11 = TexZeroDtUnpackRgb888Low24(p11);
+    return lerp(row0, lerp(c01, c11, tx), ty);
 }
 
 struct TexZeroDtResBlock
@@ -528,14 +540,19 @@ float3 TexZeroDtPickResTexel(TexZeroDtResBlock rb, uint lx, uint ly)
 uint TexZeroDtReadResTileHeaderPacked(uint hdrOff, uint tx, uint ty, bool hdr32)
 {
     uint tIdx = ty * 32u + tx;
+    uint res = 0u;
     if (hdr32)
     {
-        return TexZeroDtReadUint(hdrOff + tIdx);
+        res = TexZeroDtReadUint(hdrOff + tIdx);
     }
-    uint word = TexZeroDtReadUint(hdrOff + (tIdx >> 1u));
-    uint h16 = ((tIdx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
-    // Normalize 16-bit header into 32-bit canonical format: bits[31:30]=lvl, bits[29:0]=baseBlk
-    return ((h16 >> 14u) << 30u) | ((h16 & 0x3FFFu) << 4u);
+    else
+    {
+        uint word = TexZeroDtReadUint(hdrOff + (tIdx >> 1u));
+        uint h16 = ((tIdx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+        // Normalize 16-bit header into 32-bit canonical format: bits[31:30]=lvl, bits[29:0]=baseBlk
+        res = ((h16 >> 14u) << 30u) | ((h16 & 0x3FFFu) << 4u);
+    }
+    return res;
 }
 
 float3 TexZeroDtFetchResidualUvCached(
@@ -787,44 +804,73 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
                 uint wx1 = (uint)clamp(x0 + 1, 0, maxPix);
                 uint wy0 = (uint)clamp(y0, 0, maxPix);
                 uint wy1 = (uint)clamp(y0 + 1, 0, maxPix);
-                bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+                uint tileShift = 3u + lvlC;
+                bool sameBlockFast = (!isRgss && lvlC != 0u &&
+                    (wx0 >> 2u) == (wx1 >> 2u) && (wy0 >> 2u) == (wy1 >> 2u) &&
+                    (wx0 >> tileShift) == txC && (wy0 >> tileShift) == tyC);
 
-                float2 u00 = float2(((float)wx0 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
-                float2 u10 = float2(((float)wx1 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
-                float2 u01 = float2(((float)wx0 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
-                float2 u11 = float2(((float)wx1 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
-
-                float2 q0 = isRgss ? (ruv + o0) : u00;
-                float2 q1 = isRgss ? (ruv + o1) : (colFirst ? u01 : u10);
-                float2 q2 = isRgss ? (ruv + o2) : u11;
-                float2 q3 = isRgss ? (ruv + o3) : (colFirst ? u10 : u01);
-
-                float3 s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                uint cTileIdx = tyC * 32u + txC;
-                uint cTileHdr = hdrC;
-                uint cKey = 0xFFFFFFFFu;
-                TexZeroDtResBlock cBlk = (TexZeroDtResBlock)0;
-
-                [loop] for (uint i = 0u; i < 4u; i++)
+                float3 r00, r10, r01, r11;
+                if (sameBlockFast)
                 {
-                    float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
-                    float3 sr = TexZeroDtFetchResidualUvCached(sUv, p, cTileIdx, cTileHdr, cKey, cBlk);
-                    if (i == 0u) s0 = sr;
-                    else if (i == 1u) s1 = sr;
-                    else if (i == 2u) s2 = sr;
-                    else s3 = sr;
+                    // Phase 17: Same-4x4-block fast path (56.25% of fragments -> 1 block load, 0 header loads, 0 loop!)
+                    uint tileMask = (8u << lvlC) - 1u;
+                    uint blocksPerSide = 2u << lvlC;
+                    uint px0 = wx0 & tileMask;
+                    uint py0 = wy0 & tileMask;
+                    uint bIdx = (hdrC & 0x3FFFFFFFu) + (py0 >> 2u) * blocksPerSide + (px0 >> 2u);
+                    TexZeroDtResBlock blk = TexZeroDtLoadResBlock(bIdx, p);
+                    uint lx0 = px0 & 3u, lx1 = wx1 & 3u, ly0 = py0 & 3u, ly1 = wy1 & 3u;
+                    r00 = TexZeroDtPickResTexel(blk, lx0, ly0);
+                    r10 = TexZeroDtPickResTexel(blk, lx1, ly0);
+                    r01 = TexZeroDtPickResTexel(blk, lx0, ly1);
+                    r11 = TexZeroDtPickResTexel(blk, lx1, ly1);
+                }
+                else
+                {
+                    bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+
+                    float2 u00 = float2(((float)wx0 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
+                    float2 u10 = float2(((float)wx1 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
+                    float2 u01 = float2(((float)wx0 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
+                    float2 u11 = float2(((float)wx1 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
+
+                    float2 q0 = isRgss ? (ruv + o0) : u00;
+                    float2 q1 = isRgss ? (ruv + o1) : (colFirst ? u01 : u10);
+                    float2 q2 = isRgss ? (ruv + o2) : u11;
+                    float2 q3 = isRgss ? (ruv + o3) : (colFirst ? u10 : u01);
+
+                    float3 s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                    uint cTileIdx = tyC * 32u + txC;
+                    uint cTileHdr = hdrC;
+                    uint cKey = 0xFFFFFFFFu;
+                    TexZeroDtResBlock cBlk = (TexZeroDtResBlock)0;
+
+                    [loop] for (uint i = 0u; i < 4u; i++)
+                    {
+                        float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
+                        float3 sr = TexZeroDtFetchResidualUvCached(sUv, p, cTileIdx, cTileHdr, cKey, cBlk);
+                        if (i == 0u) s0 = sr;
+                        else if (i == 1u) s1 = sr;
+                        else if (i == 2u) s2 = sr;
+                        else s3 = sr;
+                    }
+
+                    r00 = s0;
+                    r10 = isRgss ? s1 : (colFirst ? s3 : s1);
+                    r01 = isRgss ? s2 : (colFirst ? s1 : s3);
+                    r11 = isRgss ? s3 : s2;
                 }
 
                 if (isRgss)
                 {
-                    rgb = saturate(baseRgb + 0.25 * (s0 + s1 + s2 + s3));
+                    rgb = saturate(baseRgb + 0.25 * (r00 + r10 + r01 + r11));
                 }
                 else
                 {
-                    float3 c00 = saturate(baseRgb + s0);
-                    float3 c10 = saturate(baseRgb + (colFirst ? s3 : s1));
-                    float3 c01 = saturate(baseRgb + (colFirst ? s1 : s3));
-                    float3 c11 = saturate(baseRgb + s2);
+                    float3 c00 = saturate(baseRgb + r00);
+                    float3 c10 = saturate(baseRgb + r10);
+                    float3 c01 = saturate(baseRgb + r01);
+                    float3 c11 = saturate(baseRgb + r11);
                     rgb = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
 
                     #if defined(LIL_PASS_FORWARD) && !defined(LIL_OUTLINE)
@@ -902,48 +948,75 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
                 uint wx1 = (uint)clamp(x0 + 1, 0, maxPix);
                 uint wy0 = (uint)clamp(y0, 0, maxPix);
                 uint wy1 = (uint)clamp(y0 + 1, 0, maxPix);
-                bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+                uint tileShift = 3u + lvlC;
+                bool sameBlockFast = (!isRgss && lvlC != 0u &&
+                    (wx0 >> 2u) == (wx1 >> 2u) && (wy0 >> 2u) == (wy1 >> 2u) &&
+                    (wx0 >> tileShift) == txC && (wy0 >> tileShift) == tyC);
 
-                float2 u00 = float2(((float)wx0 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
-                float2 u10 = float2(((float)wx1 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
-                float2 u01 = float2(((float)wx0 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
-                float2 u11 = float2(((float)wx1 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
-
-                float2 q0 = isRgss ? (ruv + o0) : u00;
-                float2 q1 = isRgss ? (ruv + o1) : (colFirst ? u01 : u10);
-                float2 q2 = isRgss ? (ruv + o2) : u11;
-                float2 q3 = isRgss ? (ruv + o3) : (colFirst ? u10 : u01);
-
-                float4 s0 = float4(0.0, 0.0, 0.0, 1.0);
-                float4 s1 = float4(0.0, 0.0, 0.0, 1.0);
-                float4 s2 = float4(0.0, 0.0, 0.0, 1.0);
-                float4 s3 = float4(0.0, 0.0, 0.0, 1.0);
-                uint cTileIdx = tyC * 32u + txC;
-                uint cTileHdr = hdrC;
-                uint cKey = 0xFFFFFFFFu;
-                TexZeroDtBc1Palette cPal = (TexZeroDtBc1Palette)0;
-                uint cSym = 0u;
-
-                [loop] for (uint i = 0u; i < 4u; i++)
+                float4 c00, c10, c01, c11;
+                if (sameBlockFast)
                 {
-                    float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
-                    float4 sc = TexZeroDtFetchAvqUvCached(sUv, p, cTileIdx, cTileHdr, cKey, cPal, cSym);
-                    if (i == 0u) s0 = sc;
-                    else if (i == 1u) s1 = sc;
-                    else if (i == 2u) s2 = sc;
-                    else s3 = sc;
+                    // Phase 17: Same-4x4-block fast path (56.25% of fragments -> 1 block load, 0 header loads, 0 loop!)
+                    uint tileMask = (8u << lvlC) - 1u;
+                    uint blocksPerSide = 2u << lvlC;
+                    uint px0 = wx0 & tileMask;
+                    uint py0 = wy0 & tileMask;
+                    uint bIdx = (hdrC & 0x3FFFFFFFu) + (py0 >> 2u) * blocksPerSide + (px0 >> 2u);
+                    TexZeroDtBc1Palette pal;
+                    uint sym;
+                    TexZeroDtLoadAvqBlock(bIdx, p, pal, sym);
+                    uint lx0 = px0 & 3u, lx1 = wx1 & 3u, ly0 = py0 & 3u, ly1 = wy1 & 3u;
+                    c00 = TexZeroDtPickAvqTexel(pal, sym, lx0, ly0, p.useD4);
+                    c10 = TexZeroDtPickAvqTexel(pal, sym, lx1, ly0, p.useD4);
+                    c01 = TexZeroDtPickAvqTexel(pal, sym, lx0, ly1, p.useD4);
+                    c11 = TexZeroDtPickAvqTexel(pal, sym, lx1, ly1, p.useD4);
+                }
+                else
+                {
+                    bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+
+                    float2 u00 = float2(((float)wx0 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
+                    float2 u10 = float2(((float)wx1 + 0.5) * invRes, ((float)wy0 + 0.5) * invRes);
+                    float2 u01 = float2(((float)wx0 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
+                    float2 u11 = float2(((float)wx1 + 0.5) * invRes, ((float)wy1 + 0.5) * invRes);
+
+                    float2 q0 = isRgss ? (ruv + o0) : u00;
+                    float2 q1 = isRgss ? (ruv + o1) : (colFirst ? u01 : u10);
+                    float2 q2 = isRgss ? (ruv + o2) : u11;
+                    float2 q3 = isRgss ? (ruv + o3) : (colFirst ? u10 : u01);
+
+                    float4 s0 = float4(0.0, 0.0, 0.0, 1.0);
+                    float4 s1 = float4(0.0, 0.0, 0.0, 1.0);
+                    float4 s2 = float4(0.0, 0.0, 0.0, 1.0);
+                    float4 s3 = float4(0.0, 0.0, 0.0, 1.0);
+                    uint cTileIdx = tyC * 32u + txC;
+                    uint cTileHdr = hdrC;
+                    uint cKey = 0xFFFFFFFFu;
+                    TexZeroDtBc1Palette cPal = (TexZeroDtBc1Palette)0;
+                    uint cSym = 0u;
+
+                    [loop] for (uint i = 0u; i < 4u; i++)
+                    {
+                        float2 sUv = (i == 0u) ? q0 : ((i == 1u) ? q1 : ((i == 2u) ? q2 : q3));
+                        float4 sc = TexZeroDtFetchAvqUvCached(sUv, p, cTileIdx, cTileHdr, cKey, cPal, cSym);
+                        if (i == 0u) s0 = sc;
+                        else if (i == 1u) s1 = sc;
+                        else if (i == 2u) s2 = sc;
+                        else s3 = sc;
+                    }
+
+                    c00 = s0;
+                    c10 = isRgss ? s1 : (colFirst ? s3 : s1);
+                    c01 = isRgss ? s2 : (colFirst ? s1 : s3);
+                    c11 = isRgss ? s3 : s2;
                 }
 
                 if (isRgss)
                 {
-                    col = 0.25 * (s0 + s1 + s2 + s3);
+                    col = 0.25 * (c00 + c10 + c01 + c11);
                 }
                 else
                 {
-                    float4 c00 = s0;
-                    float4 c10 = colFirst ? s3 : s1;
-                    float4 c01 = colFirst ? s1 : s3;
-                    float4 c11 = s2;
                     col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
 
                     #if defined(LIL_PASS_FORWARD) && !defined(LIL_OUTLINE)
@@ -1056,31 +1129,45 @@ float3 TexZeroDtSampleBakedNormal(float2 uv, float bumpScale, uint flags)
         uint bpi = max((uint)round(_TZ_DT_SecBump1.z), 1u);
         uint idxMask = (1u << bpi) - 1u;
         uint blocksX = max((uint)round(_TZ_DT_SecBump1.w), 1u);
-        bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
-
-        float2 s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        uint cKey = 0xFFFFFFFFu;
-        TexZeroDtBc5Block cBlk = (TexZeroDtBc5Block)0;
-        [loop] for (uint i = 0u; i < 4u; i++)
+        float2 n00, n10, n01, n11;
+        if ((wx0 >> 2u) == (wx1 >> 2u) && (wy0 >> 2u) == (wy1 >> 2u))
         {
-            uint wx = (i == 0u) ? wx0 : ((i == 1u) ? (colFirst ? wx0 : wx1) : ((i == 2u) ? wx1 : (colFirst ? wx1 : wx0)));
-            uint wy = (i == 0u) ? wy0 : ((i == 1u) ? (colFirst ? wy1 : wy0) : ((i == 2u) ? wy1 : (colFirst ? wy0 : wy1)));
-            uint bIdx = (wy >> 2u) * blocksX + (wx >> 2u);
-            if (bIdx != cKey)
-            {
-                cKey = bIdx;
-                cBlk = TexZeroDtLoadBc5Block(bIdx, blkOff, isVq, idxOff, dictMax, bpi, idxMask);
-            }
-            float2 n = TexZeroDtPickBc5Normal(cBlk, wx & 3u, wy & 3u);
-            if (i == 0u) s0 = n;
-            else if (i == 1u) s1 = n;
-            else if (i == 2u) s2 = n;
-            else s3 = n;
+            // Phase 17: Same-4x4-block BC5 fast path (56.25% of fragments -> 1 block load, 0 loop!)
+            uint bIdx = (wy0 >> 2u) * blocksX + (wx0 >> 2u);
+            TexZeroDtBc5Block blk = TexZeroDtLoadBc5Block(bIdx, blkOff, isVq, idxOff, dictMax, bpi, idxMask);
+            uint lx0 = wx0 & 3u, lx1 = wx1 & 3u, ly0 = wy0 & 3u, ly1 = wy1 & 3u;
+            n00 = TexZeroDtPickBc5Normal(blk, lx0, ly0);
+            n10 = TexZeroDtPickBc5Normal(blk, lx1, ly0);
+            n01 = TexZeroDtPickBc5Normal(blk, lx0, ly1);
+            n11 = TexZeroDtPickBc5Normal(blk, lx1, ly1);
         }
-        float2 n00 = s0;
-        float2 n10 = colFirst ? s3 : s1;
-        float2 n01 = colFirst ? s1 : s3;
-        float2 n11 = s2;
+        else
+        {
+            bool colFirst = ((wy0 >> 2u) == (wy1 >> 2u));
+            float2 s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            uint cKey = 0xFFFFFFFFu;
+            TexZeroDtBc5Block cBlk = (TexZeroDtBc5Block)0;
+            [loop] for (uint i = 0u; i < 4u; i++)
+            {
+                uint wx = (i == 0u) ? wx0 : ((i == 1u) ? (colFirst ? wx0 : wx1) : ((i == 2u) ? wx1 : (colFirst ? wx1 : wx0)));
+                uint wy = (i == 0u) ? wy0 : ((i == 1u) ? (colFirst ? wy1 : wy0) : ((i == 2u) ? wy1 : (colFirst ? wy0 : wy1)));
+                uint bIdx = (wy >> 2u) * blocksX + (wx >> 2u);
+                if (bIdx != cKey)
+                {
+                    cKey = bIdx;
+                    cBlk = TexZeroDtLoadBc5Block(bIdx, blkOff, isVq, idxOff, dictMax, bpi, idxMask);
+                }
+                float2 n = TexZeroDtPickBc5Normal(cBlk, wx & 3u, wy & 3u);
+                if (i == 0u) s0 = n;
+                else if (i == 1u) s1 = n;
+                else if (i == 2u) s2 = n;
+                else s3 = n;
+            }
+            n00 = s0;
+            n10 = colFirst ? s3 : s1;
+            n01 = colFirst ? s1 : s3;
+            n11 = s2;
+        }
         xy = lerp(lerp(n00, n10, tx), lerp(n01, n11, tx), ty) * bumpScale;
     }
     else
