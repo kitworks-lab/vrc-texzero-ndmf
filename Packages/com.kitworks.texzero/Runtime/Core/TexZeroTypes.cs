@@ -572,13 +572,80 @@ namespace KitWorks.TexZero.Core
             }
 
             var dst = new RgbaImage(newWidth, newHeight);
+            float[] srcPix = Pixels;
+            float[] dstPix = dst.Pixels;
+            int srcW = Width;
+            int srcH = Height;
+
+            // Exact 2x downsample fast path (identical to bilinear at (x+0.5)/(W/2) -> 2x+0.5!)
+            if (srcW == newWidth * 2 && srcH == newHeight * 2)
+            {
+                int srcStride = srcW * 4;
+                for (int y = 0; y < newHeight; y++)
+                {
+                    int r0 = (y * 2) * srcStride;
+                    int r1 = r0 + srcStride;
+                    int dRow = y * newWidth * 4;
+                    for (int x = 0; x < newWidth; x++)
+                    {
+                        int x0 = x * 8;
+                        int x1 = x0 + 4;
+                        int o00 = r0 + x0, o10 = r0 + x1, o01 = r1 + x0, o11 = r1 + x1;
+                        int d = dRow + x * 4;
+                        dstPix[d]     = (srcPix[o00]     + srcPix[o10]     + srcPix[o01]     + srcPix[o11])     * 0.25f;
+                        dstPix[d + 1] = (srcPix[o00 + 1] + srcPix[o10 + 1] + srcPix[o01 + 1] + srcPix[o11 + 1]) * 0.25f;
+                        dstPix[d + 2] = (srcPix[o00 + 2] + srcPix[o10 + 2] + srcPix[o01 + 2] + srcPix[o11 + 2]) * 0.25f;
+                        dstPix[d + 3] = (srcPix[o00 + 3] + srcPix[o10 + 3] + srcPix[o01 + 3] + srcPix[o11 + 3]) * 0.25f;
+                    }
+                }
+                return dst;
+            }
+
+            // General fast bilinear resize with precomputed X offsets & weights (zero per-pixel Floor/Mod/Float4!)
+            var ix0Arr = new int[newWidth];
+            var ix1Arr = new int[newWidth];
+            var txArr = new float[newWidth];
+            float invNewW = 1f / newWidth;
+            for (int x = 0; x < newWidth; x++)
+            {
+                float u = (x + 0.5f) * invNewW;
+                float fx = u * srcW - 0.5f;
+                int x0 = (int)Math.Floor(fx);
+                txArr[x] = fx - x0;
+                ix0Arr[x] = Mod(x0, srcW) * 4;
+                ix1Arr[x] = Mod(x0 + 1, srcW) * 4;
+            }
+
+            float invNewH = 1f / newHeight;
+            int rowStride = srcW * 4;
             for (int y = 0; y < newHeight; y++)
             {
-                float v = (y + 0.5f) / newHeight;
+                float v = (y + 0.5f) * invNewH;
+                float fy = v * srcH - 0.5f;
+                int y0 = (int)Math.Floor(fy);
+                float ty = fy - y0;
+                float ity = 1f - ty;
+                int row0 = Mod(y0, srcH) * rowStride;
+                int row1 = Mod(y0 + 1, srcH) * rowStride;
+                int dRow = y * newWidth * 4;
+
                 for (int x = 0; x < newWidth; x++)
                 {
-                    float u = (x + 0.5f) / newWidth;
-                    dst.SetPixel(x, y, SampleBilinear(u, v));
+                    float tx = txArr[x];
+                    float itx = 1f - tx;
+                    float w00 = itx * ity;
+                    float w10 = tx * ity;
+                    float w01 = itx * ty;
+                    float w11 = tx * ty;
+                    int x0Off = ix0Arr[x];
+                    int x1Off = ix1Arr[x];
+                    int o00 = row0 + x0Off, o10 = row0 + x1Off;
+                    int o01 = row1 + x0Off, o11 = row1 + x1Off;
+                    int d = dRow + x * 4;
+                    dstPix[d]     = srcPix[o00]     * w00 + srcPix[o10]     * w10 + srcPix[o01]     * w01 + srcPix[o11]     * w11;
+                    dstPix[d + 1] = srcPix[o00 + 1] * w00 + srcPix[o10 + 1] * w10 + srcPix[o01 + 1] * w01 + srcPix[o11 + 1] * w11;
+                    dstPix[d + 2] = srcPix[o00 + 2] * w00 + srcPix[o10 + 2] * w10 + srcPix[o01 + 2] * w01 + srcPix[o11 + 2] * w11;
+                    dstPix[d + 3] = srcPix[o00 + 3] * w00 + srcPix[o10 + 3] * w10 + srcPix[o01 + 3] * w01 + srcPix[o11 + 3] * w11;
                 }
             }
             return dst;
@@ -588,15 +655,59 @@ namespace KitWorks.TexZero.Core
         {
             if (!crop.IsCropped) return ResizeBilinear(newWidth, newHeight);
             var dst = new RgbaImage(newWidth, newHeight);
+            float[] srcPix = Pixels;
+            float[] dstPix = dst.Pixels;
+            int srcW = Width;
+            int srcH = Height;
             float uMin = crop.UMin, vMin = crop.VMin;
             float cw = crop.Width, ch = crop.Height;
+
+            var ix0Arr = new int[newWidth];
+            var ix1Arr = new int[newWidth];
+            var txArr = new float[newWidth];
+            float invNewW = 1f / newWidth;
+            for (int x = 0; x < newWidth; x++)
+            {
+                float u = uMin + ((x + 0.5f) * invNewW) * cw;
+                if (u < 0f) u = 0f; else if (u > 1f) u = 1f;
+                float fx = u * srcW - 0.5f;
+                int x0 = (int)Math.Floor(fx);
+                txArr[x] = fx - x0;
+                ix0Arr[x] = ClampInt(x0, 0, srcW - 1) * 4;
+                ix1Arr[x] = ClampInt(x0 + 1, 0, srcW - 1) * 4;
+            }
+
+            float invNewH = 1f / newHeight;
+            int rowStride = srcW * 4;
             for (int y = 0; y < newHeight; y++)
             {
-                float v = vMin + ((y + 0.5f) / newHeight) * ch;
+                float v = vMin + ((y + 0.5f) * invNewH) * ch;
+                if (v < 0f) v = 0f; else if (v > 1f) v = 1f;
+                float fy = v * srcH - 0.5f;
+                int y0 = (int)Math.Floor(fy);
+                float ty = fy - y0;
+                float ity = 1f - ty;
+                int row0 = ClampInt(y0, 0, srcH - 1) * rowStride;
+                int row1 = ClampInt(y0 + 1, 0, srcH - 1) * rowStride;
+                int dRow = y * newWidth * 4;
+
                 for (int x = 0; x < newWidth; x++)
                 {
-                    float u = uMin + ((x + 0.5f) / newWidth) * cw;
-                    dst.SetPixel(x, y, SampleBilinearClamped(u, v));
+                    float tx = txArr[x];
+                    float itx = 1f - tx;
+                    float w00 = itx * ity;
+                    float w10 = tx * ity;
+                    float w01 = itx * ty;
+                    float w11 = tx * ty;
+                    int x0Off = ix0Arr[x];
+                    int x1Off = ix1Arr[x];
+                    int o00 = row0 + x0Off, o10 = row0 + x1Off;
+                    int o01 = row1 + x0Off, o11 = row1 + x1Off;
+                    int d = dRow + x * 4;
+                    dstPix[d]     = srcPix[o00]     * w00 + srcPix[o10]     * w10 + srcPix[o01]     * w01 + srcPix[o11]     * w11;
+                    dstPix[d + 1] = srcPix[o00 + 1] * w00 + srcPix[o10 + 1] * w10 + srcPix[o01 + 1] * w01 + srcPix[o11 + 1] * w11;
+                    dstPix[d + 2] = srcPix[o00 + 2] * w00 + srcPix[o10 + 2] * w10 + srcPix[o01 + 2] * w01 + srcPix[o11 + 2] * w11;
+                    dstPix[d + 3] = srcPix[o00 + 3] * w00 + srcPix[o10 + 3] * w10 + srcPix[o01 + 3] * w01 + srcPix[o11 + 3] * w11;
                 }
             }
             return dst;

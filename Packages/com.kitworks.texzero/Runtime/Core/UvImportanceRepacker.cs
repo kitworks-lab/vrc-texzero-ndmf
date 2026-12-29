@@ -822,29 +822,87 @@ namespace KitWorks.TexZero.Core
         private static Float4 SampleIslandPixel(
             RgbaImage src, UvRepackedIsland isl, int px, int py, float invDstW, float invDstH, int ss)
         {
+            float[] sp = src.Pixels;
+            int sw = src.Width;
+            int sh = src.Height;
+            int swM1 = sw - 1;
+            int shM1 = sh - 1;
+            int rowStride = sw * 4;
+            float origMinU = isl.OrigMinU, origMinV = isl.OrigMinV;
+            float origW = isl.OrigWidth, origH = isl.OrigHeight;
+            int dstX = isl.DstX, dstY = isl.DstY;
+
             if (ss <= 1)
             {
-                float u = isl.OrigMinU + ((px + 0.5f - isl.DstX) * invDstW) * isl.OrigWidth;
-                float v = isl.OrigMinV + ((py + 0.5f - isl.DstY) * invDstH) * isl.OrigHeight;
-                return src.SampleBilinearClamped(u, v);
+                float u = origMinU + ((px + 0.5f - dstX) * invDstW) * origW;
+                float v = origMinV + ((py + 0.5f - dstY) * invDstH) * origH;
+                return SampleBilinearClampedDirect(sp, sw, sh, swM1, shM1, rowStride, u, v);
             }
 
             float r = 0f, g = 0f, b = 0f, a = 0f;
             float invSs = 1f / ss;
             for (int sy = 0; sy < ss; sy++)
             {
-                float ly = (py + (sy + 0.5f) * invSs - isl.DstY) * invDstH;
-                float v = isl.OrigMinV + Clamp01(ly) * isl.OrigHeight;
+                float ly = (py + (sy + 0.5f) * invSs - dstY) * invDstH;
+                if (ly < 0f) ly = 0f; else if (ly > 1f) ly = 1f;
+                float v = origMinV + ly * origH;
+                if (v < 0f) v = 0f; else if (v > 1f) v = 1f;
+                float fy = v * sh - 0.5f;
+                int y0 = (int)Math.Floor(fy);
+                float ty = fy - y0;
+                float ity = 1f - ty;
+                int iy0 = y0 < 0 ? 0 : (y0 > shM1 ? shM1 : y0);
+                int iy1 = y0 + 1 < 0 ? 0 : (y0 + 1 > shM1 ? shM1 : y0 + 1);
+                int r0 = iy0 * rowStride;
+                int r1 = iy1 * rowStride;
+
                 for (int sx = 0; sx < ss; sx++)
                 {
-                    float lx = (px + (sx + 0.5f) * invSs - isl.DstX) * invDstW;
-                    float u = isl.OrigMinU + Clamp01(lx) * isl.OrigWidth;
-                    Float4 c = src.SampleBilinearClamped(u, v);
-                    r += c.X; g += c.Y; b += c.Z; a += c.W;
+                    float lx = (px + (sx + 0.5f) * invSs - dstX) * invDstW;
+                    if (lx < 0f) lx = 0f; else if (lx > 1f) lx = 1f;
+                    float u = origMinU + lx * origW;
+                    if (u < 0f) u = 0f; else if (u > 1f) u = 1f;
+                    float fx = u * sw - 0.5f;
+                    int x0 = (int)Math.Floor(fx);
+                    float tx = fx - x0;
+                    float itx = 1f - tx;
+                    int ix0 = (x0 < 0 ? 0 : (x0 > swM1 ? swM1 : x0)) * 4;
+                    int ix1 = (x0 + 1 < 0 ? 0 : (x0 + 1 > swM1 ? swM1 : x0 + 1)) * 4;
+                    float w00 = itx * ity, w10 = tx * ity, w01 = itx * ty, w11 = tx * ty;
+                    int o00 = r0 + ix0, o10 = r0 + ix1, o01 = r1 + ix0, o11 = r1 + ix1;
+                    r += sp[o00]     * w00 + sp[o10]     * w10 + sp[o01]     * w01 + sp[o11]     * w11;
+                    g += sp[o00 + 1] * w00 + sp[o10 + 1] * w10 + sp[o01 + 1] * w01 + sp[o11 + 1] * w11;
+                    b += sp[o00 + 2] * w00 + sp[o10 + 2] * w10 + sp[o01 + 2] * w01 + sp[o11 + 2] * w11;
+                    a += sp[o00 + 3] * w00 + sp[o10 + 3] * w10 + sp[o01 + 3] * w01 + sp[o11 + 3] * w11;
                 }
             }
             float invN = 1f / (ss * ss);
             return new Float4(r * invN, g * invN, b * invN, a * invN);
+        }
+
+        private static Float4 SampleBilinearClampedDirect(
+            float[] sp, int sw, int sh, int swM1, int shM1, int rowStride, float u, float v)
+        {
+            if (u < 0f) u = 0f; else if (u > 1f) u = 1f;
+            if (v < 0f) v = 0f; else if (v > 1f) v = 1f;
+            float fx = u * sw - 0.5f;
+            float fy = v * sh - 0.5f;
+            int x0 = (int)Math.Floor(fx);
+            int y0 = (int)Math.Floor(fy);
+            float tx = fx - x0;
+            float ty = fy - y0;
+            float itx = 1f - tx, ity = 1f - ty;
+            int ix0 = (x0 < 0 ? 0 : (x0 > swM1 ? swM1 : x0)) * 4;
+            int ix1 = (x0 + 1 < 0 ? 0 : (x0 + 1 > swM1 ? swM1 : x0 + 1)) * 4;
+            int r0 = (y0 < 0 ? 0 : (y0 > shM1 ? shM1 : y0)) * rowStride;
+            int r1 = (y0 + 1 < 0 ? 0 : (y0 + 1 > shM1 ? shM1 : y0 + 1)) * rowStride;
+            float w00 = itx * ity, w10 = tx * ity, w01 = itx * ty, w11 = tx * ty;
+            int o00 = r0 + ix0, o10 = r0 + ix1, o01 = r1 + ix0, o11 = r1 + ix1;
+            return new Float4(
+                sp[o00]     * w00 + sp[o10]     * w10 + sp[o01]     * w01 + sp[o11]     * w11,
+                sp[o00 + 1] * w00 + sp[o10 + 1] * w10 + sp[o01 + 1] * w01 + sp[o11 + 1] * w11,
+                sp[o00 + 2] * w00 + sp[o10 + 2] * w10 + sp[o01 + 2] * w01 + sp[o11 + 2] * w11,
+                sp[o00 + 3] * w00 + sp[o10 + 3] * w10 + sp[o01 + 3] * w01 + sp[o11 + 3] * w11);
         }
 
         private static void RasterizeTriangleMask(

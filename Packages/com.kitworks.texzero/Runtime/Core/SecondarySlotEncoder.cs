@@ -533,66 +533,87 @@ namespace KitWorks.TexZero.Core
             return new Float3(nx / len, ny / len, nz / len);
         }
 
-        private sealed class NormalCluster
+        private struct NormalClusterSlice
         {
-            public List<int> Members;
-            public float[] Centroid;
+            public int Start;
+            public int Count;
+            public int CentroidIdx;
             public double TotalSse;
         }
 
         private static float[][] ClusterNormalBlocks(float[] vecs, int count, int targetK, out int[] assignments, int refineIters)
         {
             assignments = new int[count];
-            var all = new List<int>(count);
-            for (int i = 0; i < count; i++) all.Add(i);
+            var perm = new int[count];
+            for (int i = 0; i < count; i++) perm[i] = i;
 
-            var clusters = new List<NormalCluster>(targetK);
-            clusters.Add(CreateNormalCluster(all, vecs));
+            var flatCentroids = new float[targetK * 32];
+            var slices = new NormalClusterSlice[targetK];
+            int kCount = 1;
+            slices[0] = CreateNormalSlice(perm, 0, count, 0, vecs, flatCentroids);
 
-            while (clusters.Count < targetK)
+            var tmpA = new float[32];
+            var tmpB = new float[32];
+
+            while (kCount < targetK)
             {
                 int best = -1;
                 double bestSse = 1e-7;
-                for (int c = 0; c < clusters.Count; c++)
+                for (int c = 0; c < kCount; c++)
                 {
-                    if (clusters[c].Members.Count >= 2 && clusters[c].TotalSse > bestSse)
+                    if (slices[c].Count >= 2 && slices[c].TotalSse > bestSse)
                     {
-                        bestSse = clusters[c].TotalSse;
+                        bestSse = slices[c].TotalSse;
                         best = c;
                     }
                 }
                 if (best < 0) break;
-                if (!SplitNormalCluster(clusters[best], vecs, out NormalCluster left, out NormalCluster right))
+
+                if (!SplitNormalSlice(perm, slices[best], kCount, vecs, flatCentroids, tmpA, tmpB, out NormalClusterSlice left, out NormalClusterSlice right))
                 {
-                    clusters[best].TotalSse = 0.0;
+                    slices[best].TotalSse = 0.0;
                     continue;
                 }
-                clusters[best] = left;
-                clusters.Add(right);
+                slices[best] = left;
+                slices[kCount] = right;
+                kCount++;
             }
 
-            int kCount = clusters.Count;
             var centroids = new float[kCount][];
             for (int c = 0; c < kCount; c++)
             {
-                centroids[c] = clusters[c].Centroid;
-                for (int m = 0; m < clusters[c].Members.Count; m++)
-                    assignments[clusters[c].Members[m]] = c;
+                centroids[c] = new float[32];
+                Array.Copy(flatCentroids, slices[c].CentroidIdx * 32, centroids[c], 0, 32);
+                int start = slices[c].Start;
+                int end = start + slices[c].Count;
+                for (int m = start; m < end; m++)
+                    assignments[perm[m]] = c;
             }
 
             if (refineIters > 0 && kCount > 1)
             {
+                const float InvSqrt2 = 0.70710678f;
                 var meanB = new float[count * 2];
+                var projB = new float[count];
                 for (int i = 0; i < count; i++)
                 {
                     float sx = 0f, sy = 0f;
                     int off = i * 32;
-                    for (int k = 0; k < 16; k++) { sx += vecs[off + k * 2]; sy += vecs[off + k * 2 + 1]; }
-                    meanB[i * 2] = sx * (1f / 16f);
-                    meanB[i * 2 + 1] = sy * (1f / 16f);
+                    for (int k = 0; k < 32; k += 2) { sx += vecs[off + k]; sy += vecs[off + k + 1]; }
+                    float mx = sx * (1f / 16f);
+                    float my = sy * (1f / 16f);
+                    meanB[i * 2] = mx;
+                    meanB[i * 2 + 1] = my;
+                    projB[i] = (mx + my) * InvSqrt2;
                 }
 
+                var flatC = new float[kCount * 32];
                 var meanC = new float[kCount * 2];
+                var projC = new float[kCount];
+                var order = new int[kCount];
+                var sortedProj = new float[kCount];
+                var sortedMean = new float[kCount * 2];
+                var sortedFlat = new float[kCount * 32];
                 var accum = new double[kCount * 32];
                 var counts = new int[kCount];
 
@@ -602,9 +623,34 @@ namespace KitWorks.TexZero.Core
                     {
                         float sx = 0f, sy = 0f;
                         float[] cen = centroids[c];
-                        for (int k = 0; k < 16; k++) { sx += cen[k * 2]; sy += cen[k * 2 + 1]; }
-                        meanC[c * 2] = sx * (1f / 16f);
-                        meanC[c * 2 + 1] = sy * (1f / 16f);
+                        int cOff = c * 32;
+                        for (int k = 0; k < 32; k += 2)
+                        {
+                            float vx = cen[k], vy = cen[k + 1];
+                            flatC[cOff + k] = vx;
+                            flatC[cOff + k + 1] = vy;
+                            sx += vx; sy += vy;
+                        }
+                        float mx = sx * (1f / 16f);
+                        float my = sy * (1f / 16f);
+                        meanC[c * 2] = mx;
+                        meanC[c * 2 + 1] = my;
+                        projC[c] = (mx + my) * InvSqrt2;
+                        order[c] = c;
+                    }
+
+                    Array.Sort(order, (a, b) =>
+                    {
+                        int cmp = projC[a].CompareTo(projC[b]);
+                        return cmp != 0 ? cmp : a.CompareTo(b);
+                    });
+                    for (int s = 0; s < kCount; s++)
+                    {
+                        int c = order[s];
+                        sortedProj[s] = projC[c];
+                        sortedMean[s * 2] = meanC[c * 2];
+                        sortedMean[s * 2 + 1] = meanC[c * 2 + 1];
+                        Array.Copy(flatC, c * 32, sortedFlat, s * 32, 32);
                     }
 
                     Array.Clear(accum, 0, accum.Length);
@@ -615,17 +661,53 @@ namespace KitWorks.TexZero.Core
                     {
                         int off = i * 32;
                         float mbx = meanB[i * 2], mby = meanB[i * 2 + 1];
+                        float pb = projB[i];
                         int bestC = assignments[i];
-                        float bestD = Dist32(vecs, off, centroids[bestC]);
+                        float bestD = Dist32Flat(vecs, off, flatC, bestC * 32);
 
-                        for (int c = 0; c < kCount; c++)
+                        int lo = 0, hi = kCount - 1;
+                        while (lo < hi)
                         {
-                            float dmx = mbx - meanC[c * 2];
-                            float dmy = mby - meanC[c * 2 + 1];
-                            // Exact Jensen lower bound: 16 * ||mean(X) - mean(C)||^2 <= ||X - C||^2
-                            if (16f * (dmx * dmx + dmy * dmy) >= bestD) continue;
-                            float d = Dist32(vecs, off, centroids[c]);
-                            if (d < bestD) { bestD = d; bestC = c; }
+                            int mid = (lo + hi) >> 1;
+                            if (sortedProj[mid] < pb) lo = mid + 1;
+                            else hi = mid;
+                        }
+
+                        int l = lo - 1, r = lo;
+                        while (l >= 0 || r < kCount)
+                        {
+                            if (r < kCount)
+                            {
+                                float dp = sortedProj[r] - pb;
+                                if (16f * dp * dp >= bestD) { r = kCount; }
+                                else
+                                {
+                                    float dmx = mbx - sortedMean[r * 2];
+                                    float dmy = mby - sortedMean[r * 2 + 1];
+                                    if (16f * (dmx * dmx + dmy * dmy) < bestD)
+                                    {
+                                        float d = Dist32FlatEarly(vecs, off, sortedFlat, r * 32, bestD);
+                                        if (d < bestD) { bestD = d; bestC = order[r]; }
+                                    }
+                                    r++;
+                                }
+                            }
+                            if (l >= 0)
+                            {
+                                float dp = pb - sortedProj[l];
+                                if (16f * dp * dp >= bestD) { l = -1; }
+                                else
+                                {
+                                    float dmx = mbx - sortedMean[l * 2];
+                                    float dmy = mby - sortedMean[l * 2 + 1];
+                                    if (16f * (dmx * dmx + dmy * dmy) < bestD)
+                                    {
+                                        float d = Dist32FlatEarly(vecs, off, sortedFlat, l * 32, bestD);
+                                        if (d < bestD) { bestD = d; bestC = order[l]; }
+                                    }
+                                    l--;
+                                }
+                            }
                         }
 
                         if (bestC != assignments[i]) { assignments[i] = bestC; changed++; }
@@ -640,7 +722,8 @@ namespace KitWorks.TexZero.Core
                         {
                             float inv = 1f / counts[c];
                             int cOff = c * 32;
-                            for (int d = 0; d < 32; d++) centroids[c][d] = (float)(accum[cOff + d] * inv);
+                            float[] cen = centroids[c];
+                            for (int d = 0; d < 32; d++) cen[d] = (float)(accum[cOff + d] * inv);
                         }
                     }
                     if (changed == 0) break;
@@ -650,74 +733,101 @@ namespace KitWorks.TexZero.Core
             return centroids;
         }
 
-        private static NormalCluster CreateNormalCluster(List<int> members, float[] vecs)
+        private static NormalClusterSlice CreateNormalSlice(int[] perm, int start, int count, int cenIdx, float[] vecs, float[] flatCentroids)
         {
-            var cen = new float[32];
-            int n = members.Count;
-            if (n == 0) return new NormalCluster { Members = members, Centroid = cen, TotalSse = 0.0 };
-            for (int m = 0; m < n; m++)
+            int cOff = cenIdx * 32;
+            Array.Clear(flatCentroids, cOff, 32);
+            if (count == 0) return new NormalClusterSlice { Start = start, Count = 0, CentroidIdx = cenIdx, TotalSse = 0.0 };
+            int end = start + count;
+            for (int m = start; m < end; m++)
             {
-                int off = members[m] * 32;
-                for (int d = 0; d < 32; d++) cen[d] += vecs[off + d];
+                int off = perm[m] * 32;
+                for (int d = 0; d < 32; d++) flatCentroids[cOff + d] += vecs[off + d];
             }
-            float inv = 1f / n;
-            for (int d = 0; d < 32; d++) cen[d] *= inv;
+            float inv = 1f / count;
+            for (int d = 0; d < 32; d++) flatCentroids[cOff + d] *= inv;
             double sse = 0.0;
-            for (int m = 0; m < n; m++) sse += Dist32(vecs, members[m] * 32, cen);
-            return new NormalCluster { Members = members, Centroid = cen, TotalSse = sse };
+            for (int m = start; m < end; m++) sse += Dist32Flat(vecs, perm[m] * 32, flatCentroids, cOff);
+            return new NormalClusterSlice { Start = start, Count = count, CentroidIdx = cenIdx, TotalSse = sse };
         }
 
-        private static bool SplitNormalCluster(NormalCluster target, float[] vecs, out NormalCluster left, out NormalCluster right)
+        private static bool SplitNormalSlice(
+            int[] perm, NormalClusterSlice target, int rightCenIdx, float[] vecs, float[] flatCentroids,
+            float[] cA, float[] cB, out NormalClusterSlice left, out NormalClusterSlice right)
         {
-            List<int> mem = target.Members;
-            int n = mem.Count;
-            int seedA = mem[0];
+            int start = target.Start;
+            int n = target.Count;
+            int end = start + n;
+            int cenOff = target.CentroidIdx * 32;
+            int step = n > 1024 ? (n / 512) : 1;
+
+            int seedA = perm[start];
             float bestDA = -1f;
-            for (int i = 0; i < n; i++)
+            for (int i = start; i < end; i += step)
             {
-                float d = Dist32(vecs, mem[i] * 32, target.Centroid);
-                if (d > bestDA) { bestDA = d; seedA = mem[i]; }
+                float d = Dist32Flat(vecs, perm[i] * 32, flatCentroids, cenOff);
+                if (d > bestDA) { bestDA = d; seedA = perm[i]; }
             }
-            if (bestDA < 1e-8f) { left = right = null; return false; }
+            if (bestDA < 1e-8f) { left = right = default; return false; }
 
             int seedB = seedA;
             float bestDB = -1f;
             int offA = seedA * 32;
-            for (int i = 0; i < n; i++)
+            for (int i = start; i < end; i += step)
             {
-                float d = Dist32(vecs, mem[i] * 32, vecs, offA);
-                if (d > bestDB) { bestDB = d; seedB = mem[i]; }
+                float d = Dist32Flat(vecs, perm[i] * 32, vecs, offA);
+                if (d > bestDB) { bestDB = d; seedB = perm[i]; }
             }
-            if (bestDB < 1e-8f) { left = right = null; return false; }
+            if (bestDB < 1e-8f) { left = right = default; return false; }
 
-            var cA = new float[32];
-            var cB = new float[32];
             Array.Copy(vecs, seedA * 32, cA, 0, 32);
             Array.Copy(vecs, seedB * 32, cB, 0, 32);
 
-            var listA = new List<int>(n / 2 + 1);
-            var listB = new List<int>(n / 2 + 1);
-            for (int it = 0; it < 2; it++)
+            // Iteration 0: update cA, cB (using strided sample when very large)
+            Span<float> accA = stackalloc float[32];
+            Span<float> accB = stackalloc float[32];
+            int cntA = 0, cntB = 0;
+            for (int i = start; i < end; i += step)
             {
-                listA.Clear(); listB.Clear();
-                for (int i = 0; i < n; i++)
+                int off = perm[i] * 32;
+                if (Dist32(vecs, off, cA) <= Dist32(vecs, off, cB))
                 {
-                    int idx = mem[i];
-                    if (Dist32(vecs, idx * 32, cA) <= Dist32(vecs, idx * 32, cB)) listA.Add(idx);
-                    else listB.Add(idx);
+                    cntA++;
+                    for (int d = 0; d < 32; d++) accA[d] += vecs[off + d];
                 }
-                if (listA.Count == 0 || listB.Count == 0) { left = right = null; return false; }
-                if (it == 0)
+                else
                 {
-                    Array.Clear(cA, 0, 32); Array.Clear(cB, 0, 32);
-                    for (int i = 0; i < listA.Count; i++) { int o = listA[i] * 32; for (int d = 0; d < 32; d++) cA[d] += vecs[o + d]; }
-                    for (int i = 0; i < listB.Count; i++) { int o = listB[i] * 32; for (int d = 0; d < 32; d++) cB[d] += vecs[o + d]; }
-                    float invA = 1f / listA.Count, invB = 1f / listB.Count;
-                    for (int d = 0; d < 32; d++) { cA[d] *= invA; cB[d] *= invB; }
+                    cntB++;
+                    for (int d = 0; d < 32; d++) accB[d] += vecs[off + d];
                 }
             }
-            left = CreateNormalCluster(listA, vecs);
-            right = CreateNormalCluster(listB, vecs);
+            if (cntA > 0 && cntB > 0)
+            {
+                float invA = 1f / cntA, invB = 1f / cntB;
+                for (int d = 0; d < 32; d++) { cA[d] = accA[d] * invA; cB[d] = accB[d] * invB; }
+            }
+
+            // Final exact in-place partition in perm[start..end)
+            int writeLeft = start;
+            for (int i = start; i < end; i++)
+            {
+                int idx = perm[i];
+                int off = idx * 32;
+                if (Dist32(vecs, off, cA) <= Dist32(vecs, off, cB))
+                {
+                    int tmp = perm[writeLeft];
+                    perm[writeLeft] = idx;
+                    perm[i] = tmp;
+                    writeLeft++;
+                }
+            }
+
+            int leftCount = writeLeft - start;
+            int rightCount = n - leftCount;
+            if (leftCount == 0 || rightCount == 0) { left = right = default; return false; }
+
+            left = CreateNormalSlice(perm, start, leftCount, target.CentroidIdx, vecs, flatCentroids);
+            right = CreateNormalSlice(perm, writeLeft, rightCount, rightCenIdx, vecs, flatCentroids);
             return true;
         }
 
@@ -728,10 +838,19 @@ namespace KitWorks.TexZero.Core
             return sum;
         }
 
-        private static float Dist32(float[] a, int offA, float[] b, int offB)
+        private static float Dist32Flat(float[] a, int offA, float[] b, int offB)
         {
             float sum = 0f;
             for (int d = 0; d < 32; d++) { float diff = a[offA + d] - b[offB + d]; sum += diff * diff; }
+            return sum;
+        }
+
+        private static float Dist32FlatEarly(float[] a, int offA, float[] b, int offB, float limit)
+        {
+            float sum = 0f;
+            for (int d = 0; d < 16; d++) { float diff = a[offA + d] - b[offB + d]; sum += diff * diff; }
+            if (sum >= limit) return sum;
+            for (int d = 16; d < 32; d++) { float diff = a[offA + d] - b[offB + d]; sum += diff * diff; }
             return sum;
         }
 
