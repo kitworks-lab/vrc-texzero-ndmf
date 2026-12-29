@@ -440,6 +440,8 @@ namespace KitWorks.TexZero.Core
 @"            #define LIL_FEATURE_ANIMATE_MAIN_UV
             #define LIL_FEATURE_MAIN_TONE_CORRECTION
             #define LIL_FEATURE_MAIN_GRADATION_MAP
+            #define LIL_FEATURE_MainGradationTex
+            #define LIL_FEATURE_MainColorAdjustMask
             #define LIL_FEATURE_ALPHAMASK
             #define LIL_FEATURE_SHADOW
             #define LIL_FEATURE_RECEIVE_SHADOW

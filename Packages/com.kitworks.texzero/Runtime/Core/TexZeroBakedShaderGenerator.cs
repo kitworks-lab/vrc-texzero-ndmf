@@ -1078,8 +1078,18 @@ namespace KitWorks.TexZero.Core
         {
             var sb = new StringBuilder(1024);
             if ((f & BakedLilFeatureMask.AnimateMainUv) != 0) sb.AppendLine("            #define LIL_FEATURE_ANIMATE_MAIN_UV");
-            if ((f & BakedLilFeatureMask.MainToneCorrection) != 0) sb.AppendLine("            #define LIL_FEATURE_MAIN_TONE_CORRECTION");
-            if ((f & BakedLilFeatureMask.MainGradationMap) != 0) sb.AppendLine("            #define LIL_FEATURE_MAIN_GRADATION_MAP");
+            if ((f & BakedLilFeatureMask.MainToneCorrection) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_MAIN_TONE_CORRECTION");
+                sb.AppendLine("            #define LIL_FEATURE_MainColorAdjustMask");
+            }
+            if ((f & BakedLilFeatureMask.MainGradationMap) != 0)
+            {
+                sb.AppendLine("            #define LIL_FEATURE_MAIN_GRADATION_MAP");
+                sb.AppendLine("            #define LIL_FEATURE_MainGradationTex");
+                if ((f & BakedLilFeatureMask.MainToneCorrection) == 0)
+                    sb.AppendLine("            #define LIL_FEATURE_MainColorAdjustMask");
+            }
             bool hasMain2nd = (f & BakedLilFeatureMask.Main2nd) != 0;
             bool hasMain3rd = (f & BakedLilFeatureMask.Main3rd) != 0;
             if (hasMain2nd || hasMain3rd)
