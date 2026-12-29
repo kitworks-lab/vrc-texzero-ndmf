@@ -4967,5 +4967,279 @@ namespace KitWorks.TexZero.Tests
                 Shader.SetGlobalTexture("_AudioTexture", null);
             }
         }
+
+        [Test]
+        public void Phase17_MainColorAdjustMask_PreventsHsvgHueLeakIntoMaskedPastelCheeks()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            // Pastel rosy pink cheek on left half (mask=0: MUST NOT shift hue) and soft violet iris on right half (mask=1: MUST shift by HSVG)
+            var faceImg = new RgbaImage(256, 256);
+            var adjustMaskImg = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+            {
+                for (int x = 0; x < 256; x++)
+                {
+                    // Rosy pastel pink cheek tone matching anime face blush
+                    faceImg.SetPixel(x, y, new Float4(0.99f, 0.80f, 0.85f, 1f));
+                    float m = x >= 128 ? 1f : 0f;
+                    adjustMaskImg.SetPixel(x, y, new Float4(m, m, m, 1f));
+                }
+            }
+            Texture2D faceTex = CreateTexture(faceImg, "P17PastelFace");
+            Texture2D adjustMaskTex = CreateTexture(adjustMaskImg, "P17ColorAdjustMask");
+
+            Material MakeFaceMat(string name)
+            {
+                Material m = CreateLilMaterial(lilOpaque, name, faceTex);
+                m.SetFloat("_AsUnlit", 1f);
+                // Exact Chocolat_Face_kaihen HSVG hue shift (+0.082 = +30 deg toward warm yellow-peach!)
+                m.SetVector("_MainTexHSVG", new Vector4(0.082f, 1f, 1f, 1f));
+                m.SetTexture("_MainColorAdjustMask", adjustMaskTex);
+                return m;
+            }
+
+            Mesh quad = CreateUnityQuadMesh(8, "P17CheekQuad");
+            Material refMat = MakeFaceMat("P17CheekRef");
+
+            // DataTex 60KB
+            var avDt = new GameObject("P17CheekDtAvatar");
+            _createdObjects.Add(avDt);
+            Renderer rDt = AddQuadChild(avDt, "FaceMesh", quad, MakeFaceMat("P17CheekDt"));
+            var optDt = avDt.AddComponent<TexZeroAvatarOptimizer>();
+            optDt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optDt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            optDt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+            optDt.EnableImportanceUvRepack = true;
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avDt);
+
+            Assert.AreEqual("TexZero/lilToonDataTex", rDt.sharedMaterial.shader.name);
+            Assert.IsNotNull(rDt.sharedMaterial.GetTexture("_MainColorAdjustMask"), "_MainColorAdjustMask MUST be preserved!");
+
+            RgbaImage imgRef = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, refMat, 256);
+            RgbaImage imgDt = TexZeroBenchmarkRunner.RenderMeshWithMaterial(rDt.GetComponent<MeshFilter>().sharedMesh, rDt.sharedMaterial, 256);
+
+            // Sample masked-out left cheek (x=64, y=128) and unmasked right eye (x=192, y=128)
+            Float4 refCheek = imgRef.GetPixel(64, 128);
+            Float4 dtCheek = imgDt.GetPixel(64, 128);
+            Float4 refEye = imgRef.GetPixel(192, 128);
+            Float4 dtEye = imgDt.GetPixel(192, 128);
+
+            // Cheek warmth metric: (G - B) jumps strongly positive when +0.082 hue leaks into pink cheeks!
+            float refGb = refCheek.Y - refCheek.Z;
+            float dtGb = dtCheek.Y - dtCheek.Z;
+            QualityMetrics qAll = ImageMetrics.Compute(imgRef, imgDt);
+            Debug.Log($"[Phase17 MainColorAdjustMask] PSNR={qAll.PsnrRgbDb:F2}dB | RefCheek=({refCheek.X:F3},{refCheek.Y:F3},{refCheek.Z:F3}) DtCheek=({dtCheek.X:F3},{dtCheek.Y:F3},{dtCheek.Z:F3}) | d(G-B)={dtGb - refGb:+0.000;-0.000} | RefEye=({refEye.X:F3},{refEye.Y:F3},{refEye.Z:F3}) DtEye=({dtEye.X:F3},{dtEye.Y:F3},{dtEye.Z:F3})");
+
+            Assert.Less(Mathf.Abs(dtGb - refGb), 0.02f, $"HSVG hue shift leaked into masked-out pastel cheek! Ref=({refCheek.X:F3},{refCheek.Y:F3},{refCheek.Z:F3}) vs Dt=({dtCheek.X:F3},{dtCheek.Y:F3},{dtCheek.Z:F3})");
+            Assert.Greater(qAll.PsnrRgbDb, 36.0, $"MainColorAdjustMask 3D parity too low: {qAll.PsnrRgbDb:F2}dB");
+        }
+
+        [Test]
+        public void Phase17_Native2048_L3_GpuDecodeParity_And_512KB_DataTex_Exceeds1024OnFine2048Pattern()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            // Real 2048x2048 fine plaid texture so native L3 (64x64/tile) beats 1024px L2 clearly on GPU
+            RgbaImage srcImg2048 = ProceduralTextureFactory.CreatePlaidPattern(2048);
+            Texture2D tex2048 = CreateTexture(srcImg2048, "P17Plaid2048");
+            Mesh quad = CreateUnityQuadMesh(4, "P17Quad2048");
+
+            Material refMat = CreateLilMaterial(lilOpaque, "P17Ref2048", tex2048);
+            refMat.SetFloat("_AsUnlit", 1f);
+            RgbaImage refGpu = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, refMat, 1024);
+            RgbaImage refZoom = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, refMat, 256, new Vector2(0.0f, 0.0f), 0.125f);
+
+            (double psnr, double zoomPsnr, int dtW, int dtH) RunCase(
+                string tag, TexZeroMode mode, TexZeroDataTexBudget budget, TexZeroMaxSourceResolution maxRes)
+            {
+                var av = new GameObject("P17Av_" + tag);
+                _createdObjects.Add(av);
+                Material mat = CreateLilMaterial(lilOpaque, "P17Mat_" + tag, tex2048);
+                mat.SetFloat("_AsUnlit", 1f);
+                Renderer r = AddQuadChild(av, "Quad", quad, mat);
+
+                var opt = av.AddComponent<TexZeroAvatarOptimizer>();
+                opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                opt.DefaultMainTexMode = mode;
+                opt.DataTexBudget = budget;
+                opt.DataTexMaxSourceResolution = maxRes;
+                opt.EnableImportanceUvRepack = false;
+                opt.DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
+                opt.GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
+                opt.EnableCrispColorBoundary = false;
+
+                TexZeroEncodingCache.Clear();
+                AvatarProcessor.ProcessAvatar(av);
+
+                Material conv = r.sharedMaterial;
+                Assert.AreEqual("TexZero/lilToonDataTex", conv.shader.name);
+                AssertZeroShaderErrorsAndWarnings(conv.shader);
+                var dtTex = conv.GetTexture("_TZ_DataTex") as Texture2D;
+                Assert.IsNotNull(dtTex, $"{tag}: _TZ_DataTex must be assigned!");
+
+                RgbaImage gpu = TexZeroBenchmarkRunner.RenderMeshWithMaterial(r.GetComponent<MeshFilter>().sharedMesh, conv, 1024);
+                RgbaImage zoom = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(r.GetComponent<MeshFilter>().sharedMesh, conv, 256, new Vector2(0.0f, 0.0f), 0.125f);
+                QualityMetrics q = ImageMetrics.Compute(refGpu, gpu);
+                QualityMetrics qz = ImageMetrics.Compute(refZoom, zoom);
+                Debug.Log($"[Phase17 GPU 2048 {tag}] DataTex={dtTex.width}x{dtTex.height} ({dtTex.width * dtTex.height * 4 / 1024}KB) | Full={q.PsnrRgbDb:F2}dB(SSIM {q.Ssim:F4}) | 4xZoom={qz.PsnrRgbDb:F2}dB");
+                return (q.PsnrRgbDb, qz.PsnrRgbDb, dtTex.width, dtTex.height);
+            }
+
+            var avq256_1024 = RunCase("AVQ_256_1024", TexZeroMode.AdaptiveVqBc1DataTex, TexZeroDataTexBudget.Budget256KB, TexZeroMaxSourceResolution.Max1024);
+            var avq512_2048 = RunCase("AVQ_512_2048", TexZeroMode.AdaptiveVqBc1DataTex, TexZeroDataTexBudget.Budget512KB, TexZeroMaxSourceResolution.Max2048);
+            var res256_1024 = RunCase("RES_256_1024", TexZeroMode.YCoCgResidualDataTex, TexZeroDataTexBudget.Budget256KB, TexZeroMaxSourceResolution.Max1024);
+            var res512_2048 = RunCase("RES_512_2048", TexZeroMode.YCoCgResidualDataTex, TexZeroDataTexBudget.Budget512KB, TexZeroMaxSourceResolution.Max2048);
+
+            // 512KB DataTex must span > 256 rows (> 65,536 words) and decode cleanly without offset wrap!
+            Assert.Greater(avq512_2048.dtH, 256, "AVQ 512KB should span > 256 rows (>65,536 uint words) on GPU!");
+            Assert.Greater(res512_2048.dtH, 256, "YCoCg 512KB should span > 256 rows (>65,536 uint words) on GPU!");
+            Assert.Greater(avq512_2048.zoomPsnr, avq256_1024.zoomPsnr + 0.5, "AVQ 512KB (2048 L3) 4x zoom GPU PSNR should exceed 256KB (1024)!");
+            Assert.Greater(res512_2048.zoomPsnr, res256_1024.zoomPsnr + 0.5, "YCoCg 512KB (2048 L3) 4x zoom GPU PSNR should exceed 256KB (1024)!");
+        }
+
+        [Test]
+        public void Phase17_Budget512KB_MaxSourceResolution_E2E_PrefabRoundtrip_And_SessionCacheHit()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            Texture2D tex = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(512), "P17RoundtripTex");
+            Mesh quad = CreateUnityQuadMesh(4, "P17RoundtripQuad");
+
+            var srcGo = new GameObject("P17PrefabSrc");
+            _createdObjects.Add(srcGo);
+            Material mat = CreateLilMaterial(lilOpaque, "P17RoundtripMat", tex);
+            AddQuadChild(srcGo, "Body", quad, mat);
+            var opt = srcGo.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            opt.DataTexBudget = TexZeroDataTexBudget.Budget512KB;
+            opt.DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max2048;
+
+            string prefabPath = TempAssetDir + "/P17Budget512Prefab.prefab";
+            Directory.CreateDirectory(TempAssetDir);
+            GameObject saved = PrefabUtility.SaveAsPrefabAsset(srcGo, prefabPath);
+            Assert.IsNotNull(saved);
+
+            GameObject loadedPrefabInst = UnityEngine.Object.Instantiate(saved);
+            _createdObjects.Add(loadedPrefabInst);
+            try
+            {
+                // Verify Prefab serialization roundtrip preserves Phase 17 settings
+                var optSaved = loadedPrefabInst.GetComponent<TexZeroAvatarOptimizer>();
+                Assert.AreEqual(TexZeroDataTexBudget.Budget512KB, optSaved.DataTexBudget);
+                Assert.AreEqual(TexZeroMaxSourceResolution.Max2048, optSaved.DataTexMaxSourceResolution);
+
+                // Verify E2E cold encode + warm session cache hit on two identical runtime avatars
+                GameObject MakeRunAvatar(string name)
+                {
+                    var go = new GameObject(name);
+                    _createdObjects.Add(go);
+                    AddQuadChild(go, "Body", quad, CreateLilMaterial(lilOpaque, "P17CacheMat", tex));
+                    var o = go.AddComponent<TexZeroAvatarOptimizer>();
+                    o.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                    o.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+                    o.DataTexBudget = TexZeroDataTexBudget.Budget512KB;
+                    o.DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max2048;
+                    return go;
+                }
+                GameObject inst1 = MakeRunAvatar("P17Run1");
+                GameObject inst2 = MakeRunAvatar("P17Run2");
+
+                // Run 1: Cold encode
+                TexZeroEncodingCache.Clear();
+                var swCold = System.Diagnostics.Stopwatch.StartNew();
+                AvatarProcessor.ProcessAvatar(inst1);
+                swCold.Stop();
+
+                // Run 2: Same content + settings -> must hit TexZeroEncodingCache cleanly and produce identical DataTex!
+                var swWarm = System.Diagnostics.Stopwatch.StartNew();
+                AvatarProcessor.ProcessAvatar(inst2);
+                swWarm.Stop();
+
+                var dt1 = inst1.GetComponentInChildren<Renderer>().sharedMaterial.GetTexture("_TZ_DataTex") as Texture2D;
+                var dt2 = inst2.GetComponentInChildren<Renderer>().sharedMaterial.GetTexture("_TZ_DataTex") as Texture2D;
+                Assert.IsNotNull(dt1);
+                Assert.IsNotNull(dt2);
+                Assert.AreEqual(dt1.width, dt2.width);
+                Assert.AreEqual(dt1.height, dt2.height);
+                byte[] b1 = dt1.GetRawTextureData();
+                byte[] b2 = dt2.GetRawTextureData();
+                Assert.AreEqual(b1.Length, b2.Length);
+                for (int i = 0; i < b1.Length; i++) Assert.AreEqual(b1[i], b2[i]);
+
+                Debug.Log($"[Phase17 SessionCache] Cold={swCold.Elapsed.TotalMilliseconds:F1}ms -> WarmCacheHit={swWarm.Elapsed.TotalMilliseconds:F1}ms (len={b1.Length}B)");
+                Assert.Less(swWarm.Elapsed.TotalMilliseconds, swCold.Elapsed.TotalMilliseconds,
+                    "Second NDMF run with identical texture+settings should hit session cache and finish faster than cold run!");
+            }
+            finally
+            {
+                AssetDatabase.DeleteAsset(prefabPath);
+            }
+        }
+
+        [Test]
+        public void Phase17_DataTex_All12FixedShaders_ZeroErrZeroWarn_VariantCount68_And_WarmFxcUnder3s()
+        {
+            Shader[] all12 =
+            {
+                TexZeroShaderResolver.FindFixedShader(LilToonRenderVariant.Opaque),
+                TexZeroShaderResolver.FindFixedShader(LilToonRenderVariant.OpaqueOutline),
+                TexZeroShaderResolver.FindFixedShader(LilToonRenderVariant.Cutout),
+                TexZeroShaderResolver.FindFixedShader(LilToonRenderVariant.CutoutOutline),
+                TexZeroShaderResolver.FindFixedShader(LilToonRenderVariant.Transparent),
+                TexZeroShaderResolver.FindFixedShader(LilToonRenderVariant.TransparentOutline),
+                TexZeroShaderResolver.FindDataTexShader(LilToonRenderVariant.Opaque),
+                TexZeroShaderResolver.FindDataTexShader(LilToonRenderVariant.OpaqueOutline),
+                TexZeroShaderResolver.FindDataTexShader(LilToonRenderVariant.Cutout),
+                TexZeroShaderResolver.FindDataTexShader(LilToonRenderVariant.CutoutOutline),
+                TexZeroShaderResolver.FindDataTexShader(LilToonRenderVariant.Transparent),
+                TexZeroShaderResolver.FindDataTexShader(LilToonRenderVariant.TransparentOutline)
+            };
+            for (int i = 0; i < all12.Length; i++)
+            {
+                Assert.IsNotNull(all12[i], $"Missing fixed shader #{i}");
+                AssertZeroShaderErrorsAndWarnings(all12[i]);
+            }
+
+            // Verify heaviest DataTex shader variant count == 68 (+0) and Warm FXC < 3.0s
+            Shader heavyDt = TexZeroShaderResolver.FindDataTexShader(LilToonRenderVariant.TransparentOutline);
+            string shaderPath = AssetDatabase.GetAssetPath(heavyDt);
+            string outDir = Path.Combine(Path.GetTempPath(), "TexZeroP17WarmFxcTest_" + Guid.NewGuid().ToString("N"));
+            bool prevStrip = TexZeroShaderVariantStripper.Enabled;
+            bool prevLow = TexZeroShaderVariantStripper.StripLowPriorityAddVariants;
+            try
+            {
+                Directory.CreateDirectory(outDir);
+                TexZeroShaderVariantStripper.Enabled = true;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = true;
+
+                var builds = new[] { new AssetBundleBuild { assetBundleName = "p17_dt_fxc", assetNames = new[] { shaderPath } } };
+                // Warmup build (ensures ShaderCache is populated)
+                BuildPipeline.BuildAssetBundles(outDir, builds, BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle, BuildTarget.StandaloneWindows64);
+
+                // Measured Warm FXC build
+                TexZeroShaderVariantStripper.ResetStats();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                BuildPipeline.BuildAssetBundles(outDir, builds, BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle, BuildTarget.StandaloneWindows64);
+                sw.Stop();
+
+                int kept = TexZeroShaderVariantStripper.LastBuildRemainingVariants;
+                double warmSec = sw.Elapsed.TotalSeconds;
+                Debug.Log($"[Phase17 FXC Check] {heavyDt.name}: WarmFXC={warmSec:F2}s, Variants={kept}");
+                Assert.AreEqual(68, kept, $"Expected exactly 68 variants (+0), got {kept}");
+                Assert.Less(warmSec, 3.0, $"Warm FXC exceeded 3.0s invariant: {warmSec:F2}s");
+            }
+            finally
+            {
+                TexZeroShaderVariantStripper.Enabled = prevStrip;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = prevLow;
+                if (Directory.Exists(outDir)) { try { Directory.Delete(outDir, true); } catch { } }
+            }
+        }
     }
 }

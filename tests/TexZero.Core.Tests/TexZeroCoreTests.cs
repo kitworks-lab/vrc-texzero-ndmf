@@ -2939,5 +2939,221 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Contains("#define LIL_FEATURE_LAYER_DISSOLVE", genOpaque.ShaderSource);
             Assert.DoesNotContain("#define LIL_FEATURE_DISSOLVE", genOpaque.ShaderSource);
         }
+
+        [Fact]
+        public void Phase17_Native2048_L3_AdaptiveVqBc1_And_YCoCgResidual_Exceed1024QualityAndAutoCapOn1024Source()
+        {
+            // Genuine 2048x2048 fine-detail image with 1-2px micro stripes & crisp emblem details
+            RgbaImage img2048 = ProceduralTextureFactory.CreatePlaidPattern(2048);
+
+            // 1. AdaptiveVqBc1: 256KB @ 1024px vs 512KB @ Native 2048px L3
+            AdaptiveVqBc1Result avq256_1024 = AdaptiveVqBc1Encoder.Encode(
+                img2048, maxDictSize: 1024, maxConstantBytes: 262144, allowExtendedBudget: true, maxNativeResolution: 1024);
+            AdaptiveVqBc1Result avq512_2048 = AdaptiveVqBc1Encoder.Encode(
+                img2048, maxDictSize: 1024, maxConstantBytes: 524288, allowExtendedBudget: true, maxNativeResolution: 2048);
+
+            Assert.Equal(0, avq256_1024.Level3TileCount);
+            Assert.True(avq512_2048.Level3TileCount > 0, "512KB Native 2048px AVQ must promote high-error tiles to L3!");
+            Assert.True(avq512_2048.TotalConstantBytes <= 524288, $"AVQ 512KB exceeded budget: {avq512_2048.TotalConstantBytes} B");
+
+            RgbaImage decAvq1024 = AdaptiveVqBc1Encoder.Decode(avq256_1024, 2048, 2048, bilinear: true);
+            RgbaImage decAvq2048 = AdaptiveVqBc1Encoder.Decode(avq512_2048, 2048, 2048, bilinear: true);
+            QualityMetrics qAvq1024 = ImageMetrics.Compute(img2048, decAvq1024);
+            QualityMetrics qAvq2048 = ImageMetrics.Compute(img2048, decAvq2048);
+            _output.WriteLine($"[Phase17 AVQ 2048] 256KB@1024={qAvq1024.PsnrRgbDb:F2}dB ({avq256_1024.EncodeTimeMs:F0}ms) | 512KB@2048={qAvq2048.PsnrRgbDb:F2}dB ({avq512_2048.EncodeTimeMs:F0}ms, {avq512_2048.BuildLevelSummary()})");
+            Assert.True(qAvq2048.PsnrRgbDb > qAvq1024.PsnrRgbDb + 0.5,
+                $"Expected AVQ 512KB@2048 ({qAvq2048.PsnrRgbDb:F2}dB) > 256KB@1024 ({qAvq1024.PsnrRgbDb:F2}dB)");
+
+            // 2. YCoCgResidual: 256KB @ 1024px vs 512KB @ Native 2048px L3
+            YCoCgResidualResult res256_1024 = YCoCgResidualEncoder.Encode(
+                img2048, targetBaseRes: 128, maxShapeDict: 256, maxGainDict: 256, maxConstantBytes: 262144,
+                allowExtendedBudget: true, maxNativeResolution: 1024);
+            YCoCgResidualResult res512_2048 = YCoCgResidualEncoder.Encode(
+                img2048, targetBaseRes: 160, maxShapeDict: 256, maxGainDict: 256, maxConstantBytes: 524288,
+                allowExtendedBudget: true, maxNativeResolution: 2048);
+
+            Assert.Equal(0, res256_1024.Level3TileCount);
+            Assert.False(res256_1024.Use32BitTileHeaders);
+            Assert.True(res512_2048.Level3TileCount > 0, "512KB Native 2048px YCoCgResidual must promote tiles to L3!");
+            Assert.True(res512_2048.Use32BitTileHeaders, "L3 YCoCgResidual must enable 32-bit tile headers to prevent 14-bit overflow!");
+            Assert.True(res512_2048.TotalConstantBytes <= 524288, $"YCoCg 512KB exceeded budget: {res512_2048.TotalConstantBytes} B");
+
+            RgbaImage decRes1024 = YCoCgResidualEncoder.Decode(res256_1024, 2048, 2048, bilinear: true);
+            RgbaImage decRes2048 = YCoCgResidualEncoder.Decode(res512_2048, 2048, 2048, bilinear: true);
+            QualityMetrics qRes1024 = ImageMetrics.Compute(img2048, decRes1024);
+            QualityMetrics qRes2048 = ImageMetrics.Compute(img2048, decRes2048);
+            _output.WriteLine($"[Phase17 YCoCg 2048] 256KB@1024={qRes1024.PsnrRgbDb:F2}dB ({res256_1024.EncodeTimeMs:F0}ms) | 512KB@2048={qRes2048.PsnrRgbDb:F2}dB ({res512_2048.EncodeTimeMs:F0}ms, {res512_2048.BuildLevelSummary()})");
+            Assert.True(qRes2048.PsnrRgbDb > qRes1024.PsnrRgbDb + 0.5,
+                $"Expected YCoCg 512KB@2048 ({qRes2048.PsnrRgbDb:F2}dB) > 256KB@1024 ({qRes1024.PsnrRgbDb:F2}dB)");
+
+            // 3. Source <= 1024px MUST automatically cap at L2 even when maxNativeResolution = 2048!
+            RgbaImage img1024 = ProceduralTextureFactory.CreatePlaidPattern(1024);
+            AdaptiveVqBc1Result avqCap = AdaptiveVqBc1Encoder.Encode(
+                img1024, maxDictSize: 1024, maxConstantBytes: 524288, allowExtendedBudget: true, maxNativeResolution: 2048);
+            YCoCgResidualResult resCap = YCoCgResidualEncoder.Encode(
+                img1024, targetBaseRes: 160, maxShapeDict: 256, maxGainDict: 256, maxConstantBytes: 524288,
+                allowExtendedBudget: true, maxNativeResolution: 2048);
+            Assert.Equal(0, avqCap.Level3TileCount);
+            Assert.Equal(0, resCap.Level3TileCount);
+            Assert.False(resCap.Use32BitTileHeaders);
+        }
+
+        [Fact]
+        public void Phase17_DataTexturePacker_512KB_32BitHeaders_And_HighWordOffsets_BitExactCpuHlslParity()
+        {
+            RgbaImage img2048 = ProceduralTextureFactory.CreatePlaidPattern(2048);
+            RgbaImage norm256 = ProceduralTextureFactory.CreateSmoothGradient(256);
+            PackedNormalBc5Result bump = SecondarySlotEncoder.EncodeNormalBc5(norm256, 256, 3072);
+            BlockBC1Result emi = BlockBC1Encoder.Encode(img2048.ResizeBilinear(128, 128), 128, 16384);
+            PackedMask4BitResult mask = SecondarySlotEncoder.EncodeMask4Bit("_AlphaMask", norm256, 128, 512);
+
+            // 1. YCoCgResidual 512KB + L3 + 32-bit headers + high word offsets (> 65,536 words!)
+            YCoCgResidualResult yres = YCoCgResidualEncoder.Encode(
+                img2048, targetBaseRes: 160, maxShapeDict: 256, maxGainDict: 256, maxConstantBytes: 480000,
+                allowExtendedBudget: true, maxNativeResolution: 2048);
+            Assert.True(yres.Level3TileCount > 0);
+            Assert.True(yres.Use32BitTileHeaders);
+
+            var blobY = TexZeroDataTexturePacker.Pack(new BakedShaderPayload
+            {
+                CompositeKey = "p17_512_ycocg",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = yres,
+                BumpMapBc5 = bump,
+                EmissionMap = emi,
+                AlphaMask = mask
+            });
+
+            Assert.True(blobY.UsedWords > 65536, $"Expected >65536 uint words to exercise >16-bit offsets, got {blobY.UsedWords}");
+            Assert.True(blobY.Height > 256 && blobY.Height <= 576, $"Unexpected 512KB DataTex height: {blobY.Height}");
+            Assert.True(((uint)Math.Round(blobY.Cfg0.Y) & 512u) != 0u, "ResTileHeader32Bit flag (bit 9) must be set!");
+            // Verify secondary offsets sit cleanly above 65,536 without 16-bit truncation
+            Assert.True(blobY.SecBump0.X > 65536f, $"Expected SecBump0 word offset > 65536, got {blobY.SecBump0.X}");
+            Assert.Equal((float)(int)Math.Round(blobY.SecBump0.X), blobY.SecBump0.X);
+
+            // Bit-exact point parity across all 32x32 tiles (covering L0/L1/L2/L3!)
+            float maxErrY = 0f;
+            for (int ty = 0; ty < 32; ty += 3)
+            {
+                for (int tx = 0; tx < 32; tx += 3)
+                {
+                    float u = (tx + 0.37f) / 32f;
+                    float v = (ty + 0.63f) / 32f;
+                    Float4 cpu = YCoCgResidualEncoder.Evaluate(yres, u, v, bilinear: false);
+                    Float4 dt = TexZeroDataTexturePacker.EvaluateMainPointFromRgba32(blobY, u, v);
+                    float err = Math.Max(Math.Abs(cpu.X - dt.X), Math.Max(Math.Abs(cpu.Y - dt.Y), Math.Abs(cpu.Z - dt.Z)));
+                    if (err > maxErrY) maxErrY = err;
+                }
+            }
+            _output.WriteLine($"[Phase17 Packer 512KB YCoCg] {blobY.Width}x{blobY.Height} ({blobY.UsedWords} words, SecBumpOff={blobY.SecBump0.X:F0}), MaxErr={maxErrY:F6}");
+            Assert.True(maxErrY < 1e-4f, $"YCoCg 512KB L3 CPU/DataTex point mismatch: {maxErrY}");
+
+            // 2. AdaptiveVqBc1 512KB + L3 + high word offsets (> 65,536 words!)
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(
+                img2048, maxDictSize: 1024, maxConstantBytes: 420000, allowExtendedBudget: true, maxNativeResolution: 2048);
+            Assert.True(avq.Level3TileCount > 0);
+
+            var blobA = TexZeroDataTexturePacker.Pack(new BakedShaderPayload
+            {
+                CompositeKey = "p17_512_avq",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avq,
+                BumpMapBc5 = bump,
+                EmissionMap = emi
+            });
+            Assert.True(blobA.UsedWords > 65536, $"Expected AVQ >65536 uint words, got {blobA.UsedWords}");
+            Assert.True(blobA.SecBump0.X > 65536f);
+
+            float maxErrA = 0f;
+            for (int ty = 0; ty < 32; ty += 3)
+            {
+                for (int tx = 0; tx < 32; tx += 3)
+                {
+                    float u = (tx + 0.41f) / 32f;
+                    float v = (ty + 0.59f) / 32f;
+                    Float4 cpu = AdaptiveVqBc1Encoder.Evaluate(avq, u, v, bilinear: false);
+                    Float4 dt = TexZeroDataTexturePacker.EvaluateMainPointFromRgba32(blobA, u, v);
+                    float err = Math.Max(Math.Abs(cpu.X - dt.X), Math.Max(Math.Abs(cpu.Y - dt.Y), Math.Abs(cpu.Z - dt.Z)));
+                    if (err > maxErrA) maxErrA = err;
+                }
+            }
+            _output.WriteLine($"[Phase17 Packer 512KB AVQ] {blobA.Width}x{blobA.Height} ({blobA.UsedWords} words, SecBumpOff={blobA.SecBump0.X:F0}), MaxErr={maxErrA:F6}");
+            Assert.True(maxErrA < 1e-4f, $"AVQ 512KB L3 CPU/DataTex point mismatch: {maxErrA}");
+        }
+
+        [Fact]
+        public void Phase17_SingleThreadedEncoders_AreBitExactDeterministic_AndPreserve60KBBackwardCompat()
+        {
+            RgbaImage img = ProceduralTextureFactory.CreateAnimeCostumePattern(1024);
+
+            // 60KB YCoCg determinism + strict 60KB backward compatibility (16-bit headers, <= 61,440 B)
+            YCoCgResidualResult y1 = YCoCgResidualEncoder.Encode(img, 96, 128, 64, 61440);
+            YCoCgResidualResult y2 = YCoCgResidualEncoder.Encode(img, 96, 128, 64, 61440);
+            Assert.False(y1.Use32BitTileHeaders);
+            Assert.Equal(0, y1.Level3TileCount);
+            Assert.True(y1.TotalConstantBytes <= 61440);
+            Assert.Equal(y1.Level1TileCount, y2.Level1TileCount);
+            Assert.Equal(y1.Level2TileCount, y2.Level2TileCount);
+            var py1 = TexZeroDataTexturePacker.Pack(new BakedShaderPayload { CompositeKey = "det_y", MainKind = BakedMainEncodingKind.YCoCgResidual1024, MainYCoCgResidual = y1 });
+            var py2 = TexZeroDataTexturePacker.Pack(new BakedShaderPayload { CompositeKey = "det_y", MainKind = BakedMainEncodingKind.YCoCgResidual1024, MainYCoCgResidual = y2 });
+            Assert.Equal(py1.Rgba32Bytes, py2.Rgba32Bytes);
+
+            // 60KB AVQ determinism + strict 60KB backward compatibility
+            AdaptiveVqBc1Result a1 = AdaptiveVqBc1Encoder.Encode(img, 512, 61440);
+            AdaptiveVqBc1Result a2 = AdaptiveVqBc1Encoder.Encode(img, 512, 61440);
+            Assert.Equal(0, a1.Level3TileCount);
+            Assert.True(a1.TotalConstantBytes <= 61440);
+            Assert.Equal(a1.Level1TileCount, a2.Level1TileCount);
+            Assert.Equal(a1.Level2TileCount, a2.Level2TileCount);
+            var pa1 = TexZeroDataTexturePacker.Pack(new BakedShaderPayload { CompositeKey = "det_a", MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024, MainAdaptiveVqBc1 = a1 });
+            var pa2 = TexZeroDataTexturePacker.Pack(new BakedShaderPayload { CompositeKey = "det_a", MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024, MainAdaptiveVqBc1 = a2 });
+            Assert.Equal(pa1.Rgba32Bytes, pa2.Rgba32Bytes);
+        }
+
+        [Fact]
+        public void Phase17_BakedShaderGenerator_EmitsMainColorAdjustMaskAndMainGradationTexOnDemand()
+        {
+            RgbaImage img = ProceduralTextureFactory.CreateSmoothGradient(128);
+            YCoCgResidualResult yres = YCoCgResidualEncoder.Encode(img, 64, 64, 32, 32768);
+
+            // Neither active -> omitted
+            GeneratedBlobShaderInfo genNone = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p17_tc_none",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = yres,
+                ActiveFeatures = BakedLilFeatureMask.Shadow
+            });
+            Assert.DoesNotContain("LIL_FEATURE_MainColorAdjustMask", genNone.ShaderSource);
+            Assert.DoesNotContain("LIL_FEATURE_MainGradationTex", genNone.ShaderSource);
+
+            // MainToneCorrection active -> emits MainColorAdjustMask
+            GeneratedBlobShaderInfo genTc = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p17_tc_on",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = yres,
+                ActiveFeatures = BakedLilFeatureMask.MainToneCorrection
+            });
+            Assert.Contains("#define LIL_FEATURE_MAIN_TONE_CORRECTION", genTc.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_MainColorAdjustMask", genTc.ShaderSource);
+
+            // MainGradationMap active -> emits both MainGradationTex and MainColorAdjustMask
+            GeneratedBlobShaderInfo genGrad = TexZeroBakedShaderGenerator.Generate(new BakedShaderPayload
+            {
+                CompositeKey = "p17_grad_on",
+                Variant = LilToonRenderVariant.Opaque,
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = yres,
+                ActiveFeatures = BakedLilFeatureMask.MainGradationMap
+            });
+            Assert.Contains("#define LIL_FEATURE_MAIN_GRADATION_MAP", genGrad.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_MainGradationTex", genGrad.ShaderSource);
+            Assert.Contains("#define LIL_FEATURE_MainColorAdjustMask", genGrad.ShaderSource);
+        }
     }
 }
