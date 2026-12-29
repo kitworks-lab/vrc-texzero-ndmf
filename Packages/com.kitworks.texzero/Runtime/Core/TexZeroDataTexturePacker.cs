@@ -21,6 +21,7 @@ namespace KitWorks.TexZero.Core
         public const uint EnableAntiMosaic = 1u << 6;
         public const uint FastForwardAdd = 1u << 7;
         public const uint ShadowAlphaOnly = 1u << 8;
+        public const uint ResTileHeader32Bit = 1u << 9;
     }
 
     public sealed class TexZeroDataTextureBlob
@@ -171,6 +172,7 @@ namespace KitWorks.TexZero.Core
             {
                 YCoCgResidualResult res = payload.MainYCoCgResidual;
                 blob.MainKind = DataTexMainKind.YCoCgResidual1024;
+                if (res.Use32BitTileHeaders) flags |= DataTexFlags.ResTileHeader32Bit;
                 int baseOff = appendWords(res.BaseRgbWords);
                 int hdrOff = appendWords(res.TileHeaderWords);
                 int shapeOff = appendWords(res.ShapeDictWords);
@@ -195,7 +197,8 @@ namespace KitWorks.TexZero.Core
                 }
 
                 blob.TileStatsSummary = res.BuildLevelSummary();
-                blob.PackedSlots.Add($"_MainTex(DataTex YCoCgResidual-1024 Base={res.BaseWidth}px S={res.ShapeDictSize}x8D4 G={res.GainDictSize} L2={res.Level2TileCount}/1024)");
+                string lvlTag = res.Level3TileCount > 0 ? $"L3={res.Level3TileCount} L2={res.Level2TileCount}/1024" : $"L2={res.Level2TileCount}/1024";
+                blob.PackedSlots.Add($"_MainTex(DataTex YCoCgResidual-{res.Width} Base={res.BaseWidth}px S={res.ShapeDictSize}x8D4 G={res.GainDictSize} {lvlTag})");
             }
             else if (payload.MainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024 && payload.MainAdaptiveVqBc1 != null)
             {
@@ -232,7 +235,8 @@ namespace KitWorks.TexZero.Core
                 }
 
                 blob.TileStatsSummary = avq.BuildLevelSummary();
-                blob.PackedSlots.Add($"_MainTex(DataTex AdaptiveVQ-1024 D={avq.DictSize}{(avq.UseD4Symmetry ? "x8D4" : "")} L2={avq.Level2TileCount}/1024)");
+                string lvlTag = avq.Level3TileCount > 0 ? $"L3={avq.Level3TileCount} L2={avq.Level2TileCount}/1024" : $"L2={avq.Level2TileCount}/1024";
+                blob.PackedSlots.Add($"_MainTex(DataTex AdaptiveVQ-{avq.Width} D={avq.DictSize}{(avq.UseD4Symmetry ? "x8D4" : "")} {lvlTag})");
             }
 
             if (blob.MainKind != DataTexMainKind.None && !mainShadowNeedsRgb)
@@ -446,17 +450,27 @@ namespace KitWorks.TexZero.Core
                 int tx = ClampInt((int)Math.Floor(ru * 32f), 0, 31);
                 int ty = ClampInt((int)Math.Floor(rv * 32f), 0, 31);
                 int tIdx = ty * 32 + tx;
-                uint hw = ReadWordSimulatedHlsl(blob.Rgba32Bytes, blob.Width, hdrOff + (tIdx >> 1));
-                uint hdr16 = ((tIdx & 1) == 0) ? (hw & 0xFFFFu) : (hw >> 16);
-                uint lvl = hdr16 >> 14;
+                uint lvl, baseBlk;
+                if ((flags & DataTexFlags.ResTileHeader32Bit) != 0u)
+                {
+                    uint h32 = ReadWordSimulatedHlsl(blob.Rgba32Bytes, blob.Width, hdrOff + tIdx);
+                    lvl = h32 >> 30;
+                    baseBlk = h32 & 0x3FFFFFFFu;
+                }
+                else
+                {
+                    uint hw = ReadWordSimulatedHlsl(blob.Rgba32Bytes, blob.Width, hdrOff + (tIdx >> 1));
+                    uint hdr16 = ((tIdx & 1) == 0) ? (hw & 0xFFFFu) : (hw >> 16);
+                    lvl = hdr16 >> 14;
+                    baseBlk = (hdr16 & 0x3FFFu) << 4;
+                }
                 Float3 res = new Float3(0f, 0f, 0f);
                 if (lvl != 0u)
                 {
-                    uint baseBlk = (hdr16 & 0x3FFFu) << 4;
                     float lu = Clamp01(ru * 32f - tx);
                     float lv = Clamp01(rv * 32f - ty);
-                    int tileRes = (lvl == 2u) ? 32 : 16;
-                    int bps = (lvl == 2u) ? 8 : 4;
+                    int tileRes = 8 << (int)lvl; // L1=16, L2=32, L3=64
+                    int bps = 2 << (int)lvl;     // L1=4,  L2=8,  L3=16
                     int px = ClampInt((int)Math.Floor(lu * tileRes), 0, tileRes - 1);
                     int py = ClampInt((int)Math.Floor(lv * tileRes), 0, tileRes - 1);
                     uint bIdx = baseBlk + (uint)((py >> 2) * bps + (px >> 2));
@@ -513,8 +527,8 @@ namespace KitWorks.TexZero.Core
                     uint baseBlk = hdr & 0x3FFFFFFFu;
                     float lu = Clamp01(ru * 32f - tx);
                     float lv = Clamp01(rv * 32f - ty);
-                    int tileRes = (lvl == 2u) ? 32 : 16;
-                    int bps = (lvl == 2u) ? 8 : 4;
+                    int tileRes = 8 << (int)lvl; // L1=16, L2=32, L3=64
+                    int bps = 2 << (int)lvl;     // L1=4,  L2=8,  L3=16
                     int px = ClampInt((int)Math.Floor(lu * tileRes), 0, tileRes - 1);
                     int py = ClampInt((int)Math.Floor(lv * tileRes), 0, tileRes - 1);
                     uint bIdx = baseBlk + (uint)((py >> 2) * bps + (px >> 2));

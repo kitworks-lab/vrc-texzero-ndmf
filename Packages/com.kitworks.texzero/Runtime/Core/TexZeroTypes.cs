@@ -34,17 +34,30 @@ namespace KitWorks.TexZero.Core
     }
 
     /// <summary>
-    /// Phase 14: Per-material DataTexture byte budget (zero pre-bake, fixed shared shaders,
+    /// Phase 14/17: Per-material DataTexture byte budget (zero pre-bake, fixed shared shaders,
     /// linear uncompressed RGBA32 Texture2D with width=256 and exact tight row height).
     /// </summary>
     public enum TexZeroDataTexBudget
     {
-        /// <summary>~60 KB/mat (~0.24 MB / -99.4% VRAM): bit-exact 0-Diff parity with Baked 60KB.</summary>
+        /// <summary>~60 KB/mat (~0.28 MB / -99.3% VRAM): bit-exact 0-Diff parity with Baked 60KB.</summary>
         Budget60KB = 0,
-        /// <summary>~128 KB/mat (~0.50 MB / -98.7% VRAM): unlocked 60KB ceiling (96px Base, larger dicts/L2, higher-res secondaries).</summary>
+        /// <summary>~128 KB/mat (~0.59 MB / -98.5% VRAM): unlocked 60KB ceiling (96px Base, larger dicts/L2, higher-res secondaries).</summary>
         Budget128KB = 1,
-        /// <summary>~256 KB/mat (~1.00 MB / -97.5% VRAM): unlocked high-fidelity mode (128px Base, up to 100% L2 1024px, 256px secondaries).</summary>
-        Budget256KB = 2
+        /// <summary>~256 KB/mat (~0.97 MB / -97.6% VRAM): unlocked high-fidelity mode (128px Base, up to 100% L2 1024px or selective L3 2048px, 256px secondaries).</summary>
+        Budget256KB = 2,
+        /// <summary>~512 KB/mat (~2.0 MB / -95.0% VRAM): ultra-high-fidelity native 2048px (L3) mode (160px Base, D=1024x8D4 / S=256 G=256, 256px direct BC5 normals).</summary>
+        Budget512KB = 3
+    }
+
+    /// <summary>
+    /// Phase 17: Maximum native source resolution encoded by AdaptiveVqBc1 / YCoCgResidual in DataTexture mode.
+    /// Max1024 preserves exact Phase 14–16 L0..L2 (1024px) behavior; Max2048 unlocks native L3 (2048px, 64x64/tile)
+    /// whenever the source texture exceeds 1024px.
+    /// </summary>
+    public enum TexZeroMaxSourceResolution
+    {
+        Max1024 = 1024,
+        Max2048 = 2048
     }
 
     public sealed class TexZeroDataTexBudgetProfile
@@ -104,6 +117,24 @@ namespace KitWorks.TexZero.Core
                         ReservedSecColorU4 = 2048,
                         ReservedSecMaskU4 = 2048,
                         MinMainBudgetU4 = 9216
+                    };
+                case TexZeroDataTexBudget.Budget512KB:
+                    return new TexZeroDataTexBudgetProfile
+                    {
+                        Budget = budget,
+                        TotalBudgetBytes = 524288,
+                        TotalBudgetUint4s = 32768,
+                        ResidualBaseResolution = 160,
+                        ResidualShapeDictSize = 256,
+                        ResidualGainDictSize = 256,
+                        AdaptiveVqDictSize = 1024,
+                        SecondaryMaskResolution = 256,
+                        SecondaryEmissionResolution = 256,
+                        SecondaryNormalBc5Resolution = 256,
+                        ReservedSecNormalU4 = 3072,
+                        ReservedSecColorU4 = 2048,
+                        ReservedSecMaskU4 = 2048,
+                        MinMainBudgetU4 = 24576
                     };
                 case TexZeroDataTexBudget.Budget60KB:
                 default:

@@ -470,9 +470,10 @@ struct TexZeroDtResParams
     uint blkOff;
     uint bpb;
     uint codeMask;
+    bool hdr32;
 };
 
-TexZeroDtResParams TexZeroDtLoadResParams()
+TexZeroDtResParams TexZeroDtLoadResParams(uint flags)
 {
     TexZeroDtResParams p;
     p.baseOff = (uint)round(_TZ_DT_Main0.x);
@@ -490,6 +491,7 @@ TexZeroDtResParams TexZeroDtLoadResParams()
     p.blkOff = (uint)round(_TZ_DT_Main2.z);
     p.bpb = max((uint)round(_TZ_DT_Main2.w), 1u);
     p.codeMask = (1u << p.bpb) - 1u;
+    p.hdr32 = ((flags & 512u) != 0u);
     return p;
 }
 
@@ -523,11 +525,17 @@ float3 TexZeroDtPickResTexel(TexZeroDtResBlock rb, uint lx, uint ly)
     return rb.gain * sVal;
 }
 
-uint TexZeroDtReadResTileHeader16(uint hdrOff, uint tx, uint ty)
+uint TexZeroDtReadResTileHeaderPacked(uint hdrOff, uint tx, uint ty, bool hdr32)
 {
     uint tIdx = ty * 32u + tx;
+    if (hdr32)
+    {
+        return TexZeroDtReadUint(hdrOff + tIdx);
+    }
     uint word = TexZeroDtReadUint(hdrOff + (tIdx >> 1u));
-    return ((tIdx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    uint h16 = ((tIdx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    // Normalize 16-bit header into 32-bit canonical format: bits[31:30]=lvl, bits[29:0]=baseBlk
+    return ((h16 >> 14u) << 30u) | ((h16 & 0x3FFFu) << 4u);
 }
 
 float3 TexZeroDtFetchResidualUvCached(
@@ -542,18 +550,18 @@ float3 TexZeroDtFetchResidualUvCached(
     if (tileIdx != cacheTileIdx)
     {
         cacheTileIdx = tileIdx;
-        cacheTileHdr = TexZeroDtReadResTileHeader16(p.hdrOff, tx, ty);
+        cacheTileHdr = TexZeroDtReadResTileHeaderPacked(p.hdrOff, tx, ty, p.hdr32);
     }
-    uint hdr16 = cacheTileHdr;
-    uint lvl = hdr16 >> 14u;
+    uint hdr = cacheTileHdr;
+    uint lvl = hdr >> 30u;
     float3 res = float3(0.0, 0.0, 0.0);
     if (lvl != 0u)
     {
-        uint baseBlk = (hdr16 & 0x3FFFu) << 4u;
+        uint baseBlk = hdr & 0x3FFFFFFFu;
         float localU = saturate(ruv.x * 32.0 - (float)tx);
         float localV = saturate(ruv.y * 32.0 - (float)ty);
-        uint tileRes = (lvl == 2u) ? 32u : 16u;
-        uint blocksPerSide = (lvl == 2u) ? 8u : 4u;
+        uint tileRes = 8u << lvl;       // L1=16, L2=32, L3=64 (2048px!)
+        uint blocksPerSide = 2u << lvl; // L1=4,  L2=8,  L3=16
         uint px = min((uint)floor(localU * (float)tileRes), tileRes - 1u);
         uint py = min((uint)floor(localV * (float)tileRes), tileRes - 1u);
         uint bIdx = baseBlk + (py >> 2u) * blocksPerSide + (px >> 2u);
@@ -648,8 +656,8 @@ float4 TexZeroDtFetchAvqUvCached(
         uint baseBlk = hdr & 0x3FFFFFFFu;
         float localU = saturate(ruv.x * 32.0 - (float)tx);
         float localV = saturate(ruv.y * 32.0 - (float)ty);
-        uint tileRes = (lvl == 2u) ? 32u : 16u;
-        uint blocksPerSide = (lvl == 2u) ? 8u : 4u;
+        uint tileRes = 8u << lvl;       // L1=16, L2=32, L3=64 (2048px!)
+        uint blocksPerSide = 2u << lvl; // L1=4,  L2=8,  L3=16
         uint px = min((uint)floor(localU * (float)tileRes), tileRes - 1u);
         uint py = min((uint)floor(localV * (float)tileRes), tileRes - 1u);
         uint bIdx = baseBlk + (py >> 2u) * blocksPerSide + (px >> 2u);
@@ -718,8 +726,8 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
 
     [branch] if (mainKind == 1u)
     {
-        // --- YCoCgResidual1024 ---
-        TexZeroDtResParams p = TexZeroDtLoadResParams();
+        // --- YCoCgResidual (1024px / Native 2048px L3) ---
+        TexZeroDtResParams p = TexZeroDtLoadResParams(flags);
         float3 baseRgb = TexZeroDtSampleBaseRgb888Bilinear(ruv, p.baseOff, p.baseW, p.baseH);
         float3 rgb = baseRgb;
 
@@ -733,8 +741,8 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
         {
             uint txC = (uint)clamp((int)floor(ruv.x * 32.0), 0, 31);
             uint tyC = (uint)clamp((int)floor(ruv.y * 32.0), 0, 31);
-            uint hdrC = TexZeroDtReadResTileHeader16(p.hdrOff, txC, tyC);
-            uint lvlC = hdrC >> 14u;
+            uint hdrC = TexZeroDtReadResTileHeaderPacked(p.hdrOff, txC, tyC, p.hdr32);
+            uint lvlC = hdrC >> 30u;
             float localU = saturate(ruv.x * 32.0 - (float)txC);
             float localV = saturate(ruv.y * 32.0 - (float)tyC);
 
@@ -744,7 +752,7 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
             }
             else
             {
-                float effRes = (lvlC == 2u) ? 1024.0 : 512.0;
+                float effRes = (float)(256u << max(lvlC, 1u)); // L0/L1=512, L2=1024, L3=2048
                 float invRes = 1.0 / effRes;
                 float2 texRes = float2(effRes, effRes);
 
@@ -859,7 +867,7 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
             }
             else
             {
-                float effRes = (lvlC == 2u) ? 1024.0 : 512.0;
+                float effRes = (float)(256u << max(lvlC, 1u)); // L0/L1=512, L2=1024, L3=2048
                 float invRes = 1.0 / effRes;
                 float2 texRes = float2(effRes, effRes);
 

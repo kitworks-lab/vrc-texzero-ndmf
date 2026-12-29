@@ -40,6 +40,7 @@ namespace KitWorks.TexZero.Core
         public int Level0TileCount;
         public int Level1TileCount;
         public int Level2TileCount;
+        public int Level3TileCount;
         public int TotalBlocks;
         public int TotalUint4s;
         public int TotalConstantBytes;
@@ -47,6 +48,8 @@ namespace KitWorks.TexZero.Core
         public string ContentHash;
         public double EncodeTimeMs;
 
+        public double Level3PercentOfActive => ActiveTileCount > 0 ? 100.0 * Level3TileCount / ActiveTileCount : 0.0;
+        public double Level3PercentOfTotal => (TileGrid * TileGrid) > 0 ? 100.0 * Level3TileCount / (TileGrid * TileGrid) : 0.0;
         public double Level2PercentOfActive => ActiveTileCount > 0 ? 100.0 * Level2TileCount / ActiveTileCount : 0.0;
         public double Level2PercentOfTotal => (TileGrid * TileGrid) > 0 ? 100.0 * Level2TileCount / (TileGrid * TileGrid) : 0.0;
         public double Level1PercentOfTotal => (TileGrid * TileGrid) > 0 ? 100.0 * Level1TileCount / (TileGrid * TileGrid) : 0.0;
@@ -54,6 +57,10 @@ namespace KitWorks.TexZero.Core
 
         public string BuildLevelSummary()
         {
+            if (Level3TileCount > 0)
+            {
+                return $"L3(2048px)={Level3PercentOfTotal:F0}%({Level3TileCount}) / L2(1024px)={Level2PercentOfTotal:F0}%({Level2TileCount}) / L1(512px)={Level1PercentOfTotal:F0}%({Level1TileCount}) / L0(Solid)={Level0PercentOfTotal:F0}%({Level0TileCount})";
+            }
             return $"L2(1024px)={Level2PercentOfTotal:F0}%({Level2TileCount}) / L1(512px)={Level1PercentOfTotal:F0}%({Level1TileCount}) / L0(Solid)={Level0PercentOfTotal:F0}%({Level0TileCount})";
         }
     }
@@ -69,6 +76,7 @@ namespace KitWorks.TexZero.Core
     public static class AdaptiveVqBc1Encoder
     {
         public const int NativeResolution = 1024;
+        public const int MaxNativeResolution = 2048;
         public const int TileGrid = 32;
         public const int TileCount = TileGrid * TileGrid; // 1024
         public const int TilePixels = NativeResolution / TileGrid; // 32
@@ -227,7 +235,8 @@ namespace KitWorks.TexZero.Core
             bool[] activeTileMask = null,
             bool useD4Symmetry = true,
             float boundaryContinuityWeight = 0.45f,
-            bool allowExtendedBudget = false)
+            bool allowExtendedBudget = false,
+            int maxNativeResolution = NativeResolution)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
@@ -237,23 +246,29 @@ namespace KitWorks.TexZero.Core
             int budgetBytes = Math.Min(Math.Max(8192, maxConstantBytes), hardCap);
             int budgetUint4s = budgetBytes / 16;
             bool isExtended = allowExtendedBudget && budgetBytes > HardMaxConstantBytes;
+            bool enableL3 = allowExtendedBudget && maxNativeResolution >= MaxNativeResolution &&
+                            (image.Width > NativeResolution || image.Height > NativeResolution);
+            int workRes = enableL3 ? MaxNativeResolution : NativeResolution;
+            int workTilePixels = workRes / TileGrid; // 64 for 2048px, 32 for 1024px
 
             ImageAnalysisMetrics metrics = ImageAnalyzer.Analyze(image);
             bool hasSmoothAlpha = (metrics.HasVaryingAlpha && !metrics.IsBinaryAlpha)
                                || (!metrics.HasVaryingAlpha && metrics.HasNonOpaqueAlpha);
             bool hasPunchthrough = metrics.HasVaryingAlpha && metrics.IsBinaryAlpha;
 
-            RgbaImage img1024 = image.CropAndResizeBilinear(crop, NativeResolution, NativeResolution);
+            RgbaImage img2048 = enableL3 ? image.CropAndResizeBilinear(crop, MaxNativeResolution, MaxNativeResolution) : null;
+            RgbaImage img1024 = enableL3 ? img2048.ResizeBilinear(NativeResolution, NativeResolution) : image.CropAndResizeBilinear(crop, NativeResolution, NativeResolution);
             RgbaImage img512 = img1024.ResizeBilinear(512, 512);
+            float[] pix2048 = img2048 != null ? img2048.Pixels : null;
             float[] pix1024 = img1024.Pixels;
             float[] pix512 = img512.Pixels;
 
-            // Step 1: Analyze all 1024 macro-tiles (32x32 px each) for activity, solid-ness, variance, and 512->1024 detail loss
-            // (Computes exact 2x bilinear upsample of img512 inline -> 0 extra 16 MB allocation!)
+            // Step 1: Analyze all 1024 macro-tiles (32x32 or 64x64 px each) for activity, solid-ness, variance, 512->1024 & 1024->2048 detail loss
             var isActive = new bool[TileCount];
             var tileMean = new Float4[TileCount];
             var tileSolidSse = new double[TileCount];
             var tileDetailLoss512 = new double[TileCount];
+            var tileDetailLoss1024 = enableL3 ? new double[TileCount] : null;
             var isSolidTile = new bool[TileCount];
 
             int activeCount = 0;
@@ -268,7 +283,102 @@ namespace KitWorks.TexZero.Core
                     isActive[tIdx] = active;
                     if (active) activeCount++;
 
-                    double sumR = 0, sumG = 0, sumB = 0, sumA = 0;
+                    if (enableL3)
+                    {
+                        double sumR = 0, sumG = 0, sumB = 0, sumA = 0;
+                        int baseY2 = ty * 64, baseX2 = tx * 64;
+                        for (int ly = 0; ly < 64; ly++)
+                        {
+                            int rowOff = ((baseY2 + ly) * 2048 + baseX2) * 4;
+                            for (int lx = 0; lx < 64; lx++)
+                            {
+                                int o = rowOff + lx * 4;
+                                sumR += pix2048[o]; sumG += pix2048[o + 1]; sumB += pix2048[o + 2]; sumA += pix2048[o + 3];
+                            }
+                        }
+                        const float invN2 = 1f / (64f * 64f);
+                        float mr = (float)(sumR * invN2), mg = (float)(sumG * invN2), mb = (float)(sumB * invN2), ma = (float)(sumA * invN2);
+                        tileMean[tIdx] = new Float4(mr, mg, mb, ma);
+
+                        if (!active) { isSolidTile[tIdx] = true; continue; }
+
+                        float maxDev = 0f;
+                        double solidSse = 0.0;
+                        double loss1024 = 0.0;
+                        for (int ly = 0; ly < 64; ly++)
+                        {
+                            int py = baseY2 + ly;
+                            int rowOff = (py * 2048 + baseX2) * 4;
+                            int hy0 = py >> 1;
+                            int hy1 = (py & 1) == 0 ? ((hy0 - 1) & 1023) : ((hy0 + 1) & 1023);
+                            int hRow0 = hy0 * 1024 * 4;
+                            int hRow1 = hy1 * 1024 * 4;
+                            for (int lx = 0; lx < 64; lx++)
+                            {
+                                int px = baseX2 + lx;
+                                int o = rowOff + lx * 4;
+                                float r = pix2048[o], g = pix2048[o + 1], b = pix2048[o + 2], a = pix2048[o + 3];
+                                float dr = r - mr, dg = g - mg, db = b - mb, da = a - ma;
+                                solidSse += dr * dr + dg * dg + db * db + (hasPunchthrough ? da * da : 0f);
+                                float md = Math.Max(Math.Max(Math.Abs(dr), Math.Abs(dg)), Math.Max(Math.Abs(db), hasPunchthrough ? Math.Abs(da) : 0f));
+                                if (md > maxDev) maxDev = md;
+
+                                int hx0 = px >> 1;
+                                int hx1 = (px & 1) == 0 ? ((hx0 - 1) & 1023) : ((hx0 + 1) & 1023);
+                                int o00 = hRow0 + hx0 * 4, o10 = hRow0 + hx1 * 4;
+                                int o01 = hRow1 + hx0 * 4, o11 = hRow1 + hx1 * 4;
+                                float ur = pix1024[o00] * 0.5625f + (pix1024[o10] + pix1024[o01]) * 0.1875f + pix1024[o11] * 0.0625f;
+                                float ug = pix1024[o00 + 1] * 0.5625f + (pix1024[o10 + 1] + pix1024[o01 + 1]) * 0.1875f + pix1024[o11 + 1] * 0.0625f;
+                                float ub = pix1024[o00 + 2] * 0.5625f + (pix1024[o10 + 2] + pix1024[o01 + 2]) * 0.1875f + pix1024[o11 + 2] * 0.0625f;
+                                float er = r - ur, eg = g - ug, eb = b - ub;
+                                float ea = hasPunchthrough
+                                    ? (a - (pix1024[o00 + 3] * 0.5625f + (pix1024[o10 + 3] + pix1024[o01 + 3]) * 0.1875f + pix1024[o11 + 3] * 0.0625f))
+                                    : 0f;
+                                loss1024 += er * er + eg * eg + eb * eb + ea * ea;
+                            }
+                        }
+
+                        // 512->1024 detail loss scaled x4 to match 2048px area units!
+                        double loss512 = 0.0;
+                        int baseY1 = ty * 32, baseX1 = tx * 32;
+                        for (int ly = 0; ly < 32; ly++)
+                        {
+                            int py = baseY1 + ly;
+                            int rowOff = (py * 1024 + baseX1) * 4;
+                            int hy0 = py >> 1;
+                            int hy1 = (py & 1) == 0 ? ((hy0 - 1) & 511) : ((hy0 + 1) & 511);
+                            int hRow0 = hy0 * 512 * 4;
+                            int hRow1 = hy1 * 512 * 4;
+                            for (int lx = 0; lx < 32; lx++)
+                            {
+                                int px = baseX1 + lx;
+                                int o = rowOff + lx * 4;
+                                float r = pix1024[o], g = pix1024[o + 1], b = pix1024[o + 2], a = pix1024[o + 3];
+                                int hx0 = px >> 1;
+                                int hx1 = (px & 1) == 0 ? ((hx0 - 1) & 511) : ((hx0 + 1) & 511);
+                                int o00 = hRow0 + hx0 * 4, o10 = hRow0 + hx1 * 4;
+                                int o01 = hRow1 + hx0 * 4, o11 = hRow1 + hx1 * 4;
+                                float ur = pix512[o00] * 0.5625f + (pix512[o10] + pix512[o01]) * 0.1875f + pix512[o11] * 0.0625f;
+                                float ug = pix512[o00 + 1] * 0.5625f + (pix512[o10 + 1] + pix512[o01 + 1]) * 0.1875f + pix512[o11 + 1] * 0.0625f;
+                                float ub = pix512[o00 + 2] * 0.5625f + (pix512[o10 + 2] + pix512[o01 + 2]) * 0.1875f + pix512[o11 + 2] * 0.0625f;
+                                float er = r - ur, eg = g - ug, eb = b - ub;
+                                float ea = hasPunchthrough
+                                    ? (a - (pix512[o00 + 3] * 0.5625f + (pix512[o10 + 3] + pix512[o01 + 3]) * 0.1875f + pix512[o11 + 3] * 0.0625f))
+                                    : 0f;
+                                loss512 += er * er + eg * eg + eb * eb + ea * ea;
+                            }
+                        }
+
+                        tileSolidSse[tIdx] = solidSse;
+                        tileDetailLoss512[tIdx] = loss512 * 4.0;
+                        tileDetailLoss1024[tIdx] = loss1024;
+
+                        if (maxDev <= 0.0025f) isSolidTile[tIdx] = true;
+                        else nonSolidActiveCount++;
+                        continue;
+                    }
+
+                    double sumR1 = 0, sumG1 = 0, sumB1 = 0, sumA1 = 0;
                     int baseY = ty * TilePixels;
                     int baseX = tx * TilePixels;
 
@@ -278,19 +388,19 @@ namespace KitWorks.TexZero.Core
                         for (int lx = 0; lx < TilePixels; lx++)
                         {
                             int o = rowOff + lx * 4;
-                            sumR += pix1024[o];
-                            sumG += pix1024[o + 1];
-                            sumB += pix1024[o + 2];
-                            sumA += pix1024[o + 3];
+                            sumR1 += pix1024[o];
+                            sumG1 += pix1024[o + 1];
+                            sumB1 += pix1024[o + 2];
+                            sumA1 += pix1024[o + 3];
                         }
                     }
 
                     const float invN = 1f / (TilePixels * TilePixels);
-                    float mr = (float)(sumR * invN);
-                    float mg = (float)(sumG * invN);
-                    float mb = (float)(sumB * invN);
-                    float ma = (float)(sumA * invN);
-                    tileMean[tIdx] = new Float4(mr, mg, mb, ma);
+                    float mr1 = (float)(sumR1 * invN);
+                    float mg1 = (float)(sumG1 * invN);
+                    float mb1 = (float)(sumB1 * invN);
+                    float ma1 = (float)(sumA1 * invN);
+                    tileMean[tIdx] = new Float4(mr1, mg1, mb1, ma1);
 
                     if (!active)
                     {
@@ -298,9 +408,9 @@ namespace KitWorks.TexZero.Core
                         continue;
                     }
 
-                    float maxDev = 0f;
-                    double solidSse = 0.0;
-                    double loss512 = 0.0;
+                    float maxDev1 = 0f;
+                    double solidSse1 = 0.0;
+                    double loss512_1 = 0.0;
 
                     for (int ly = 0; ly < TilePixels; ly++)
                     {
@@ -320,10 +430,10 @@ namespace KitWorks.TexZero.Core
                             float b = pix1024[o + 2];
                             float a = pix1024[o + 3];
 
-                            float dr = r - mr, dg = g - mg, db = b - mb, da = a - ma;
-                            solidSse += dr * dr + dg * dg + db * db + (hasPunchthrough ? da * da : 0f);
+                            float dr = r - mr1, dg = g - mg1, db = b - mb1, da = a - ma1;
+                            solidSse1 += dr * dr + dg * dg + db * db + (hasPunchthrough ? da * da : 0f);
                             float md = Math.Max(Math.Max(Math.Abs(dr), Math.Abs(dg)), Math.Max(Math.Abs(db), hasPunchthrough ? Math.Abs(da) : 0f));
-                            if (md > maxDev) maxDev = md;
+                            if (md > maxDev1) maxDev1 = md;
 
                             // Exact inline 2x bilinear upsample of img512 (weights 9/16, 3/16, 3/16, 1/16)
                             int hx0 = px >> 1;
@@ -337,14 +447,14 @@ namespace KitWorks.TexZero.Core
                             float ea = hasPunchthrough
                                 ? (a - (pix512[o00 + 3] * 0.5625f + (pix512[o10 + 3] + pix512[o01 + 3]) * 0.1875f + pix512[o11 + 3] * 0.0625f))
                                 : 0f;
-                            loss512 += er * er + eg * eg + eb * eb + ea * ea;
+                            loss512_1 += er * er + eg * eg + eb * eb + ea * ea;
                         }
                     }
 
-                    tileSolidSse[tIdx] = solidSse;
-                    tileDetailLoss512[tIdx] = loss512;
+                    tileSolidSse[tIdx] = solidSse1;
+                    tileDetailLoss512[tIdx] = loss512_1;
 
-                    if (maxDev <= 0.0025f)
+                    if (maxDev1 <= 0.0025f)
                     {
                         isSolidTile[tIdx] = true;
                     }
@@ -462,31 +572,90 @@ namespace KitWorks.TexZero.Core
                 }
             }
 
-            // Upgrade highest 512->1024 detail-loss tiles to Level 2 (Full 1024x1024!) within block budget
-            var candidatesL2 = new List<int>(nonSolidTiles.Count);
-            for (int i = 0; i < nonSolidTiles.Count; i++)
+            // Upgrade tiles via marginal rate-distortion (L1->L2 [+48 blks], and when enableL3: L2->L3 [+192 blks] / L1->L3 [+240 blks]!)
+            if (enableL3)
             {
-                int t = nonSolidTiles[i];
-                if (tileLevel[t] == 1 && tileDetailLoss512[t] > 1e-5)
-                    candidatesL2.Add(t);
-            }
-            candidatesL2.Sort((a, b) => tileDetailLoss512[b].CompareTo(tileDetailLoss512[a])); // descending detail loss
-
-            for (int i = 0; i < candidatesL2.Count; i++)
-            {
-                if (usedBlocks + 48 > maxBlocks)
+                while (usedBlocks + 48 <= maxBlocks)
                 {
-                    budgetConstrained = true;
-                    break;
+                    int rem = maxBlocks - usedBlocks;
+                    int bestTile = -1;
+                    byte bestTarget = 0;
+                    int bestCost = 0;
+                    double bestSlope = 1e-5;
+
+                    for (int i = 0; i < nonSolidTiles.Count; i++)
+                    {
+                        int t = nonSolidTiles[i];
+                        byte lvl = tileLevel[t];
+                        if (lvl == 1)
+                        {
+                            double g12 = tileDetailLoss512[t];
+                            double s12 = g12 / 48.0;
+                            if (s12 > bestSlope)
+                            {
+                                bestSlope = s12; bestTile = t; bestTarget = 2; bestCost = 48;
+                            }
+                            if (rem >= 240)
+                            {
+                                double s13 = (g12 + tileDetailLoss1024[t]) / 240.0;
+                                if (s13 > bestSlope)
+                                {
+                                    bestSlope = s13; bestTile = t; bestTarget = 3; bestCost = 240;
+                                }
+                            }
+                        }
+                        else if (lvl == 2 && rem >= 192)
+                        {
+                            double s23 = tileDetailLoss1024[t] / 192.0;
+                            if (s23 > bestSlope)
+                            {
+                                bestSlope = s23; bestTile = t; bestTarget = 3; bestCost = 192;
+                            }
+                        }
+                    }
+
+                    if (bestTile < 0) break;
+                    tileLevel[bestTile] = bestTarget;
+                    usedBlocks += bestCost;
                 }
-                tileLevel[candidatesL2[i]] = 2;
-                usedBlocks += 48;
+                for (int i = 0; i < nonSolidTiles.Count; i++)
+                {
+                    int t = nonSolidTiles[i];
+                    if ((tileLevel[t] == 1 && tileDetailLoss512[t] > 0.05) ||
+                        (tileLevel[t] == 2 && tileDetailLoss1024[t] > 0.05))
+                    {
+                        budgetConstrained = true;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                var candidatesL2 = new List<int>(nonSolidTiles.Count);
+                for (int i = 0; i < nonSolidTiles.Count; i++)
+                {
+                    int t = nonSolidTiles[i];
+                    if (tileLevel[t] == 1 && tileDetailLoss512[t] > 1e-5)
+                        candidatesL2.Add(t);
+                }
+                candidatesL2.Sort((a, b) => tileDetailLoss512[b].CompareTo(tileDetailLoss512[a])); // descending detail loss
+
+                for (int i = 0; i < candidatesL2.Count; i++)
+                {
+                    if (usedBlocks + 48 > maxBlocks)
+                    {
+                        budgetConstrained = true;
+                        break;
+                    }
+                    tileLevel[candidatesL2[i]] = 2;
+                    usedBlocks += 48;
+                }
             }
 
-            // Step 4: Build Tile Header Table and extract all 4x4 BC1 blocks (Level 1 = 16 blks/tile, Level 2 = 64 blks/tile)
+            // Step 4: Build Tile Header Table and extract all 4x4 BC1 blocks (L1=16, L2=64, L3=256 blks/tile)
             var tileHeaders = new uint[TileCount];
             int totalBlocks = 0;
-            int l0Count = 0, l1Count = 0, l2Count = 0;
+            int l0Count = 0, l1Count = 0, l2Count = 0, l3Count = 0;
 
             for (int t = 0; t < TileCount; t++)
             {
@@ -500,9 +669,10 @@ namespace KitWorks.TexZero.Core
                 else
                 {
                     if (lvl == 1) l1Count++;
-                    else l2Count++;
+                    else if (lvl == 2) l2Count++;
+                    else l3Count++;
                     tileHeaders[t] = ((uint)lvl << 30) | (uint)totalBlocks;
-                    totalBlocks += (lvl == 2) ? 64 : 16;
+                    totalBlocks += (lvl == 3) ? 256 : ((lvl == 2) ? 64 : 16);
                 }
             }
 
@@ -537,9 +707,9 @@ namespace KitWorks.TexZero.Core
                         byte lvl = tileLevel[tIdx];
                         if (lvl == 0) continue;
 
-                        RgbaImage src = (lvl == 2) ? img1024 : img512;
-                        int srcRes = (lvl == 2) ? NativeResolution : 512;
-                        int blocksPerSide = (lvl == 2) ? 8 : 4;
+                        RgbaImage src = (lvl == 3) ? img2048 : ((lvl == 2) ? img1024 : img512);
+                        int srcRes = (lvl == 3) ? MaxNativeResolution : ((lvl == 2) ? NativeResolution : 512);
+                        int blocksPerSide = 2 << lvl; // L1=4, L2=8, L3=16
                         int tileOriginX = tx * (blocksPerSide * 4);
                         int tileOriginY = ty * (blocksPerSide * 4);
 
@@ -699,7 +869,7 @@ namespace KitWorks.TexZero.Core
                 if (boundaryContinuityWeight > 1e-5f && actualDictSize > 1)
                 {
                     RefineBoundaryAwareAssignment(
-                        img1024, img512, tileLevel,
+                        img2048, img1024, img512, enableL3, tileLevel,
                         dictWords, actualDictSize,
                         blockToDict, blockSym,
                         useD4Symmetry, hasPunchthrough,
@@ -746,8 +916,8 @@ namespace KitWorks.TexZero.Core
             sw.Stop();
             return new AdaptiveVqBc1Result
             {
-                Width = NativeResolution,
-                Height = NativeResolution,
+                Width = workRes,
+                Height = workRes,
                 TileGrid = TileGrid,
                 DictSize = actualDictSize,
                 DictIndexBits = dictIndexBits,
@@ -766,6 +936,7 @@ namespace KitWorks.TexZero.Core
                 Level0TileCount = l0Count,
                 Level1TileCount = l1Count,
                 Level2TileCount = l2Count,
+                Level3TileCount = l3Count,
                 TotalBlocks = totalBlocks,
                 TotalUint4s = totalU4,
                 TotalConstantBytes = totalU4 * 16,
@@ -795,15 +966,15 @@ namespace KitWorks.TexZero.Core
                 uint baseBlk = hdr & 0x3FFFFFFFu;
                 float localU = Clamp01(ru * TileGrid - tx);
                 float localV = Clamp01(rv * TileGrid - ty);
-                int tileRes = (lvl == 2) ? 32 : 16;
-                int blocksPerSide = (lvl == 2) ? 8 : 4;
+                int tileRes = 8 << lvl;       // L1=16, L2=32, L3=64
+                int blocksPerSide = 2 << lvl; // L1=4,  L2=8,  L3=16
                 int px = ClampInt((int)Math.Floor(localU * tileRes), 0, tileRes - 1);
                 int py = ClampInt((int)Math.Floor(localV * tileRes), 0, tileRes - 1);
                 uint bIdx = baseBlk + (uint)((py >> 2) * blocksPerSide + (px >> 2));
 
-                int bitPos = (int)bIdx * data.BitsPerIndex;
-                int wIdx = bitPos >> 5;
-                int bOff = bitPos & 31;
+                long bitPos = (long)bIdx * data.BitsPerIndex;
+                int wIdx = (int)(bitPos >> 5);
+                int bOff = (int)(bitPos & 31L);
                 uint mask = (1u << data.BitsPerIndex) - 1u;
                 uint code = data.PackedIndexWords[wIdx] >> bOff;
                 if (bOff + data.BitsPerIndex > 32 && wIdx + 1 < data.PackedIndexWords.Length)
@@ -850,7 +1021,7 @@ namespace KitWorks.TexZero.Core
             Float4 center = FetchUvPoint(data, ruv.X, ruv.Y, out int lvl);
             if (!bilinear) return center;
 
-            float effRes = (lvl == 2) ? 1024f : 512f;
+            float effRes = (lvl >= 3) ? 2048f : ((lvl == 2) ? 1024f : 512f);
             float invRes = 1f / effRes;
             float fx = ruv.X * effRes - 0.5f;
             float fy = ruv.Y * effRes - 0.5f;
@@ -1014,8 +1185,10 @@ namespace KitWorks.TexZero.Core
         }
 
         private static void RefineBoundaryAwareAssignment(
+            RgbaImage img2048,
             RgbaImage img1024,
             RgbaImage img512,
+            bool enableL3,
             byte[] tileLevel,
             uint[] dictWords,
             int dictSize,
@@ -1101,15 +1274,16 @@ namespace KitWorks.TexZero.Core
                 sortedDictWMean[s * 3 + 2] = dictWMean[c * 3 + 2];
             }
 
-            // Spatial committed boundary caches (in tile-row order)
-            var prevTileRowBottom = new float[TileGrid * 32 * 3];
+            // Spatial committed boundary caches (in tile-row order; 64 px/tile when enableL3, 32 px/tile otherwise)
+            int maxTileRes = enableL3 ? 64 : 32;
+            var prevTileRowBottom = new float[TileGrid * maxTileRes * 3];
             var prevTileRowValid = new bool[TileGrid];
-            var curTileRowBottom = new float[TileGrid * 32 * 3];
+            var curTileRowBottom = new float[TileGrid * maxTileRes * 3];
             var curTileRowValid = new bool[TileGrid];
-            var prevTileRight = new float[32 * 3];
+            var prevTileRight = new float[maxTileRes * 3];
             bool prevTileRightValid = false;
 
-            var intraBottom = new float[8 * 4 * 3];
+            var intraBottom = new float[(enableL3 ? 16 : 8) * 4 * 3];
             var intraRight = new float[4 * 3];
 
             const int TopK = 12;
@@ -1141,13 +1315,13 @@ namespace KitWorks.TexZero.Core
                         continue;
                     }
 
-                    RgbaImage src = (lvl == 2) ? img1024 : img512;
-                    int srcRes = (lvl == 2) ? NativeResolution : 512;
-                    int bps = (lvl == 2) ? 8 : 4;
+                    RgbaImage src = (lvl == 3) ? img2048 : ((lvl == 2) ? img1024 : img512);
+                    int srcRes = (lvl == 3) ? MaxNativeResolution : ((lvl == 2) ? NativeResolution : 512);
+                    int bps = 2 << lvl; // L1=4, L2=8, L3=16
                     int tileRes = bps * 4;
                     int tileOriginX = tx * tileRes;
                     int tileOriginY = ty * tileRes;
-                    int strideScale = (lvl == 2) ? 1 : 2;
+                    int strideScale = maxTileRes / tileRes;
                     float[] srcPix = src.Pixels;
 
                     for (int by = 0; by < bps; by++)
@@ -1162,7 +1336,7 @@ namespace KitWorks.TexZero.Core
                             {
                                 WriteCommittedBlockEdges(
                                     dictRgb, curC * 48, curSym, useD4Symmetry,
-                                    bx, by, bps, tx, strideScale,
+                                    bx, by, bps, tx, maxTileRes, strideScale,
                                     intraBottom, intraRight, curTileRowBottom, prevTileRight);
                                 continue;
                             }
@@ -1219,7 +1393,7 @@ namespace KitWorks.TexZero.Core
                             {
                                 hasTop = true;
                                 int rowOff = (topPy * srcRes + tileOriginX + bx * 4) * 4;
-                                int tBase = tx * 32 * 3;
+                                int tBase = tx * maxTileRes * 3;
                                 for (int lx = 0; lx < 4; lx++)
                                 {
                                     int o = rowOff + lx * 4;
@@ -1416,7 +1590,7 @@ namespace KitWorks.TexZero.Core
 
                             WriteCommittedBlockEdges(
                                 dictRgb, bestC * 48, bestSym, useD4Symmetry,
-                                bx, by, bps, tx, strideScale,
+                                bx, by, bps, tx, maxTileRes, strideScale,
                                 intraBottom, intraRight, curTileRowBottom, prevTileRight);
                         }
                     }
@@ -1513,7 +1687,7 @@ namespace KitWorks.TexZero.Core
 
         private static void WriteCommittedBlockEdges(
             float[] dictRgb, int dOff, byte sym, bool useD4,
-            int bx, int by, int bps, int tx, int strideScale,
+            int bx, int by, int bps, int tx, int maxTileRes, int strideScale,
             float[] intraBottom, float[] intraRight,
             float[] curTileRowBottom, float[] prevTileRight)
         {
@@ -1530,7 +1704,7 @@ namespace KitWorks.TexZero.Core
 
                 if (by == bps - 1)
                 {
-                    int tBase = tx * 32 * 3;
+                    int tBase = tx * maxTileRes * 3;
                     int p0 = (bx * 4 + lx) * strideScale;
                     for (int s = 0; s < strideScale; s++)
                     {
