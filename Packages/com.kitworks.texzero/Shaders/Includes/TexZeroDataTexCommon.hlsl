@@ -804,22 +804,24 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
                 uint wx1 = (uint)clamp(x0 + 1, 0, maxPix);
                 uint wy0 = (uint)clamp(y0, 0, maxPix);
                 uint wy1 = (uint)clamp(y0 + 1, 0, maxPix);
-                uint tileShift = 3u + lvlC;
+                uint tileResC = (lvlC == 3u) ? 64u : ((lvlC == 2u) ? 32u : 16u);
+                uint blocksPerSideC = (lvlC == 3u) ? 16u : ((lvlC == 2u) ? 8u : 4u);
+                uint tileOriginX = txC * tileResC;
+                uint tileOriginY = tyC * tileResC;
                 bool sameBlockFast = (!isRgss && lvlC != 0u &&
                     (wx0 >> 2u) == (wx1 >> 2u) && (wy0 >> 2u) == (wy1 >> 2u) &&
-                    (wx0 >> tileShift) == txC && (wy0 >> tileShift) == tyC);
+                    wx0 >= tileOriginX && wx0 < (tileOriginX + tileResC) &&
+                    wy0 >= tileOriginY && wy0 < (tileOriginY + tileResC));
 
                 float3 r00, r10, r01, r11;
                 if (sameBlockFast)
                 {
                     // Phase 17: Same-4x4-block fast path (56.25% of fragments -> 1 block load, 0 header loads, 0 loop!)
-                    uint tileMask = (8u << lvlC) - 1u;
-                    uint blocksPerSide = 2u << lvlC;
-                    uint px0 = wx0 & tileMask;
-                    uint py0 = wy0 & tileMask;
-                    uint bIdx = (hdrC & 0x3FFFFFFFu) + (py0 >> 2u) * blocksPerSide + (px0 >> 2u);
+                    uint px0 = wx0 - tileOriginX;
+                    uint py0 = wy0 - tileOriginY;
+                    uint bIdx = (hdrC & 0x3FFFFFFFu) + (py0 >> 2u) * blocksPerSideC + (px0 >> 2u);
                     TexZeroDtResBlock blk = TexZeroDtLoadResBlock(bIdx, p);
-                    uint lx0 = px0 & 3u, lx1 = wx1 & 3u, ly0 = py0 & 3u, ly1 = wy1 & 3u;
+                    uint lx0 = px0 & 3u, lx1 = (wx1 - tileOriginX) & 3u, ly0 = py0 & 3u, ly1 = (wy1 - tileOriginY) & 3u;
                     r00 = TexZeroDtPickResTexel(blk, lx0, ly0);
                     r10 = TexZeroDtPickResTexel(blk, lx1, ly0);
                     r01 = TexZeroDtPickResTexel(blk, lx0, ly1);
@@ -948,24 +950,26 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
                 uint wx1 = (uint)clamp(x0 + 1, 0, maxPix);
                 uint wy0 = (uint)clamp(y0, 0, maxPix);
                 uint wy1 = (uint)clamp(y0 + 1, 0, maxPix);
-                uint tileShift = 3u + lvlC;
+                uint tileResC = (lvlC == 3u) ? 64u : ((lvlC == 2u) ? 32u : 16u);
+                uint blocksPerSideC = (lvlC == 3u) ? 16u : ((lvlC == 2u) ? 8u : 4u);
+                uint tileOriginX = txC * tileResC;
+                uint tileOriginY = tyC * tileResC;
                 bool sameBlockFast = (!isRgss && lvlC != 0u &&
                     (wx0 >> 2u) == (wx1 >> 2u) && (wy0 >> 2u) == (wy1 >> 2u) &&
-                    (wx0 >> tileShift) == txC && (wy0 >> tileShift) == tyC);
+                    wx0 >= tileOriginX && wx0 < (tileOriginX + tileResC) &&
+                    wy0 >= tileOriginY && wy0 < (tileOriginY + tileResC));
 
                 float4 c00, c10, c01, c11;
                 if (sameBlockFast)
                 {
                     // Phase 17: Same-4x4-block fast path (56.25% of fragments -> 1 block load, 0 header loads, 0 loop!)
-                    uint tileMask = (8u << lvlC) - 1u;
-                    uint blocksPerSide = 2u << lvlC;
-                    uint px0 = wx0 & tileMask;
-                    uint py0 = wy0 & tileMask;
-                    uint bIdx = (hdrC & 0x3FFFFFFFu) + (py0 >> 2u) * blocksPerSide + (px0 >> 2u);
+                    uint px0 = wx0 - tileOriginX;
+                    uint py0 = wy0 - tileOriginY;
+                    uint bIdx = (hdrC & 0x3FFFFFFFu) + (py0 >> 2u) * blocksPerSideC + (px0 >> 2u);
                     TexZeroDtBc1Palette pal;
                     uint sym;
                     TexZeroDtLoadAvqBlock(bIdx, p, pal, sym);
-                    uint lx0 = px0 & 3u, lx1 = wx1 & 3u, ly0 = py0 & 3u, ly1 = wy1 & 3u;
+                    uint lx0 = px0 & 3u, lx1 = (wx1 - tileOriginX) & 3u, ly0 = py0 & 3u, ly1 = (wy1 - tileOriginY) & 3u;
                     c00 = TexZeroDtPickAvqTexel(pal, sym, lx0, ly0, p.useD4);
                     c10 = TexZeroDtPickAvqTexel(pal, sym, lx1, ly0, p.useD4);
                     c01 = TexZeroDtPickAvqTexel(pal, sym, lx0, ly1, p.useD4);
