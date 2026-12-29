@@ -63,9 +63,11 @@ namespace KitWorks.TexZero
         public bool OverrideTex2DTargetResolution = false;
         public TexZeroTex2DTargetResolution Tex2DTargetResolution = TexZeroTex2DTargetResolution.Max512;
 
-        // Phase 14: Per-material DataTexture budget override (60KB / 128KB / 256KB)
+        // Phase 14/17: Per-material DataTexture budget (60/128/256/512KB) & native max source resolution (1024/2048) override
         public bool OverrideDataTexBudget = false;
         public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+        public bool OverrideDataTexMaxSourceResolution = false;
+        public TexZeroMaxSourceResolution DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max1024;
 
         // Phase 15: Optional per-material override to force conversion even when unsupported special lilToon features are active
         public bool IgnoreUnsupportedFeatureGuard = false;
@@ -149,9 +151,11 @@ namespace KitWorks.TexZero
         [Tooltip("Target maximum texture dimension when MobileBuildPolicy is DownscaleTexturesOnlyOnMobile (256 / 512 / 1024).")]
         public TexZeroMobileTextureMaxSize MobileDownscaleMaxSize = TexZeroMobileTextureMaxSize.Max512;
 
-        [Header("Phase 14: Ultra-Compact DataTexture Mode (0-Bake, Shared Fixed Shaders)")]
-        [Tooltip("Per-material RGBA32 DataTexture budget: 60KB (~0.25 MB, bit-exact 0-Diff parity with Baked 60KB), 128KB (~0.50 MB, unlocked), or 256KB (~1.00 MB, high-fidelity unlocked).")]
+        [Header("Phase 14/17: Ultra-Compact DataTexture Mode (0-Bake, Shared Fixed Shaders)")]
+        [Tooltip("Per-material RGBA32 DataTexture budget: 60KB (~0.25 MB, bit-exact 0-Diff parity with Baked 60KB), 128KB (~0.50 MB), 256KB (~1.00 MB), or 512KB (~2.00 MB, Native 2048px L3 ultra-high quality).")]
         public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+        [Tooltip("Phase 17: Maximum native source resolution for DataTexture encoding (Max1024 = L1/L2 up to 1024px, Max2048 = unlocks L3 64x64px/tile native 2048px for 2048px+ source textures).")]
+        public TexZeroMaxSourceResolution DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max1024;
 
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
@@ -283,6 +287,13 @@ namespace KitWorks.TexZero
             if (rule != null && rule.OverrideDataTexBudget)
                 return rule.DataTexBudget;
             return DataTexBudget;
+        }
+
+        public TexZeroMaxSourceResolution ResolveDataTexMaxSourceResolution(TexZeroMaterialRule rule)
+        {
+            if (rule != null && rule.OverrideDataTexMaxSourceResolution)
+                return rule.DataTexMaxSourceResolution;
+            return DataTexMaxSourceResolution;
         }
 
         public TexZeroProceduralDetailMode ResolveProceduralDetail(
@@ -431,7 +442,9 @@ namespace KitWorks.TexZero
                 OverrideTex2DTargetResolution = false,
                 Tex2DTargetResolution = DefaultTex2DCrispTargetRes,
                 OverrideDataTexBudget = false,
-                DataTexBudget = DataTexBudget
+                DataTexBudget = DataTexBudget,
+                OverrideDataTexMaxSourceResolution = false,
+                DataTexMaxSourceResolution = DataTexMaxSourceResolution
             };
             MaterialRules.Add(created);
             return created;

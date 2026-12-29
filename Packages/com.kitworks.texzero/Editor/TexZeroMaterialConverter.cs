@@ -131,6 +131,7 @@ namespace KitWorks.TexZero.Editor
         public bool IsHybridFocalFace;
         public bool UsesDataTexture;
         public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+        public TexZeroMaxSourceResolution DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max1024;
         public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
         public readonly List<TexZeroSecondarySlotPlan> BakedSecondarySlots = new List<TexZeroSecondarySlotPlan>();
         public string CompositeBakeHash;
@@ -526,6 +527,7 @@ namespace KitWorks.TexZero.Editor
             plan.CrispBoundaryVersion = optimizer.ResolveCrispBoundaryVersion(rule);
             plan.Tex2DTargetResolution = optimizer.ResolveTex2DTargetResolution(rule);
             plan.DataTexBudget = optimizer.ResolveDataTexBudget(rule);
+            plan.DataTexMaxSourceResolution = optimizer.ResolveDataTexMaxSourceResolution(rule);
             plan.DctPreset = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
 
             Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
@@ -725,9 +727,15 @@ namespace KitWorks.TexZero.Editor
                 List<UvSubmeshInput> subInputs = TexZeroTextureReader.ExtractSubmeshUvInputs(users, out List<Mesh> uniqueMeshes);
                 if (subInputs.Count > 0)
                 {
-                    string layoutKey = BuildRepackCacheKey(plan.MainTexHash, subInputs, preset.UvRepackResolution, preset.UvRepackPadding);
+                    bool useNative2048Repack = plan.UsesDataTexture &&
+                                               plan.DataTexMaxSourceResolution == TexZeroMaxSourceResolution.Max2048 &&
+                                               plan.MainTex != null &&
+                                               Math.Max(plan.MainTex.width, plan.MainTex.height) >= 2048;
+                    int repackTargetRes = useNative2048Repack ? 2048 : preset.UvRepackResolution;
+                    int repackPad = useNative2048Repack ? Math.Max(preset.UvRepackPadding * 2, 8) : preset.UvRepackPadding;
+                    string layoutKey = BuildRepackCacheKey(plan.MainTexHash, subInputs, repackTargetRes, repackPad);
                     UvRepackLayout layout = TexZeroEncodingCache.GetOrComputeRepackLayout(
-                        layoutKey, subInputs, analysisImg, preset.UvRepackResolution, preset.UvRepackPadding);
+                        layoutKey, subInputs, analysisImg, repackTargetRes, repackPad);
                     if (layout != null && !layout.WasSkipped && layout.MeshRemaps.Count > 0)
                     {
                         plan.UseRepackedUv = true;
@@ -751,7 +759,7 @@ namespace KitWorks.TexZero.Editor
                                  plan.BakedMainKind == BakedMainEncodingKind.EdgeSplitSmoothBaked ||
                                  plan.BakedMainKind == BakedMainEncodingKind.TiledGaussian2DBaked ||
                                  plan.BakedMainKind == BakedMainEncodingKind.DiffusionCurvesBaked)
-                    ? 1024
+                    ? (plan.UsesDataTexture && plan.DataTexMaxSourceResolution == TexZeroMaxSourceResolution.Max2048 ? 2048 : 1024)
                     : (plan.BakedMainKind == BakedMainEncodingKind.VqBc1
                         ? preset.VqBc1Resolution
                         : (plan.BakedMainKind == BakedMainEncodingKind.BlockDct && plan.DctPreset == TexZeroDctPreset.Dct512_1bpp
@@ -1406,7 +1414,8 @@ namespace KitWorks.TexZero.Editor
             int usedU4 = 0;
             if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
             {
-                int readRes = payload.UseRepackedUv ? 2048 : 1024;
+                int maxNativeRes = (int)plan.DataTexMaxSourceResolution;
+                int readRes = (payload.UseRepackedUv || maxNativeRes >= 2048) ? 2048 : 1024;
                 RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
                 if (mainImg == null) return null;
 
@@ -1449,7 +1458,8 @@ namespace KitWorks.TexZero.Editor
                         residualSoftShrink: plan.EnableAntiMosaic ? 0.0055f : 0f,
                         boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
                         adaptiveHighContrastPrecision: !TexZeroPackedShaderBaker.DiagnosticDisableAdaptiveYCoCg,
-                        allowExtendedBudget: true);
+                        allowExtendedBudget: true,
+                        maxNativeResolution: maxNativeRes);
                     payload.MainYCoCgResidual = res;
                     usedU4 += res.TotalUint4s;
                 }
@@ -1463,7 +1473,8 @@ namespace KitWorks.TexZero.Editor
                         activeTileMask,
                         useD4Symmetry: true,
                         boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
-                        allowExtendedBudget: true);
+                        allowExtendedBudget: true,
+                        maxNativeResolution: maxNativeRes);
                     payload.MainAdaptiveVqBc1 = avq;
                     usedU4 += avq.TotalUint4s;
                 }
@@ -2534,6 +2545,7 @@ namespace KitWorks.TexZero.Editor
                   : "UV0")
               .Append('|').Append(((ulong)plan.ActiveFeatures).ToString("X14"))
               .Append(plan.UsesDataTexture ? ("|DT" + (int)plan.DataTexBudget) : "")
+              .Append(plan.UsesDataTexture && plan.DataTexMaxSourceResolution != TexZeroMaxSourceResolution.Max1024 ? ("|DTR" + (int)plan.DataTexMaxSourceResolution) : "")
               .Append('|').Append(plan.MainUvCrop.ToHashTag());
             for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
             {
