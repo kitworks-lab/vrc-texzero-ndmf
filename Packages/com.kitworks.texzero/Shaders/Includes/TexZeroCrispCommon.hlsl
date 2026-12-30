@@ -111,108 +111,115 @@ float3 TexZeroApplyCrispColorBoundaryV2(
 
     [branch] if (baseStr > 0.002)
     {
-        float dH0 = length(c10 - c00);
-        float dH1 = length(c11 - c01);
-        float dV0 = length(c01 - c00);
-        float dV1 = length(c11 - c10);
-        float dDiagA = length(c11 - c00);
-        float dDiagB = length(c01 - c10);
-        float maxDiff = max(max(max(dH0, dH1), max(dV0, dV1)), max(dDiagA, dDiagB));
-
         float thr = clamp(threshold, 0.02, 0.50);
-        float edgeGate = smoothstep(thr, thr * 2.2 + 0.04, maxDiff);
-        float effCrisp = baseStr * edgeGate;
-
-        [branch] if (effCrisp > 0.002)
+        // Phase 21 Exact Bounding-Box Early-Out (0.0000 diff: maxDiff <= length(rgbMax - rgbMin) always!):
+        // Skips all 6 sqrt() edge distances + entire Crisp v2 body on flat/smooth quads!
+        float3 bbSpan = max(max(c00, c10), max(c01, c11)) - min(min(c00, c10), min(c01, c11));
+        [branch] if (dot(bbSpan, bbSpan) > thr * thr)
         {
-            float aaHalf = clamp(fp * 0.36, 0.032, 0.32);
+            float3 vH0 = c10 - c00, vH1 = c11 - c01;
+            float3 vV0 = c01 - c00, vV1 = c11 - c10;
+            float3 vDA = c11 - c00, vDB = c01 - c10;
+            float dDA2 = dot(vDA, vDA);
+            float dDB2 = dot(vDB, vDB);
+            float maxDiffSq = max(max(max(dot(vH0, vH0), dot(vH1, vH1)), max(dot(vV0, vV0), dot(vV1, vV1))), max(dDA2, dDB2));
+            float maxDiff = sqrt(maxDiffSq);
+            float edgeGate = smoothstep(thr, thr * 2.2 + 0.04, maxDiff);
+            float effCrisp = baseStr * edgeGate;
 
-            // 1. Dominant perceptual color-gradient axis (handles luminance + isoluminant color edges)
-            float3 gX3 = 0.5 * ((c10 + c11) - (c00 + c01));
-            float3 gY3 = 0.5 * ((c01 + c11) - (c00 + c10));
-            float3 sumG = (dot(gX3, gY3) >= 0.0) ? (gX3 + gY3) : (gX3 - gY3);
-            float sumGLenSq = dot(sumG, sumG);
-            float3 fallbackAxis = (dDiagA >= dDiagB) ? (c11 - c00) : (c01 - c10);
-            float3 domRaw = (sumGLenSq > 1e-6) ? sumG : fallbackAxis;
-            float3 domDir = domRaw * rsqrt(max(dot(domRaw, domRaw), 1e-8));
-            if (TexZeroCrispLuma(domDir) < -1e-4) domDir = -domDir;
-
-            float s00 = dot(c00, domDir);
-            float s10 = dot(c10, domDir);
-            float s01 = dot(c01, domDir);
-            float s11 = dot(c11, domDir);
-            float sMin = min(min(s00, s10), min(s01, s11));
-            float sMax = max(max(s00, s10), max(s01, s11));
-            float sHalf = max(0.5 * (sMax - sMin), 1e-4);
-            float sMid = 0.5 * (sMin + sMax);
-
-            // 2. Thin dark lineart contrast guard (keeps eyelashes, bangs, plaid dark lines unbroken)
-            float l00 = TexZeroCrispLuma(c00);
-            float l10 = TexZeroCrispLuma(c10);
-            float l01 = TexZeroCrispLuma(c01);
-            float l11 = TexZeroCrispLuma(c11);
-            float lMin = min(min(l00, l10), min(l01, l11));
-            float lMax = max(max(l00, l10), max(l01, l11));
-            float lSpan = lMax - lMin;
-            float lAvg = 0.25 * (l00 + l10 + l01 + l11);
-            float darkAsym = saturate(((lAvg - lMin) / max(lSpan, 1e-4) - 0.52) * 3.5);
-            float lineartConf = darkAsym * smoothstep(thr, thr * 2.2 + 0.05, lSpan);
-            float sThresh = sMid + sHalf * (0.16 * lineartConf);
-
-            // 3. Continuous arbitrary-angle subpixel contour snap (eliminates oblique stair-stepping)
-            float sVal = lerp(lerp(s00, s10, tx), lerp(s01, s11, tx), ty);
-            float gx = 0.5 * ((s10 + s11) - (s00 + s01));
-            float gy = 0.5 * ((s01 + s11) - (s00 + s10));
-            float gradLen = sqrt(gx * gx + gy * gy);
-            float distTexels = (sVal - sThresh) / max(gradLen, 0.25 * sHalf);
-            float tEdge = smoothstep(-aaHalf, aaHalf, distTexels);
-
-            float4 bW = float4((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty);
-            float invPart = 1.0 / max(sHalf * 0.40, 1e-4);
-            float4 sideH = saturate((float4(s00, s10, s01, s11) - sMid) * invPart * 0.5 + 0.5);
-            float4 wH = bW * sideH + 1e-4 * sideH;
-            float4 wL = bW * (1.0 - sideH) + 1e-4 * (1.0 - sideH);
-            float3 colHigh = (c00 * wH.x + c10 * wH.y + c01 * wH.z + c11 * wH.w) / max(wH.x + wH.y + wH.z + wH.w, 1e-4);
-            float3 colLow  = (c00 * wL.x + c10 * wL.y + c01 * wL.z + c11 * wL.w) / max(wL.x + wL.y + wL.z + wL.w, 1e-4);
-            float3 cContour = lerp(colLow, colHigh, tEdge);
-
-            // 4. Dual-Diagonal Correlation Bridge (exact Euclidean 45-deg AA + thin dark diagonal saddle preservation)
-            float saddleConf = saturate((maxDiff - max(dDiagA, dDiagB) * 1.4 - thr) / max(maxDiff, 1e-4));
-            float lDiagA = 0.5 * (l00 + l11);
-            float lDiagB = 0.5 * (l01 + l10);
-            bool connectB = (saddleConf > 0.25) ? (lDiagB <= lDiagA) : (dDiagB < dDiagA);
-
-            const float diagHalf = 0.35355339;
-            float diagLineBias = 0.06 * lineartConf;
-            float3 cDiag = cContour;
-            if (connectB)
+            [branch] if (effCrisp > 0.002)
             {
-                float s = (tx + ty - 1.0) * 0.70710678;
-                float3 cBridge = lerp(c01, c10, saturate(0.5 + 0.5 * (tx - ty)));
-                float3 cOuter = (s >= 0.0) ? c11 : c00;
-                float bridgeDark = step(TexZeroCrispLuma(cBridge), TexZeroCrispLuma(cOuter) - 0.05);
-                float splitD = diagHalf + diagLineBias * bridgeDark;
-                float w = smoothstep(splitD - aaHalf, splitD + aaHalf, abs(s));
-                cDiag = lerp(cBridge, cOuter, w);
-            }
-            else
-            {
-                float s = (tx - ty) * 0.70710678;
-                float3 cBridge = lerp(c00, c11, saturate(0.5 * (tx + ty)));
-                float3 cOuter = (s >= 0.0) ? c10 : c01;
-                float bridgeDark = step(TexZeroCrispLuma(cBridge), TexZeroCrispLuma(cOuter) - 0.05);
-                float splitD = diagHalf + diagLineBias * bridgeDark;
-                float w = smoothstep(splitD - aaHalf, splitD + aaHalf, abs(s));
-                cDiag = lerp(cBridge, cOuter, w);
-            }
+                float dDiagA = sqrt(dDA2);
+                float dDiagB = sqrt(dDB2);
+                float aaHalf = clamp(fp * 0.36, 0.032, 0.32);
 
-            float diagDom = max(
-                saturate((abs(dDiagA - dDiagB) - 0.10 * maxDiff) / max(0.32 * maxDiff, 1e-4)),
-                saddleConf);
-            float saddleW = diagDom * saturate(1.0 - gradLen / max(maxDiff * 0.65, 1e-4));
-            float diagMix = saturate(max(saddleW, diagDom * 0.32));
-            float3 cCrisp = lerp(cContour, cDiag, diagMix);
-            outCol = lerp(colRgb, cCrisp, effCrisp);
+                // 1. Dominant perceptual color-gradient axis (handles luminance + isoluminant color edges)
+                float3 gX3 = 0.5 * ((c10 + c11) - (c00 + c01));
+                float3 gY3 = 0.5 * ((c01 + c11) - (c00 + c10));
+                float3 sumG = (dot(gX3, gY3) >= 0.0) ? (gX3 + gY3) : (gX3 - gY3);
+                float sumGLenSq = dot(sumG, sumG);
+                float3 fallbackAxis = (dDiagA >= dDiagB) ? vDA : vDB;
+                float3 domRaw = (sumGLenSq > 1e-6) ? sumG : fallbackAxis;
+                float3 domDir = domRaw * rsqrt(max(dot(domRaw, domRaw), 1e-8));
+                if (TexZeroCrispLuma(domDir) < -1e-4) domDir = -domDir;
+
+                float s00 = dot(c00, domDir);
+                float s10 = dot(c10, domDir);
+                float s01 = dot(c01, domDir);
+                float s11 = dot(c11, domDir);
+                float sMin = min(min(s00, s10), min(s01, s11));
+                float sMax = max(max(s00, s10), max(s01, s11));
+                float sHalf = max(0.5 * (sMax - sMin), 1e-4);
+                float sMid = 0.5 * (sMin + sMax);
+
+                // 2. Thin dark lineart contrast guard (keeps eyelashes, bangs, plaid dark lines unbroken)
+                float l00 = TexZeroCrispLuma(c00);
+                float l10 = TexZeroCrispLuma(c10);
+                float l01 = TexZeroCrispLuma(c01);
+                float l11 = TexZeroCrispLuma(c11);
+                float lMin = min(min(l00, l10), min(l01, l11));
+                float lMax = max(max(l00, l10), max(l01, l11));
+                float lSpan = lMax - lMin;
+                float lAvg = 0.25 * (l00 + l10 + l01 + l11);
+                float darkAsym = saturate(((lAvg - lMin) / max(lSpan, 1e-4) - 0.52) * 3.5);
+                float lineartConf = darkAsym * smoothstep(thr, thr * 2.2 + 0.05, lSpan);
+                float sThresh = sMid + sHalf * (0.16 * lineartConf);
+
+                // 3. Continuous arbitrary-angle subpixel contour snap (eliminates oblique stair-stepping)
+                float sVal = lerp(lerp(s00, s10, tx), lerp(s01, s11, tx), ty);
+                float gx = 0.5 * ((s10 + s11) - (s00 + s01));
+                float gy = 0.5 * ((s01 + s11) - (s00 + s10));
+                float gradLen = sqrt(gx * gx + gy * gy);
+                float distTexels = (sVal - sThresh) / max(gradLen, 0.25 * sHalf);
+                float tEdge = smoothstep(-aaHalf, aaHalf, distTexels);
+
+                float4 bW = float4((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty);
+                float invPart = 1.0 / max(sHalf * 0.40, 1e-4);
+                float4 sideH = saturate((float4(s00, s10, s01, s11) - sMid) * invPart * 0.5 + 0.5);
+                float4 wH = bW * sideH + 1e-4 * sideH;
+                float4 wL = bW * (1.0 - sideH) + 1e-4 * (1.0 - sideH);
+                float3 colHigh = (c00 * wH.x + c10 * wH.y + c01 * wH.z + c11 * wH.w) / max(wH.x + wH.y + wH.z + wH.w, 1e-4);
+                float3 colLow  = (c00 * wL.x + c10 * wL.y + c01 * wL.z + c11 * wL.w) / max(wL.x + wL.y + wL.z + wL.w, 1e-4);
+                float3 cContour = lerp(colLow, colHigh, tEdge);
+
+                // 4. Dual-Diagonal Correlation Bridge (exact Euclidean 45-deg AA + thin dark diagonal saddle preservation)
+                float saddleConf = saturate((maxDiff - max(dDiagA, dDiagB) * 1.4 - thr) / max(maxDiff, 1e-4));
+                float lDiagA = 0.5 * (l00 + l11);
+                float lDiagB = 0.5 * (l01 + l10);
+                bool connectB = (saddleConf > 0.25) ? (lDiagB <= lDiagA) : (dDiagB < dDiagA);
+
+                const float diagHalf = 0.35355339;
+                float diagLineBias = 0.06 * lineartConf;
+                float3 cDiag = cContour;
+                if (connectB)
+                {
+                    float s = (tx + ty - 1.0) * 0.70710678;
+                    float3 cBridge = lerp(c01, c10, saturate(0.5 + 0.5 * (tx - ty)));
+                    float3 cOuter = (s >= 0.0) ? c11 : c00;
+                    float bridgeDark = step(TexZeroCrispLuma(cBridge), TexZeroCrispLuma(cOuter) - 0.05);
+                    float splitD = diagHalf + diagLineBias * bridgeDark;
+                    float w = smoothstep(splitD - aaHalf, splitD + aaHalf, abs(s));
+                    cDiag = lerp(cBridge, cOuter, w);
+                }
+                else
+                {
+                    float s = (tx - ty) * 0.70710678;
+                    float3 cBridge = lerp(c00, c11, saturate(0.5 * (tx + ty)));
+                    float3 cOuter = (s >= 0.0) ? c10 : c01;
+                    float bridgeDark = step(TexZeroCrispLuma(cBridge), TexZeroCrispLuma(cOuter) - 0.05);
+                    float splitD = diagHalf + diagLineBias * bridgeDark;
+                    float w = smoothstep(splitD - aaHalf, splitD + aaHalf, abs(s));
+                    cDiag = lerp(cBridge, cOuter, w);
+                }
+
+                float diagDom = max(
+                    saturate((abs(dDiagA - dDiagB) - 0.10 * maxDiff) / max(0.32 * maxDiff, 1e-4)),
+                    saddleConf);
+                float saddleW = diagDom * saturate(1.0 - gradLen / max(maxDiff * 0.65, 1e-4));
+                float diagMix = saturate(max(saddleW, diagDom * 0.32));
+                float3 cCrisp = lerp(cContour, cDiag, diagMix);
+                outCol = lerp(colRgb, cCrisp, effCrisp);
+            }
         }
     }
     return outCol;
@@ -261,41 +268,39 @@ float2 TexZeroComputeQuadMicroGrad(
     return gSat * (coringMn * effMn * 1.45);
 }
 
-// Runtime-switchable Parabolic Procedural Micro-Detail (for fixed Tex2DCrispEdge shaders)
-void TexZeroApplyProceduralDetailRuntime(
-    float2 ruv, float2 duvdx, float2 duvdy,
+// Phase 21: Ultra-lean Runtime Procedural Micro-Detail (precomputed uvGrad, pre-normalized axis, 2-harmonic hair!)
+void TexZeroApplyProceduralDetailRuntimeGrad(
+    float2 ruv, float fw,
     uint detailMode, float detailStrength, float4 detailParams,
     inout float3 colRgb, inout float2 outMicroGrad)
 {
     if (detailMode < 2u || detailStrength <= 0.002) return;
     float baseStr = saturate(detailStrength) * saturate(detailParams.w);
     float freq = max(detailParams.z, 16.0);
-    float fw = max(length(duvdx), length(duvdy));
     float mipFade = saturate((0.36 - fw * freq) * 4.5);
     float effStr = baseStr * mipFade;
     [branch] if (effStr > 0.002)
     {
+        // detailParams.xy is unit-normalized by ProceduralMicroDetailAnalyzer (avoids per-pixel sqrt/div!)
         float2 axis = detailParams.xy;
-        float axLen = length(axis);
-        axis = (axLen > 1e-4) ? (axis / axLen) : float2(0.0, 1.0);
         float2 perp = float2(-axis.y, axis.x);
         const float invTwoPi = 0.15915494;
 
-        if (detailMode == 2u)
+        [branch] if (detailMode == 2u)
         {
+            // Compact 2-harmonic anisotropic hair strand sheen + micro-groove (saves 2 wave ops on multi-layer hair!)
             float sAlong = dot(ruv, axis);
             float sAcross = dot(ruv, perp);
-            float wobble = 0.16 * TexZeroFastSin01(sAlong * (18.0 * invTwoPi) + TexZeroFastSin01(sAcross * (37.0 * invTwoPi)) * invTwoPi);
-            float s1, c1, s2, c2, s3, c3;
+            float wobble = 0.14 * TexZeroFastSin01(sAlong * (18.0 * invTwoPi));
+            float s1, c1, s2, c2;
             TexZeroFastSinCos01(sAcross * freq + wobble, s1, c1);
             TexZeroFastSinCos01(sAcross * freq * 1.73 + sAlong * 7.0, s2, c2);
-            TexZeroFastSinCos01(sAcross * freq * 2.91 - sAlong * 11.0, s3, c3);
-            float h = 0.55 * s1 + 0.30 * s2 + 0.15 * s3;
-            float dh = 0.55 * c1 + 0.30 * 1.73 * c2 + 0.15 * 2.91 * c3;
+            float h = 0.65 * s1 + 0.35 * s2;
+            float dh = 0.65 * c1 + 0.35 * 1.73 * c2;
             colRgb = saturate(colRgb * (1.0 + h * effStr * 0.042));
             outMicroGrad += perp * (clamp(dh, -2.5, 2.5) * effStr * 0.11);
         }
-        else if (detailMode == 3u)
+        else [branch] if (detailMode == 3u)
         {
             float u01 = dot(ruv, axis) * freq;
             float v01 = dot(ruv, perp) * freq;
@@ -324,6 +329,14 @@ void TexZeroApplyProceduralDetailRuntime(
             outMicroGrad += float2(cg1, cg2) * (effStr * 0.08);
         }
     }
+}
+
+void TexZeroApplyProceduralDetailRuntime(
+    float2 ruv, float2 duvdx, float2 duvdy,
+    uint detailMode, float detailStrength, float4 detailParams,
+    inout float3 colRgb, inout float2 outMicroGrad)
+{
+    TexZeroApplyProceduralDetailRuntimeGrad(ruv, max(length(duvdx), length(duvdy)), detailMode, detailStrength, detailParams, colRgb, outMicroGrad);
 }
 
 #endif
