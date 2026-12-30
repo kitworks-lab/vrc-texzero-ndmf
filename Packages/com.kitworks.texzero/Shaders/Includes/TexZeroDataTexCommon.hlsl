@@ -3,6 +3,21 @@
 
 #include "Packages/com.kitworks.texzero/Shaders/Includes/TexZeroCrispCommon.hlsl"
 
+// Phase 20: Clean macro-gated decoder & tier specialization (ZERO HLSL duplication across Full / AvqCore / YCoCgCore!)
+//   - TEXZERO_DT_DECODER_AVQ   : compiles AdaptiveVqBc1 main decoder only (excludes YCoCgResidual)
+//   - TEXZERO_DT_DECODER_YCOCG : compiles YCoCgResidual main decoder only (excludes AdaptiveVqBc1)
+//   - neither defined          : compiles both decoders (Full backward-compatible TexZero/lilToonDataTex*)
+#if defined(TEXZERO_DT_DECODER_AVQ) && !defined(TEXZERO_DT_DECODER_YCOCG)
+    #define TEXZERO_DT_ENABLE_YCOCG 0
+    #define TEXZERO_DT_ENABLE_AVQ   1
+#elif defined(TEXZERO_DT_DECODER_YCOCG) && !defined(TEXZERO_DT_DECODER_AVQ)
+    #define TEXZERO_DT_ENABLE_YCOCG 1
+    #define TEXZERO_DT_ENABLE_AVQ   0
+#else
+    #define TEXZERO_DT_ENABLE_YCOCG 1
+    #define TEXZERO_DT_ENABLE_AVQ   1
+#endif
+
 // Phase 14: Linear Uncompressed RGBA32 DataTexture Decoder (SM 5.0, width = 256, 1 texel = 1 uint32 word).
 // Zero static const icb arrays, zero per-material .shader generation, 100% bit-exact parity with Baked 60KB
 // AND unlocks 128KB / 256KB budgets in the exact same 6 shared shaders!
@@ -400,6 +415,7 @@ float4 TexZeroDtSampleBc1Grid(uint baseWordOffset, uint width, uint height, uint
 //--------------------------------------------------------------------------------------------------
 // 1. Main Decoder: YCoCgResidual (1024px / Native 2048px L3, mainKind == 1)
 //--------------------------------------------------------------------------------------------------
+#if TEXZERO_DT_ENABLE_YCOCG
 float3 TexZeroDtSampleBaseRgb888Bilinear(float2 ruv, uint baseWordOff, uint baseW, uint baseH)
 {
     ruv = saturate(ruv);
@@ -595,6 +611,9 @@ float3 TexZeroDtFetchResidualUvCached(
 //--------------------------------------------------------------------------------------------------
 // 2. Main Decoder: AdaptiveVqBc1_1024 (mainKind == 2)
 //--------------------------------------------------------------------------------------------------
+#endif // TEXZERO_DT_ENABLE_YCOCG
+
+#if TEXZERO_DT_ENABLE_AVQ
 struct TexZeroDtAvqParams
 {
     uint hdrOff;
@@ -687,6 +706,7 @@ float4 TexZeroDtFetchAvqUvCached(
     }
     return outCol;
 }
+#endif // TEXZERO_DT_ENABLE_AVQ
 
 //--------------------------------------------------------------------------------------------------
 // 3. Unified Main Evaluator (Pass-Specialized for Ultra-Fast FXC Compile & Bit-Exact Parity!)
@@ -705,6 +725,7 @@ float4 TexZeroDtEvaluateMain(float2 uv, float2 duvdx, float2 duvdy)
     {
         aOut = TexZeroDtSampleMainAlphaBilinear(ruv);
     }
+    #if TEXZERO_DT_ENABLE_AVQ
     else if ((flags & 256u) == 0u && mainKind == 2u)
     {
         TexZeroDtAvqParams p = TexZeroDtLoadAvqParams(flags);
@@ -712,6 +733,7 @@ float4 TexZeroDtEvaluateMain(float2 uv, float2 duvdx, float2 duvdy)
         TexZeroDtBc1Palette cPal = (TexZeroDtBc1Palette)0;
         aOut = TexZeroDtFetchAvqUvCached(ruv, p, cTileIdx, cTileHdr, cKey, cPal, cSym).a;
     }
+    #endif
     return float4(1.0, 1.0, 1.0, aOut);
 }
 #else
@@ -741,7 +763,10 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
 
     float4 col = float4(1.0, 1.0, 1.0, 1.0);
 
+    #if TEXZERO_DT_ENABLE_YCOCG
+    #if TEXZERO_DT_ENABLE_AVQ
     [branch] if (mainKind == 1u)
+    #endif
     {
         // --- YCoCgResidual (1024px / Native 2048px L3) ---
         TexZeroDtResParams p = TexZeroDtLoadResParams(flags);
@@ -890,7 +915,11 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
         }
         col = float4(rgb, 1.0);
     }
+    #endif // TEXZERO_DT_ENABLE_YCOCG
+    #if TEXZERO_DT_ENABLE_AVQ
+    #if TEXZERO_DT_ENABLE_YCOCG
     else if (mainKind == 2u)
+    #endif
     {
         // --- AdaptiveVqBc1_1024 ---
         TexZeroDtAvqParams p = TexZeroDtLoadAvqParams(flags);
@@ -1037,6 +1066,7 @@ float4 TexZeroDtEvaluateMainEx(float2 uv, float2 duvdx, float2 duvdy, out float2
             }
         }
     }
+    #endif // TEXZERO_DT_ENABLE_AVQ
 
     #if defined(LIL_PASS_FORWARD) && !defined(LIL_OUTLINE)
     [branch] if (allowPd)
@@ -1208,6 +1238,14 @@ float3 TexZeroDtSampleBakedNormal(float2 uv, float bumpScale, uint flags)
 // 5. Verified lilToon 2.4.1 OVERRIDE_* Hooks (compute ddx/ddy BEFORE any dynamic branch!)
 //--------------------------------------------------------------------------------------------------
 #if defined(LIL_PASS_FORWARD) && !defined(LIL_OUTLINE)
+    #if TEXZERO_DT_ENABLE_YCOCG && TEXZERO_DT_ENABLE_AVQ
+        #define TEXZERO_DT_EVAL_MAIN_DISPATCH(tzUv, tzDdx, tzDdy, tzMicroNormalGrad) \
+            [branch] if (_TZ_DT_Cfg0.x < 0.5) { LIL_GET_MAIN_TEX } \
+            else { fd.col = TexZeroDtEvaluateMainEx(tzUv, tzDdx, tzDdy, tzMicroNormalGrad); }
+    #else
+        #define TEXZERO_DT_EVAL_MAIN_DISPATCH(tzUv, tzDdx, tzDdy, tzMicroNormalGrad) \
+            fd.col = TexZeroDtEvaluateMainEx(tzUv, tzDdx, tzDdy, tzMicroNormalGrad);
+    #endif
     #define OVERRIDE_MAIN \
         float2 tzMicroNormalGrad = float2(0.0, 0.0); \
         { \
@@ -1216,8 +1254,7 @@ float3 TexZeroDtSampleBakedNormal(float2 uv, float bumpScale, uint flags)
             float2 tzUv = (((tzFlags & 1u) != 0u) && ((tzFlags & 2u) == 0u)) ? fd.uv3 : tzBaseUv; \
             float2 tzDdx = ddx(tzUv); \
             float2 tzDdy = ddy(tzUv); \
-            [branch] if (_TZ_DT_Cfg0.x < 0.5) { LIL_GET_MAIN_TEX } \
-            else { fd.col = TexZeroDtEvaluateMainEx(tzUv, tzDdx, tzDdy, tzMicroNormalGrad); } \
+            TEXZERO_DT_EVAL_MAIN_DISPATCH(tzUv, tzDdx, tzDdy, tzMicroNormalGrad) \
         } \
         [branch] if (any(abs(_MainTexHSVG - float4(0.0, 1.0, 1.0, 1.0)) > 1e-4) || _MainGradationStrength > 1e-4) \
         { \
@@ -1227,14 +1264,21 @@ float3 TexZeroDtSampleBakedNormal(float2 uv, float bumpScale, uint flags)
 #elif defined(LIL_PASS_SHADOWCASTER) && (LIL_RENDER == 0)
     // Opaque ShadowCaster never needs albedo/alpha decode
 #else
+    #if TEXZERO_DT_ENABLE_YCOCG && TEXZERO_DT_ENABLE_AVQ
+        #define TEXZERO_DT_EVAL_MAIN_SIMPLE(tzUv, tzDdx, tzDdy) \
+            [branch] if (_TZ_DT_Cfg0.x < 0.5) { LIL_GET_MAIN_TEX } \
+            else { fd.col = TexZeroDtEvaluateMain(tzUv, tzDdx, tzDdy); }
+    #else
+        #define TEXZERO_DT_EVAL_MAIN_SIMPLE(tzUv, tzDdx, tzDdy) \
+            fd.col = TexZeroDtEvaluateMain(tzUv, tzDdx, tzDdy);
+    #endif
     #define OVERRIDE_MAIN \
         { \
             uint tzFlags = (uint)round(_TZ_DT_Cfg0.y); \
             float2 tzUv = (((tzFlags & 1u) != 0u) && ((tzFlags & 2u) == 0u)) ? fd.uv3 : fd.uvMain; \
             float2 tzDdx = ddx(tzUv); \
             float2 tzDdy = ddy(tzUv); \
-            [branch] if (_TZ_DT_Cfg0.x < 0.5) { LIL_GET_MAIN_TEX } \
-            else { fd.col = TexZeroDtEvaluateMain(tzUv, tzDdx, tzDdy); } \
+            TEXZERO_DT_EVAL_MAIN_SIMPLE(tzUv, tzDdx, tzDdy) \
         } \
         LIL_APPLY_MAIN_TONECORRECTION \
         fd.col *= _Color;

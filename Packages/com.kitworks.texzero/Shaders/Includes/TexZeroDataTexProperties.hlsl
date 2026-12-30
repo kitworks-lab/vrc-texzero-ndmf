@@ -34,6 +34,7 @@
     float4 _TZ_MicroDetailParams; \
     float _TZ_CrispVersion; \
     float _TZ_CrispEdgeStrength; \
-    float _TZ_CrispEdgeThreshold;
+    float _TZ_CrispEdgeThreshold; \
+    float _TZ_RuntimeLodOpt;
 
 #endif

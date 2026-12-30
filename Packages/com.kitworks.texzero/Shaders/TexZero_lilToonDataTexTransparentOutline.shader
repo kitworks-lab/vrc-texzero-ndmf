@@ -432,10 +432,12 @@ Shader "TexZero/lilToonDataTexTransparentOutline"
         _TZ_CrispVersion          ("TexZero Crisp Version (0=v1, 1=v2)", Float) = 1
         _TZ_CrispEdgeStrength     ("TexZero Crisp Boundary Strength", Range(0, 1)) = 0.85
         _TZ_CrispEdgeThreshold    ("TexZero Crisp Color-Diff Threshold", Range(0.02, 0.50)) = 0.12
+        _TZ_RuntimeLodOpt         ("TexZero Runtime LOD Optimization", Float) = 1
     }
 
     HLSLINCLUDE
         #define LIL_RENDER 2
+        #define TEXZERO_DT_TIER_FULL
     ENDHLSL
 
     SubShader
