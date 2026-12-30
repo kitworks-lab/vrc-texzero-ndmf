@@ -3166,12 +3166,22 @@ namespace KitWorks.TexZero.Core.Tests
 
             public bool TryRefineAndAssignAdaptiveVqBc1(
                 float[] rawWeightedBlockRgb, float[] rawBlockAlpha, int totalBlocks,
-                float[] centroids, int dictSize, bool useD4Symmetry, bool hasPunchthrough,
+                float[] centroids, ref int dictSize, bool useD4Symmetry, bool hasPunchthrough,
                 int lbgIterations, float boundaryContinuityWeight, GpuBlockBoundaryMeta[] boundaryMeta,
                 uint[] outDictWords, int[] outBlockToDict, byte[] outBlockSym)
             {
                 AvqCalls++;
                 if (!ReturnSuccess) return false;
+                if (centroids == null)
+                {
+                    centroids = new float[dictSize * 48];
+                    int step = Math.Max(1, totalBlocks / Math.Max(1, dictSize));
+                    for (int c = 0; c < dictSize; c++)
+                    {
+                        int srcB = Math.Min(totalBlocks - 1, c * step);
+                        Array.Copy(rawWeightedBlockRgb, srcB * 48, centroids, c * 48, 48);
+                    }
+                }
                 // Deterministic exact D x 8 reference search
                 int symCount = useD4Symmetry ? 8 : 1;
                 float iswR = 1f / (float)Math.Sqrt(1.2), iswG = 1f / (float)Math.Sqrt(2.0), iswB = 1f / (float)Math.Sqrt(0.8);
@@ -3236,6 +3246,25 @@ namespace KitWorks.TexZero.Core.Tests
                 outGainDictWords = null; outActualGainDict = 0;
                 outBlockShapeIdx = null; outBlockSym = null; outBlockSign = null; outBlockGainIdx = null;
                 if (!ReturnSuccess) return false;
+
+                if (initShapeCentroids == null)
+                {
+                    initShapeCentroids = new float[shapeDictSize * 16];
+                    int step = Math.Max(1, totalBlocks / Math.Max(1, shapeDictSize));
+                    for (int s = 0; s < shapeDictSize; s++)
+                    {
+                        int srcB = Math.Min(totalBlocks - 1, s * step);
+                        float maxA = 1e-4f;
+                        for (int k = 0; k < 16; k++)
+                        {
+                            int o = (srcB * 16 + k) * 3;
+                            float lum = 0.299f * blockResidRgb[o] + 0.587f * blockResidRgb[o + 1] + 0.114f * blockResidRgb[o + 2];
+                            initShapeCentroids[s * 16 + k] = lum;
+                            if (Math.Abs(lum) > maxA) maxA = Math.Abs(lum);
+                        }
+                        for (int k = 0; k < 16; k++) initShapeCentroids[s * 16 + k] /= maxA;
+                    }
+                }
 
                 // Deterministic exact S x 8 reference path
                 outActualShapeDict = shapeDictSize;

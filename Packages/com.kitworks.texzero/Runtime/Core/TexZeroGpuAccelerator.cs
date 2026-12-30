@@ -37,15 +37,18 @@ namespace KitWorks.TexZero.Core
         string UnavailableReason { get; }
 
         /// <summary>
-        /// Runs GPU-resident AdaptiveVqBc1 full D x 8 exact D4 LBG refinement (with deterministic fixed-point
-        /// integer atomic M-step), GPU BC1 dictionary encoding, and optional 2-pass checkerboard boundary-aware assignment.
+        /// Runs GPU-resident AdaptiveVqBc1 codebook construction (when <paramref name="centroids"/> is null,
+        /// using 100% deterministic GPU greedy top-SSE LBG-Split over all blocks), full D x 8 exact D4 LBG refinement
+        /// (with deterministic fixed-point integer atomic M-step), GPU BC1 dictionary encoding,
+        /// and optional 2-pass checkerboard boundary-aware assignment.
+        /// On return, <paramref name="dictSize"/> is updated to the actual active dictionary size (&lt;= input max).
         /// </summary>
         bool TryRefineAndAssignAdaptiveVqBc1(
             float[] rawWeightedBlockRgb,
             float[] rawBlockAlpha,
             int totalBlocks,
             float[] centroids,
-            int dictSize,
+            ref int dictSize,
             bool useD4Symmetry,
             bool hasPunchthrough,
             int lbgIterations,

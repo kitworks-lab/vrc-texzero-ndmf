@@ -749,84 +749,11 @@ namespace KitWorks.TexZero.Core
                         }
                     }
 
-                    // Fast deterministic strided TSVQ seeding (<= 6,144 canonical blocks; GPU LBG refines over 100% of all blocks!)
+                    // 100% GPU-resident full-dataset Greedy Top-SSE LBG-Split + Full D x 8 Exact D4 LBG + BC1 + Boundary Refine
                     int targetDict = Math.Min(dictCap, totalBlocks);
-                    int maxSeedBlocks = Math.Max(targetDict * 6, 3072);
-                    int seedStep = totalBlocks > maxSeedBlocks ? Math.Max(1, totalBlocks / maxSeedBlocks) : 1;
-                    int seedCount = (totalBlocks + seedStep - 1) / seedStep;
-                    var seedRgb = new float[seedCount * 48];
-                    Span<float> tmpLuma = stackalloc float[16];
-                    float iswR = InvSqrtWeightR, iswG = InvSqrtWeightG, iswB = InvSqrtWeightB;
-                    for (int si = 0; si < seedCount; si++)
-                    {
-                        int srcOff = (si * seedStep) * 48;
-                        int dstOff = si * 48;
-                        if (useD4Symmetry)
-                        {
-                            for (int pk = 0; pk < 16; pk++)
-                            {
-                                int p3 = srcOff + pk * 3;
-                                tmpLuma[pk] = 0.299f * (rawWeightedRgb[p3] * iswR)
-                                            + 0.587f * (rawWeightedRgb[p3 + 1] * iswG)
-                                            + 0.114f * (rawWeightedRgb[p3 + 2] * iswB);
-                            }
-                            byte sym = ChooseCanonicalD4Symmetry(tmpLuma);
-                            for (int pk = 0; pk < 16; pk++)
-                            {
-                                int ck3 = YCoCgResidualEncoder.D4ForwardMap[sym, pk] * 3;
-                                int p3 = pk * 3;
-                                seedRgb[dstOff + ck3] = rawWeightedRgb[srcOff + p3];
-                                seedRgb[dstOff + ck3 + 1] = rawWeightedRgb[srcOff + p3 + 1];
-                                seedRgb[dstOff + ck3 + 2] = rawWeightedRgb[srcOff + p3 + 2];
-                            }
-                        }
-                        else
-                        {
-                            Array.Copy(rawWeightedRgb, srcOff, seedRgb, dstOff, 48);
-                        }
-                    }
-
-                    var seedPerm = new int[seedCount];
-                    for (int i = 0; i < seedCount; i++) seedPerm[i] = i;
-                    var flatCentroids = new float[targetDict * 48];
-                    var slices = new ClusterSlice[targetDict];
-                    int clusterCount = 1;
-                    slices[0] = CreateClusterSlice(seedPerm, 0, seedCount, 0, seedRgb, flatCentroids);
-                    var tmpCA = new float[48];
-                    var tmpCB = new float[48];
-                    while (clusterCount < targetDict)
-                    {
-                        int bestIdx = -1;
-                        double bestSse = 1e-6;
-                        for (int c = 0; c < clusterCount; c++)
-                        {
-                            if (slices[c].Count >= 2 && slices[c].TotalSse > bestSse)
-                            {
-                                bestSse = slices[c].TotalSse;
-                                bestIdx = c;
-                            }
-                        }
-                        if (bestIdx < 0) break;
-                        if (!SplitClusterSlice(seedPerm, slices[bestIdx], clusterCount, seedRgb, flatCentroids, tmpCA, tmpCB, out ClusterSlice left, out ClusterSlice right))
-                        {
-                            slices[bestIdx].TotalSse = 0.0;
-                            continue;
-                        }
-                        slices[bestIdx] = left;
-                        slices[clusterCount] = right;
-                        clusterCount++;
-                    }
-
-                    actualDictSize = clusterCount;
-                    dictIndexBits = Math.Max(1, BitsNeeded(actualDictSize));
-                    bitsPerIndex = dictIndexBits + symBits;
-
-                    var orderedCentroids = new float[actualDictSize * 48];
-                    for (int c = 0; c < actualDictSize; c++)
-                        Array.Copy(flatCentroids, slices[c].CentroidIdx * 48, orderedCentroids, c * 48, 48);
-
-                    dictWords = new uint[actualDictSize * 2];
-                    GpuBlockBoundaryMeta[] boundaryMeta = (boundaryContinuityWeight > 1e-5f && actualDictSize > 1)
+                    actualDictSize = targetDict;
+                    var rawDictWords = new uint[targetDict * 2];
+                    GpuBlockBoundaryMeta[] boundaryMeta = (boundaryContinuityWeight > 1e-5f && targetDict > 1)
                         ? TexZeroGpuBoundaryHelper.BuildBlockBoundaryMeta(tileLevel, totalBlocks)
                         : null;
 
@@ -834,16 +761,33 @@ namespace KitWorks.TexZero.Core
                         rawWeightedRgb,
                         rawAlphaAll,
                         totalBlocks,
-                        orderedCentroids,
-                        actualDictSize,
+                        centroids: null,
+                        ref actualDictSize,
                         useD4Symmetry,
                         hasPunchthrough,
                         lbgIterations: 4,
                         boundaryContinuityWeight,
                         boundaryMeta,
-                        dictWords,
+                        rawDictWords,
                         blockToDict,
                         blockSym);
+
+                    if (gpuSucceeded)
+                    {
+                        if (actualDictSize < 1) actualDictSize = 1;
+                        if (actualDictSize > targetDict) actualDictSize = targetDict;
+                        dictIndexBits = Math.Max(1, BitsNeeded(actualDictSize));
+                        bitsPerIndex = dictIndexBits + symBits;
+                        if (actualDictSize == targetDict)
+                        {
+                            dictWords = rawDictWords;
+                        }
+                        else
+                        {
+                            dictWords = new uint[actualDictSize * 2];
+                            Array.Copy(rawDictWords, 0, dictWords, 0, actualDictSize * 2);
+                        }
+                    }
                 }
 
                 if (!gpuSucceeded)

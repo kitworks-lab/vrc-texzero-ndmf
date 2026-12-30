@@ -5298,7 +5298,9 @@ namespace KitWorks.TexZero.Tests
                     "AvqAssignD4Exact",
                     "AvqFinalizeCentroids",
                     "AvqEncodeDictBc1AndDecode",
-                    "AvqBoundaryRefineCheckerboard"
+                    "AvqBoundaryRefineCheckerboard",
+                    "AvqInitGlobalCentroid",
+                    "AvqSelectAndSplitTopSse"
                 });
 
             AssertComputeShaderZeroErrorsAndWarnings(
@@ -5315,7 +5317,11 @@ namespace KitWorks.TexZero.Tests
                     "YCoCgGainAssign",
                     "YCoCgFinalizeGains",
                     "YCoCgJointAssignD4Exact",
-                    "YCoCgBoundaryRefineCheckerboard"
+                    "YCoCgBoundaryRefineCheckerboard",
+                    "YCoCgInitGlobalShape",
+                    "YCoCgSelectAndSplitTopShapes",
+                    "YCoCgInitGlobalGain",
+                    "YCoCgSelectAndSplitTopGains"
                 });
 
             AssertComputeShaderZeroErrorsAndWarnings(

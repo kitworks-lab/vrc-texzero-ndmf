@@ -16,6 +16,10 @@
 #pragma kernel YCoCgFinalizeGains
 #pragma kernel YCoCgJointAssignD4Exact
 #pragma kernel YCoCgBoundaryRefineCheckerboard
+#pragma kernel YCoCgInitGlobalShape
+#pragma kernel YCoCgSelectAndSplitTopShapes
+#pragma kernel YCoCgInitGlobalGain
+#pragma kernel YCoCgSelectAndSplitTopGains
 
 struct GpuBlockBoundaryMeta
 {
@@ -30,11 +34,14 @@ static const float kGainFixedScale = 256.0f;
 
 uint _TotalBlocks;
 uint _ShapeDictSize;
+uint _SearchShapeCap;
 uint _GainDictSize;
+uint _SearchGainCap;
 uint _DoAccumulate;
 uint _AdaptiveHighContrast;
 uint _ZeroGainIdx;
 uint _PassParity;
+uint _SplitBudget;
 float _ResidualSoftShrink;
 float _BoundaryWeight;
 
@@ -47,7 +54,8 @@ RWStructuredBuffer<float> _BlockShapeWeight;
 RWStructuredBuffer<float> _ShapeCentroids;
 RWStructuredBuffer<uint> _BlockShapeKey;
 RWStructuredBuffer<int> _ShapeAccum;
-RWStructuredBuffer<uint> _ShapeAccumW;
+RWStructuredBuffer<uint> _ShapeStats; // [s*4 + 0]=accumW, [s*4 + 1]=count, [s*4 + 2]=sse, [s*4 + 3]=farthest
+RWStructuredBuffer<uint> _ActiveShapeDict;
 
 RWStructuredBuffer<uint> _ShapeDictWords;
 RWStructuredBuffer<float> _QShapes;
@@ -62,7 +70,8 @@ RWStructuredBuffer<uint> _AnySoftShrunk;
 
 RWStructuredBuffer<float> _GainCentroids;
 RWStructuredBuffer<int> _GainAccum;
-RWStructuredBuffer<uint> _GainAccumW;
+RWStructuredBuffer<uint> _GainStats; // [g*4 + 0]=accumW, [g*4 + 1]=count, [g*4 + 2]=sse, [g*4 + 3]=farthest
+RWStructuredBuffer<uint> _ActiveGainDict;
 RWStructuredBuffer<float4> _QGainsW2; // xyz = qGain RGB, w = 1.2*r^2 + 2.0*g^2 + 0.8*b^2
 
 RWStructuredBuffer<uint> _OutBlockCodes;
@@ -177,7 +186,7 @@ void YCoCgClearShapeAccum(uint3 tid : SV_DispatchThreadID)
 {
     uint idx = tid.x;
     if (idx < _ShapeDictSize * 16u) _ShapeAccum[idx] = 0;
-    if (idx < _ShapeDictSize) _ShapeAccumW[idx] = 0u;
+    if (idx < _ShapeDictSize * 4u) _ShapeStats[idx] = 0u;
 }
 
 // =========================================================================================
@@ -208,11 +217,12 @@ void YCoCgShapeAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_Gro
         w = _BlockShapeWeight[b];
     }
 
+    uint activeShapes = min(_SearchShapeCap, _ActiveShapeDict[0]);
     float bestErr = 1e9f;
     uint bestKey = 0xFFFFFFFFu;
 
     [loop]
-    for (uint baseS = 0u; baseS < _ShapeDictSize; baseS += 32u)
+    for (uint baseS = 0u; baseS < _SearchShapeCap; baseS += 32u)
     {
         // Load 32 shapes (512 floats = 8 floats/thread) into groupshared
         [unroll]
@@ -222,7 +232,7 @@ void YCoCgShapeAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_Gro
             uint ts = flat >> 4u;
             uint pk = flat & 15u;
             uint s = baseS + ts;
-            gs_shapeTile[ts][pk] = (s < _ShapeDictSize) ? _ShapeCentroids[s * 16u + pk] : 0.0f;
+            gs_shapeTile[ts][pk] = (s < activeShapes) ? _ShapeCentroids[s * 16u + pk] : 0.0f;
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -230,7 +240,7 @@ void YCoCgShapeAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_Gro
         {
             uint s = baseS + gtid;
             float ns = 0.0f;
-            if (s < _ShapeDictSize)
+            if (s < activeShapes)
             {
                 [unroll]
                 for (uint k = 0u; k < 16u; k++)
@@ -243,9 +253,9 @@ void YCoCgShapeAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_Gro
         }
         GroupMemoryBarrierWithGroupSync();
 
-        if (valid)
+        if (valid && baseS < activeShapes)
         {
-            uint tileLen = min(32u, _ShapeDictSize - baseS);
+            uint tileLen = min(32u, activeShapes - baseS);
             [loop]
             for (uint ts = 0u; ts < tileLen; ts++)
             {
@@ -286,8 +296,16 @@ void YCoCgShapeAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_Gro
             uint bestSgn = bestKey & 1u;
             float sgnF = (bestSgn != 0u) ? -1.0f : 1.0f;
 
+            uint stBase = bestS * 4u;
             uint qW = (uint)floor(clamp(w, 0.01f, 7.0f) * kShapeFixedScale + 0.5f);
-            InterlockedAdd(_ShapeAccumW[bestS], qW);
+            InterlockedAdd(_ShapeStats[stBase], qW);
+            InterlockedAdd(_ShapeStats[stBase + 1u], 1u);
+
+            float wErr = w * bestErr;
+            uint qSse = (wErr > 1e-6f) ? max(1u, min((uint)floor(wErr * 16.0f + 0.5f), 4096u)) : 0u;
+            if (qSse > 0u) InterlockedAdd(_ShapeStats[stBase + 2u], qSse);
+            uint qFar = min((uint)floor(sqrt(max(wErr, 0.0f)) * 1023.0f + 0.5f), 16383u);
+            InterlockedMax(_ShapeStats[stBase + 3u], (qFar << 18u) | (b & 0x3FFFFu));
 
             uint cBase = bestS * 16u;
             [unroll]
@@ -308,10 +326,11 @@ void YCoCgShapeAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_Gro
 [numthreads(64, 1, 1)]
 void YCoCgFinalizeShapes(uint3 tid : SV_DispatchThreadID)
 {
+    uint activeShapes = min(_ShapeDictSize, _ActiveShapeDict[0]);
     uint s = tid.x;
-    if (s >= _ShapeDictSize) return;
+    if (s >= activeShapes) return;
 
-    uint wSum = _ShapeAccumW[s];
+    uint wSum = _ShapeStats[s * 4u];
     if (wSum == 0u) return;
 
     float inv = 1.0f / (float)wSum;
@@ -329,8 +348,9 @@ void YCoCgFinalizeShapes(uint3 tid : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void YCoCgQuantizeShapes(uint3 tid : SV_DispatchThreadID)
 {
+    uint activeShapes = min(_ShapeDictSize, _ActiveShapeDict[0]);
     uint s = tid.x;
-    if (s >= _ShapeDictSize) return;
+    if (s >= activeShapes) return;
 
     uint cBase = s * 16u;
     float scaleNorm = 1.0f;
@@ -467,7 +487,7 @@ void YCoCgClearGainAccum(uint3 tid : SV_DispatchThreadID)
 {
     uint idx = tid.x;
     if (idx < _GainDictSize * 3u) _GainAccum[idx] = 0;
-    if (idx < _GainDictSize) _GainAccumW[idx] = 0u;
+    if (idx < _GainDictSize * 4u) _GainStats[idx] = 0u;
 }
 
 groupshared float3 gs_gainTile[64];
@@ -487,23 +507,24 @@ void YCoCgGainAssign(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
         w = _BlockGainWeights[b];
     }
 
+    uint activeGains = min(_SearchGainCap, _ActiveGainDict[0]);
     float bestD = 1e9f;
     uint bestG = 0xFFFFFFFFu;
 
     [loop]
-    for (uint baseG = 0u; baseG < _GainDictSize; baseG += 64u)
+    for (uint baseG = 0u; baseG < _SearchGainCap; baseG += 64u)
     {
         uint g = baseG + gtid;
-        if (g < _GainDictSize)
+        if (g < activeGains)
         {
             uint off = g * 3u;
             gs_gainTile[gtid] = float3(_GainCentroids[off], _GainCentroids[off + 1u], _GainCentroids[off + 2u]);
         }
         GroupMemoryBarrierWithGroupSync();
 
-        if (valid)
+        if (valid && baseG < activeGains)
         {
-            uint tileLen = min(64u, _GainDictSize - baseG);
+            uint tileLen = min(64u, activeGains - baseG);
             [loop]
             for (uint tg = 0u; tg < tileLen; tg++)
             {
@@ -523,10 +544,18 @@ void YCoCgGainAssign(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
     if (valid)
     {
         if (bestG == 0xFFFFFFFFu) bestG = 0u;
+        uint stBase = bestG * 4u;
+        InterlockedAdd(_GainStats[stBase + 1u], 1u);
+        float wErr = w * bestD;
+        uint qSse = (wErr > 1e-6f) ? max(1u, min((uint)floor(wErr * 16.0f + 0.5f), 4096u)) : 0u;
+        if (qSse > 0u) InterlockedAdd(_GainStats[stBase + 2u], qSse);
+        uint qFar = min((uint)floor(sqrt(max(wErr, 0.0f)) * 1023.0f + 0.5f), 16383u);
+        InterlockedMax(_GainStats[stBase + 3u], (qFar << 18u) | (b & 0x3FFFFu));
+
         uint qW = (uint)floor(clamp(w, 0.0f, 16.0f) * kGainFixedScale + 0.5f);
         if (qW > 0u)
         {
-            InterlockedAdd(_GainAccumW[bestG], qW);
+            InterlockedAdd(_GainStats[stBase], qW);
             uint aOff = bestG * 3u;
             InterlockedAdd(_GainAccum[aOff], DeterministicRoundSigned(clamp(gv.x * w, -16.0f, 16.0f) * kGainFixedScale));
             InterlockedAdd(_GainAccum[aOff + 1u], DeterministicRoundSigned(clamp(gv.y * w, -16.0f, 16.0f) * kGainFixedScale));
@@ -538,10 +567,11 @@ void YCoCgGainAssign(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 [numthreads(64, 1, 1)]
 void YCoCgFinalizeGains(uint3 tid : SV_DispatchThreadID)
 {
+    uint activeGains = min(_GainDictSize, _ActiveGainDict[0]);
     uint g = tid.x;
-    if (g >= _GainDictSize) return;
+    if (g >= activeGains) return;
 
-    uint wSum = _GainAccumW[g];
+    uint wSum = _GainStats[g * 4u];
     if (wSum == 0u) return;
 
     float inv = 1.0f / (float)wSum;
@@ -593,12 +623,13 @@ void YCoCgJointAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_Gro
         }
     }
 
+    uint activeShapes = min(_SearchShapeCap, _ActiveShapeDict[0]);
     float bestRelErr = 1e9f;
     uint bestKey = 0xFFFFFFFFu;
     uint bestS = 0u, bestSym = 0u, bestSign = 0u, bestG = _ZeroGainIdx;
 
     [loop]
-    for (uint baseS = 0u; baseS < _ShapeDictSize; baseS += 16u)
+    for (uint baseS = 0u; baseS < _SearchShapeCap; baseS += 16u)
     {
         [unroll]
         for (uint step = 0u; step < 4u; step++)
@@ -607,18 +638,18 @@ void YCoCgJointAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_Gro
             uint ts = flat >> 4u;
             uint pk = flat & 15u;
             uint s = baseS + ts;
-            gs_qShapeTile[ts][pk] = (s < _ShapeDictSize) ? _QShapes[s * 16u + pk] : 0.0f;
+            gs_qShapeTile[ts][pk] = (s < activeShapes) ? _QShapes[s * 16u + pk] : 0.0f;
         }
         if (gtid < 16u)
         {
             uint s = baseS + gtid;
-            gs_qShapeNorm[gtid] = (s < _ShapeDictSize) ? _QShapeNormSq[s] : 0.0f;
+            gs_qShapeNorm[gtid] = (s < activeShapes) ? _QShapeNormSq[s] : 0.0f;
         }
         GroupMemoryBarrierWithGroupSync();
 
-        if (active)
+        if (active && baseS < activeShapes)
         {
-            uint tileLen = min(16u, _ShapeDictSize - baseS);
+            uint tileLen = min(16u, activeShapes - baseS);
             [loop]
             for (uint ts = 0u; ts < tileLen; ts++)
             {
@@ -854,9 +885,10 @@ void YCoCgBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid 
                     - 2.0f * curDot;
     }
 
-    // Evaluate ALL S x 8 x 2 shapes against exact algebraic boundary objective
+    // Evaluate ALL activeShapes x 8 x 2 shapes against exact algebraic boundary objective
+    uint activeShapes = min(_SearchShapeCap, _ActiveShapeDict[0]);
     [loop]
-    for (uint baseS = 0u; baseS < _ShapeDictSize; baseS += 16u)
+    for (uint baseS = 0u; baseS < _SearchShapeCap; baseS += 16u)
     {
         [unroll]
         for (uint step = 0u; step < 4u; step++)
@@ -865,7 +897,7 @@ void YCoCgBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid 
             uint ts = flat >> 4u;
             uint pk = flat & 15u;
             uint s = baseS + ts;
-            gs_qShapeTile[ts][pk] = (s < _ShapeDictSize) ? _QShapes[s * 16u + pk] : 0.0f;
+            gs_qShapeTile[ts][pk] = (s < activeShapes) ? _QShapes[s * 16u + pk] : 0.0f;
         }
         [unroll]
         for (uint step2 = 0u; step2 < 2u; step2++)
@@ -874,19 +906,19 @@ void YCoCgBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid 
             uint ts2 = flat2 >> 3u;
             uint sym2 = flat2 & 7u;
             uint s2 = baseS + ts2;
-            gs_qShapeTopTile[ts2][sym2] = (s2 < _ShapeDictSize) ? _QShapeTopSq[s2 * 8u + sym2] : 0.0f;
-            gs_qShapeLeftTile[ts2][sym2] = (s2 < _ShapeDictSize) ? _QShapeLeftSq[s2 * 8u + sym2] : 0.0f;
+            gs_qShapeTopTile[ts2][sym2] = (s2 < activeShapes) ? _QShapeTopSq[s2 * 8u + sym2] : 0.0f;
+            gs_qShapeLeftTile[ts2][sym2] = (s2 < activeShapes) ? _QShapeLeftSq[s2 * 8u + sym2] : 0.0f;
         }
         if (gtid < 16u)
         {
             uint s = baseS + gtid;
-            gs_qShapeNorm[gtid] = (s < _ShapeDictSize) ? _QShapeNormSq[s] : 0.0f;
+            gs_qShapeNorm[gtid] = (s < activeShapes) ? _QShapeNormSq[s] : 0.0f;
         }
         GroupMemoryBarrierWithGroupSync();
 
-        if (doRefine)
+        if (doRefine && baseS < activeShapes)
         {
-            uint tileLen = min(16u, _ShapeDictSize - baseS);
+            uint tileLen = min(16u, activeShapes - baseS);
             [loop]
             for (uint ts = 0u; ts < tileLen; ts++)
             {
@@ -1011,5 +1043,274 @@ void YCoCgBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid 
         {
             _OutBlockCodes[b] = curCode;
         }
+    }
+}
+
+// =========================================================================================
+// Kernel 12: Initialize Global Shape Centroid (S = 1) via Deterministic Oriented Weighted Sum
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgInitGlobalShape(uint3 tid : SV_DispatchThreadID)
+{
+    uint b = tid.x;
+    if (b >= _TotalBlocks) return;
+    if (b == 0u) _ActiveShapeDict[0] = 1u;
+
+    uint sOff = b * 16u;
+    float x[16];
+    [unroll]
+    for (uint k = 0u; k < 16u; k++) x[k] = _BlockRawShape[sOff + k];
+
+    float orient = (x[0] + x[1] + x[4] + x[5]) - (x[10] + x[11] + x[14] + x[15]);
+    float sgnF = (orient < 0.0f) ? -1.0f : 1.0f;
+    float w = _BlockShapeWeight[b];
+
+    uint qW = (uint)floor(clamp(w, 0.01f, 7.0f) * kShapeFixedScale + 0.5f);
+    InterlockedAdd(_ShapeStats[0], qW);
+    [unroll]
+    for (uint k2 = 0u; k2 < 16u; k2++)
+    {
+        float vw = clamp(x[k2] * sgnF * w, -7.0f, 7.0f);
+        InterlockedAdd(_ShapeAccum[k2], DeterministicRoundSigned(vw * kShapeFixedScale));
+    }
+}
+
+// =========================================================================================
+// Kernel 13: 100% Deterministic GPU Greedy Top-SSE Shape Split (Single Workgroup, S <= 256)
+// =========================================================================================
+groupshared uint gs_ycSplitSse[256];
+groupshared uint gs_ycRedSse[64];
+groupshared uint gs_ycRedIdx[64];
+groupshared uint gs_ycPicked[128];
+groupshared uint gs_ycAdded;
+groupshared uint gs_ycStop;
+
+[numthreads(64, 1, 1)]
+void YCoCgSelectAndSplitTopShapes(uint gtid : SV_GroupIndex)
+{
+    uint curK = min(_ShapeDictSize, _ActiveShapeDict[0]);
+    uint maxAdd = (_ShapeDictSize > curK) ? min(_SplitBudget, min(128u, _ShapeDictSize - curK)) : 0u;
+    if (gtid == 0u)
+    {
+        gs_ycAdded = 0u;
+        gs_ycStop = 0u;
+    }
+
+    [loop]
+    for (uint c = gtid; c < 256u; c += 64u)
+    {
+        uint v = 0u;
+        if (c < curK && _ShapeStats[c * 4u + 1u] >= 2u)
+        {
+            v = _ShapeStats[c * 4u + 2u];
+        }
+        gs_ycSplitSse[c] = v;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    [loop]
+    for (uint s = 0u; s < _SplitBudget; s++)
+    {
+        uint mySse = 0u;
+        uint myIdx = 0xFFFFFFFFu;
+        if (s < maxAdd && gs_ycStop == 0u)
+        {
+            [loop]
+            for (uint c2 = gtid; c2 < curK; c2 += 64u)
+            {
+                uint v = gs_ycSplitSse[c2];
+                if (v > mySse || (v == mySse && v > 0u && c2 < myIdx))
+                {
+                    mySse = v;
+                    myIdx = c2;
+                }
+            }
+        }
+        gs_ycRedSse[gtid] = mySse;
+        gs_ycRedIdx[gtid] = myIdx;
+        GroupMemoryBarrierWithGroupSync();
+
+        [unroll]
+        for (uint stride = 32u; stride > 0u; stride >>= 1u)
+        {
+            if (gtid < stride)
+            {
+                uint oSse = gs_ycRedSse[gtid + stride];
+                uint oIdx = gs_ycRedIdx[gtid + stride];
+                uint mSse = gs_ycRedSse[gtid];
+                uint mIdx = gs_ycRedIdx[gtid];
+                if (oSse > mSse || (oSse == mSse && oSse > 0u && oIdx < mIdx))
+                {
+                    gs_ycRedSse[gtid] = oSse;
+                    gs_ycRedIdx[gtid] = oIdx;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+
+        if (gtid == 0u && s < maxAdd && gs_ycStop == 0u)
+        {
+            if (gs_ycRedSse[0] == 0u || gs_ycRedIdx[0] >= curK)
+            {
+                gs_ycStop = 1u;
+            }
+            else
+            {
+                uint winC = gs_ycRedIdx[0];
+                gs_ycPicked[s] = winC;
+                gs_ycSplitSse[winC] = 0u;
+                gs_ycAdded = s + 1u;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint added = gs_ycAdded;
+    [loop]
+    for (uint i = gtid; i < added; i += 64u)
+    {
+        uint parentC = gs_ycPicked[i];
+        uint newC = curK + i;
+        uint bFar = min(_ShapeStats[parentC * 4u + 3u] & 0x3FFFFu, _TotalBlocks - 1u);
+        uint srcBase = bFar * 16u;
+        uint dstBase = newC * 16u;
+        [unroll]
+        for (uint pk = 0u; pk < 16u; pk++)
+        {
+            _ShapeCentroids[dstBase + pk] = _BlockRawShape[srcBase + pk];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gtid == 0u)
+    {
+        _ActiveShapeDict[0] = curK + added;
+    }
+}
+
+// =========================================================================================
+// Kernel 14: Initialize Global 3D RGB Gain Centroid (G = 1)
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgInitGlobalGain(uint3 tid : SV_DispatchThreadID)
+{
+    uint b = tid.x;
+    if (b >= _TotalBlocks) return;
+    if (b == 0u) _ActiveGainDict[0] = 1u;
+
+    uint gOff = b * 3u;
+    float3 gv = float3(_BlockGains[gOff], _BlockGains[gOff + 1u], _BlockGains[gOff + 2u]);
+    float w = _BlockGainWeights[b];
+    uint qW = (uint)floor(clamp(w, 0.0f, 16.0f) * kGainFixedScale + 0.5f);
+    if (qW > 0u)
+    {
+        InterlockedAdd(_GainStats[0], qW);
+        InterlockedAdd(_GainAccum[0], DeterministicRoundSigned(clamp(gv.x * w, -16.0f, 16.0f) * kGainFixedScale));
+        InterlockedAdd(_GainAccum[1], DeterministicRoundSigned(clamp(gv.y * w, -16.0f, 16.0f) * kGainFixedScale));
+        InterlockedAdd(_GainAccum[2], DeterministicRoundSigned(clamp(gv.z * w, -16.0f, 16.0f) * kGainFixedScale));
+    }
+}
+
+// =========================================================================================
+// Kernel 15: 100% Deterministic GPU Greedy Top-SSE 3D Gain Split (Single Workgroup, G <= 256)
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgSelectAndSplitTopGains(uint gtid : SV_GroupIndex)
+{
+    uint curK = min(_GainDictSize, _ActiveGainDict[0]);
+    uint maxAdd = (_GainDictSize > curK) ? min(_SplitBudget, min(128u, _GainDictSize - curK)) : 0u;
+    if (gtid == 0u)
+    {
+        gs_ycAdded = 0u;
+        gs_ycStop = 0u;
+    }
+
+    [loop]
+    for (uint c = gtid; c < 256u; c += 64u)
+    {
+        uint v = 0u;
+        if (c < curK && _GainStats[c * 4u + 1u] >= 2u)
+        {
+            v = _GainStats[c * 4u + 2u];
+        }
+        gs_ycSplitSse[c] = v;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    [loop]
+    for (uint s = 0u; s < _SplitBudget; s++)
+    {
+        uint mySse = 0u;
+        uint myIdx = 0xFFFFFFFFu;
+        if (s < maxAdd && gs_ycStop == 0u)
+        {
+            [loop]
+            for (uint c2 = gtid; c2 < curK; c2 += 64u)
+            {
+                uint v = gs_ycSplitSse[c2];
+                if (v > mySse || (v == mySse && v > 0u && c2 < myIdx))
+                {
+                    mySse = v;
+                    myIdx = c2;
+                }
+            }
+        }
+        gs_ycRedSse[gtid] = mySse;
+        gs_ycRedIdx[gtid] = myIdx;
+        GroupMemoryBarrierWithGroupSync();
+
+        [unroll]
+        for (uint stride = 32u; stride > 0u; stride >>= 1u)
+        {
+            if (gtid < stride)
+            {
+                uint oSse = gs_ycRedSse[gtid + stride];
+                uint oIdx = gs_ycRedIdx[gtid + stride];
+                uint mSse = gs_ycRedSse[gtid];
+                uint mIdx = gs_ycRedIdx[gtid];
+                if (oSse > mSse || (oSse == mSse && oSse > 0u && oIdx < mIdx))
+                {
+                    gs_ycRedSse[gtid] = oSse;
+                    gs_ycRedIdx[gtid] = oIdx;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+
+        if (gtid == 0u && s < maxAdd && gs_ycStop == 0u)
+        {
+            if (gs_ycRedSse[0] == 0u || gs_ycRedIdx[0] >= curK)
+            {
+                gs_ycStop = 1u;
+            }
+            else
+            {
+                uint winC = gs_ycRedIdx[0];
+                gs_ycPicked[s] = winC;
+                gs_ycSplitSse[winC] = 0u;
+                gs_ycAdded = s + 1u;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint added = gs_ycAdded;
+    [loop]
+    for (uint i = gtid; i < added; i += 64u)
+    {
+        uint parentC = gs_ycPicked[i];
+        uint newC = curK + i;
+        uint bFar = min(_GainStats[parentC * 4u + 3u] & 0x3FFFFu, _TotalBlocks - 1u);
+        uint srcBase = bFar * 3u;
+        uint dstBase = newC * 3u;
+        _GainCentroids[dstBase] = _BlockGains[srcBase];
+        _GainCentroids[dstBase + 1u] = _BlockGains[srcBase + 1u];
+        _GainCentroids[dstBase + 2u] = _BlockGains[srcBase + 2u];
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gtid == 0u)
+    {
+        _ActiveGainDict[0] = curK + added;
     }
 }

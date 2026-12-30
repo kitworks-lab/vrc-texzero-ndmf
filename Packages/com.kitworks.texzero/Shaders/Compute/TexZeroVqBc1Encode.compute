@@ -11,6 +11,8 @@
 #pragma kernel AvqFinalizeCentroids
 #pragma kernel AvqEncodeDictBc1AndDecode
 #pragma kernel AvqBoundaryRefineCheckerboard
+#pragma kernel AvqInitGlobalCentroid
+#pragma kernel AvqSelectAndSplitTopSse
 
 struct GpuBlockBoundaryMeta
 {
@@ -31,10 +33,12 @@ static const float kInvFixedScale = 1.0f / 4096.0f;
 
 uint _TotalBlocks;
 uint _DictSize;
+uint _SearchDictCap;
 uint _UseD4;
 uint _HasPunchthrough;
 uint _DoAccumulate;
 uint _PassParity;
+uint _SplitBudget;
 float _BoundaryWeight;
 
 StructuredBuffer<float> _RawWeightedBlocks;
@@ -48,7 +52,8 @@ RWStructuredBuffer<uint> _BlockKeys;
 RWStructuredBuffer<uint> _OutBlockKeys;
 RWStructuredBuffer<uint> _AccumRgb;
 RWStructuredBuffer<uint> _AccumAlpha;
-RWStructuredBuffer<uint> _ClusterCounts;
+RWStructuredBuffer<uint> _ClusterStats; // [c*3 + 0]=count, [c*3 + 1]=sse, [c*3 + 2]=farthest
+RWStructuredBuffer<uint> _ActiveDictSize;
 RWStructuredBuffer<uint> _DictWords;
 RWStructuredBuffer<float> _DictDecodedW;
 RWStructuredBuffer<uint> _DictHasHole;
@@ -96,8 +101,9 @@ float3 UnpackRgb565(uint c)
 [numthreads(64, 1, 1)]
 void AvqComputeCentroidMeans(uint3 tid : SV_DispatchThreadID)
 {
+    uint activeDict = min(_DictSize, _ActiveDictSize[0]);
     uint c = tid.x;
-    if (c >= _DictSize) return;
+    if (c >= activeDict) return;
 
     float3 sum = float3(0.0f, 0.0f, 0.0f);
     uint baseOff = c * 48u;
@@ -124,9 +130,9 @@ void AvqClearAccum(uint3 tid : SV_DispatchThreadID)
     {
         _AccumAlpha[idx] = 0u;
     }
-    if (idx < _DictSize)
+    if (idx < _DictSize * 3u)
     {
-        _ClusterCounts[idx] = 0u;
+        _ClusterStats[idx] = 0u;
     }
 }
 
@@ -158,12 +164,13 @@ void AvqAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex
         meanB *= (1.0f / 16.0f);
     }
 
+    uint activeDict = min(_SearchDictCap, _ActiveDictSize[0]);
     float bestErr = 1e9f;
     uint bestKey = 0xFFFFFFFFu;
     uint symCount = (_UseD4 != 0u) ? 8u : 1u;
 
     [loop]
-    for (uint baseC = 0u; baseC < _DictSize; baseC += 16u)
+    for (uint baseC = 0u; baseC < _SearchDictCap; baseC += 16u)
     {
         // Uniform coalesced load of up to 16 centroids (256 pixels = 4 pixels/thread)
         [unroll]
@@ -173,7 +180,7 @@ void AvqAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex
             uint tc = flat >> 4u;
             uint pk = flat & 15u;
             uint c = baseC + tc;
-            if (c < _DictSize)
+            if (c < activeDict)
             {
                 uint cOff = (c * 16u + pk) * 3u;
                 gs_cenPix[tc][pk] = LoadFloat3RW(_Centroids, cOff);
@@ -182,13 +189,13 @@ void AvqAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex
         if (gtid < 16u)
         {
             uint c = baseC + gtid;
-            gs_cenMean[gtid] = (c < _DictSize) ? _CentroidMeans[c].xyz : float3(0.0f, 0.0f, 0.0f);
+            gs_cenMean[gtid] = (c < activeDict) ? _CentroidMeans[c].xyz : float3(0.0f, 0.0f, 0.0f);
         }
         GroupMemoryBarrierWithGroupSync();
 
-        if (valid)
+        if (valid && baseC < activeDict)
         {
-            uint tileLen = min(16u, _DictSize - baseC);
+            uint tileLen = min(16u, activeDict - baseC);
             [loop]
             for (uint tc = 0u; tc < tileLen; tc++)
             {
@@ -240,7 +247,13 @@ void AvqAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex
         {
             uint bestC = bestKey >> 3u;
             uint bestSym = bestKey & 7u;
-            InterlockedAdd(_ClusterCounts[bestC], 1u);
+            uint stBase = bestC * 3u;
+            InterlockedAdd(_ClusterStats[stBase], 1u);
+
+            uint qSse = (bestErr > 1e-6f) ? max(1u, min((uint)floor(bestErr * 64.0f + 0.5f), 4096u)) : 0u;
+            if (qSse > 0u) InterlockedAdd(_ClusterStats[stBase + 1u], qSse);
+            uint qFar = min((uint)floor(sqrt(max(bestErr, 0.0f)) * 2047.0f + 0.5f), 16383u);
+            InterlockedMax(_ClusterStats[stBase + 2u], (qFar << 18u) | (b & 0x3FFFFu));
 
             uint cRgbBase = bestC * 48u;
             uint cAlpBase = bestC * 16u;
@@ -274,10 +287,11 @@ void AvqAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex
 [numthreads(64, 1, 1)]
 void AvqFinalizeCentroids(uint3 tid : SV_DispatchThreadID)
 {
+    uint activeDict = min(_DictSize, _ActiveDictSize[0]);
     uint c = tid.x;
-    if (c >= _DictSize) return;
+    if (c >= activeDict) return;
 
-    uint cnt = _ClusterCounts[c];
+    uint cnt = _ClusterStats[c * 3u];
     if (cnt == 0u) return;
 
     float inv = kInvFixedScale / (float)cnt;
@@ -295,11 +309,12 @@ void AvqFinalizeCentroids(uint3 tid : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void AvqEncodeDictBc1AndDecode(uint3 tid : SV_DispatchThreadID)
 {
+    uint activeDict = min(_DictSize, _ActiveDictSize[0]);
     uint c = tid.x;
-    if (c >= _DictSize) return;
+    if (c >= activeDict) return;
 
     uint baseOff = c * 48u;
-    uint cnt = _ClusterCounts[c];
+    uint cnt = _ClusterStats[c * 3u];
     float invA = (cnt > 0u) ? (kInvFixedScale / (float)cnt) : 0.0f;
 
     float3 rgb[16];
@@ -657,10 +672,11 @@ void AvqBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid : 
         bestCost = initSse + _BoundaryWeight * initBErr;
     }
 
+    uint activeDict = min(_SearchDictCap, _ActiveDictSize[0]);
     uint symCount = (_UseD4 != 0u) ? 8u : 1u;
 
     [loop]
-    for (uint baseC = 0u; baseC < _DictSize; baseC += 16u)
+    for (uint baseC = 0u; baseC < _SearchDictCap; baseC += 16u)
     {
         [unroll]
         for (uint step = 0u; step < 4u; step++)
@@ -669,7 +685,7 @@ void AvqBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid : 
             uint tc = flat >> 4u;
             uint pk = flat & 15u;
             uint c = baseC + tc;
-            if (c < _DictSize)
+            if (c < activeDict)
             {
                 uint cOff = (c * 16u + pk) * 3u;
                 gs_cenPix[tc][pk] = LoadFloat3RW(_DictDecodedW, cOff);
@@ -678,14 +694,14 @@ void AvqBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid : 
         if (gtid < 16u)
         {
             uint c = baseC + gtid;
-            gs_cenMean[gtid] = (c < _DictSize) ? _CentroidMeans[c].xyz : float3(0.0f, 0.0f, 0.0f);
-            gs_cenHole[gtid] = (c < _DictSize) ? _DictHasHole[c] : 0u;
+            gs_cenMean[gtid] = (c < activeDict) ? _CentroidMeans[c].xyz : float3(0.0f, 0.0f, 0.0f);
+            gs_cenHole[gtid] = (c < activeDict) ? _DictHasHole[c] : 0u;
         }
         GroupMemoryBarrierWithGroupSync();
 
-        if (doRefine)
+        if (doRefine && baseC < activeDict)
         {
-            uint tileLen = min(16u, _DictSize - baseC);
+            uint tileLen = min(16u, activeDict - baseC);
             [loop]
             for (uint tc = 0u; tc < tileLen; tc++)
             {
@@ -757,5 +773,152 @@ void AvqBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid : 
     if (valid)
     {
         _OutBlockKeys[b] = bestKey;
+    }
+}
+
+// =========================================================================================
+// Kernel 7: Initialize Global Mean Centroid (K = 1) via Deterministic Fixed-Point Atomic Sum
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void AvqInitGlobalCentroid(uint3 tid : SV_DispatchThreadID)
+{
+    uint b = tid.x;
+    if (b >= _TotalBlocks) return;
+    if (b == 0u) _ActiveDictSize[0] = 1u;
+
+    InterlockedAdd(_ClusterStats[0], 1u);
+    uint bOff = b * 48u;
+    [unroll]
+    for (uint pk = 0u; pk < 16u; pk++)
+    {
+        float3 p = LoadFloat3RO(_RawWeightedBlocks, bOff + pk * 3u);
+        uint aOff = pk * 3u;
+        uint qr = (uint)floor(clamp(p.x, 0.0f, 1.5f) * kFixedScale + 0.5f);
+        uint qg = (uint)floor(clamp(p.y, 0.0f, 1.5f) * kFixedScale + 0.5f);
+        uint qb = (uint)floor(clamp(p.z, 0.0f, 1.5f) * kFixedScale + 0.5f);
+        InterlockedAdd(_AccumRgb[aOff], qr);
+        InterlockedAdd(_AccumRgb[aOff + 1u], qg);
+        InterlockedAdd(_AccumRgb[aOff + 2u], qb);
+    }
+}
+
+// =========================================================================================
+// Kernel 8: 100% Deterministic GPU Greedy Top-SSE Cluster Split (Single Workgroup, 0 Readback)
+//           Splits up to _SplitBudget highest-SSE clusters into their exact farthest outlier block
+// =========================================================================================
+groupshared uint gs_avqSplitSse[1024];
+groupshared uint gs_avqRedSse[64];
+groupshared uint gs_avqRedIdx[64];
+groupshared uint gs_avqPicked[512];
+groupshared uint gs_avqAdded;
+groupshared uint gs_avqStop;
+
+[numthreads(64, 1, 1)]
+void AvqSelectAndSplitTopSse(uint gtid : SV_GroupIndex)
+{
+    uint curK = min(_DictSize, _ActiveDictSize[0]);
+    uint maxAdd = (_DictSize > curK) ? min(_SplitBudget, min(512u, _DictSize - curK)) : 0u;
+    if (gtid == 0u)
+    {
+        gs_avqAdded = 0u;
+        gs_avqStop = 0u;
+    }
+
+    [loop]
+    for (uint c = gtid; c < 1024u; c += 64u)
+    {
+        uint v = 0u;
+        if (c < curK && _ClusterStats[c * 3u] >= 2u)
+        {
+            v = _ClusterStats[c * 3u + 1u];
+        }
+        gs_avqSplitSse[c] = v;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Uniform loop bound (_SplitBudget) so all barriers execute in provably uniform flow control on FXC D3D11
+    [loop]
+    for (uint s = 0u; s < _SplitBudget; s++)
+    {
+        uint mySse = 0u;
+        uint myIdx = 0xFFFFFFFFu;
+        if (s < maxAdd && gs_avqStop == 0u)
+        {
+            [loop]
+            for (uint c2 = gtid; c2 < curK; c2 += 64u)
+            {
+                uint v = gs_avqSplitSse[c2];
+                if (v > mySse || (v == mySse && v > 0u && c2 < myIdx))
+                {
+                    mySse = v;
+                    myIdx = c2;
+                }
+            }
+        }
+        gs_avqRedSse[gtid] = mySse;
+        gs_avqRedIdx[gtid] = myIdx;
+        GroupMemoryBarrierWithGroupSync();
+
+        [unroll]
+        for (uint stride = 32u; stride > 0u; stride >>= 1u)
+        {
+            if (gtid < stride)
+            {
+                uint oSse = gs_avqRedSse[gtid + stride];
+                uint oIdx = gs_avqRedIdx[gtid + stride];
+                uint mSse = gs_avqRedSse[gtid];
+                uint mIdx = gs_avqRedIdx[gtid];
+                if (oSse > mSse || (oSse == mSse && oSse > 0u && oIdx < mIdx))
+                {
+                    gs_avqRedSse[gtid] = oSse;
+                    gs_avqRedIdx[gtid] = oIdx;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+
+        if (gtid == 0u && s < maxAdd && gs_avqStop == 0u)
+        {
+            if (gs_avqRedSse[0] == 0u || gs_avqRedIdx[0] >= curK)
+            {
+                gs_avqStop = 1u;
+            }
+            else
+            {
+                uint winC = gs_avqRedIdx[0];
+                gs_avqPicked[s] = winC;
+                gs_avqSplitSse[winC] = 0u;
+                gs_avqAdded = s + 1u;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint added = gs_avqAdded;
+    [loop]
+    for (uint i = gtid; i < added; i += 64u)
+    {
+        uint parentC = gs_avqPicked[i];
+        uint newC = curK + i;
+        uint bFar = min(_ClusterStats[parentC * 3u + 2u] & 0x3FFFFu, _TotalBlocks - 1u);
+        uint farSym = (_UseD4 != 0u) ? (_BlockKeys[bFar] & 7u) : 0u;
+        uint srcBase = bFar * 48u;
+        uint dstBase = newC * 48u;
+        [unroll]
+        for (uint pk = 0u; pk < 16u; pk++)
+        {
+            uint ck = (_UseD4 != 0u) ? D4ForwardIdx(farSym, pk) : pk;
+            uint sOff = srcBase + pk * 3u;
+            uint dOff = dstBase + ck * 3u;
+            _Centroids[dOff] = _RawWeightedBlocks[sOff];
+            _Centroids[dOff + 1u] = _RawWeightedBlocks[sOff + 1u];
+            _Centroids[dOff + 2u] = _RawWeightedBlocks[sOff + 2u];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gtid == 0u)
+    {
+        _ActiveDictSize[0] = curK + added;
     }
 }

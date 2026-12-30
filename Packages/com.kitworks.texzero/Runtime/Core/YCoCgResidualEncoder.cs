@@ -636,37 +636,16 @@ namespace KitWorks.TexZero.Core
                 if (tryGpu)
                 {
                     int targetShapes = Math.Min(shapeCap, totalBlocks);
-                    int maxSeed = Math.Max(targetShapes * 12, 3072);
-                    int seedStep = totalBlocks > maxSeed ? Math.Max(1, totalBlocks / maxSeed) : 1;
-                    int seedCount = (totalBlocks + seedStep - 1) / seedStep;
-
-                    var seedShapes = new float[seedCount * 16];
-                    var seedWeights = new float[seedCount];
-                    Span<float> tmpS = stackalloc float[16];
-                    Span<float> canonS = stackalloc float[16];
-                    for (int si = 0; si < seedCount; si++)
-                    {
-                        int b = si * seedStep;
-                        ReadOnlySpan<float> eSpan = new ReadOnlySpan<float>(blockResidRgb, b * 48, 48);
-                        DecomposeRank1(eSpan, tmpS, out float gEnergy);
-                        CanonicalizeShapeD4(tmpS, canonS, out _, out _);
-                        int dst = si * 16;
-                        for (int d = 0; d < 16; d++) seedShapes[dst + d] = canonS[d];
-                        seedWeights[si] = Math.Max(0.01f, gEnergy);
-                    }
-
-                    float[] initShapeCentroids = BuildInitialWeightedCodebookFlat(
-                        seedShapes, seedWeights, seedCount, 16, targetShapes, out int initShapeCount);
-
-                    GpuBlockBoundaryMeta[] boundaryMeta = (boundaryContinuityWeight > 1e-5f && initShapeCount > 1)
+                    GpuBlockBoundaryMeta[] boundaryMeta = (boundaryContinuityWeight > 1e-5f && targetShapes > 1)
                         ? TexZeroGpuBoundaryHelper.BuildBlockBoundaryMeta(tileLevel, totalBlocks)
                         : null;
 
+                    // 100% GPU-resident Rank-1 SVD + Greedy Top-SSE Shape/Gain LBG-Split + Joint Exact + Boundary Refine
                     gpuSucceeded = gpuAccelerator.TryEncodeYCoCgResidualBlocks(
                         blockResidRgb,
                         totalBlocks,
-                        initShapeCentroids,
-                        initShapeCount,
+                        initShapeCentroids: null,
+                        targetShapes,
                         Math.Min(gainCap, totalBlocks),
                         residualSoftShrink,
                         boundaryContinuityWeight,

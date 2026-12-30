@@ -34,6 +34,8 @@ namespace KitWorks.TexZero.Editor
         private int _kAvqFinalize = -1;
         private int _kAvqEncodeBc1 = -1;
         private int _kAvqBoundary = -1;
+        private int _kAvqInitGlobal = -1;
+        private int _kAvqSplit = -1;
 
         private int _kYCoCgDecompose = -1;
         private int _kYCoCgClearShape = -1;
@@ -46,6 +48,10 @@ namespace KitWorks.TexZero.Editor
         private int _kYCoCgFinalizeGain = -1;
         private int _kYCoCgJointAssign = -1;
         private int _kYCoCgBoundary = -1;
+        private int _kYCoCgInitShape = -1;
+        private int _kYCoCgSplitShapes = -1;
+        private int _kYCoCgInitGain = -1;
+        private int _kYCoCgSplitGains = -1;
 
         private int _kBc5Means = -1;
         private int _kBc5Clear = -1;
@@ -135,13 +141,17 @@ namespace KitWorks.TexZero.Editor
                 _kAvqFinalize = _avqShader.FindKernel("AvqFinalizeCentroids");
                 _kAvqEncodeBc1 = _avqShader.FindKernel("AvqEncodeDictBc1AndDecode");
                 _kAvqBoundary = _avqShader.FindKernel("AvqBoundaryRefineCheckerboard");
+                _kAvqInitGlobal = _avqShader.FindKernel("AvqInitGlobalCentroid");
+                _kAvqSplit = _avqShader.FindKernel("AvqSelectAndSplitTopSse");
 
                 bool allAvqSupported = _avqShader.IsSupported(_kAvqMeans)
                                     && _avqShader.IsSupported(_kAvqClear)
                                     && _avqShader.IsSupported(_kAvqAssign)
                                     && _avqShader.IsSupported(_kAvqFinalize)
                                     && _avqShader.IsSupported(_kAvqEncodeBc1)
-                                    && _avqShader.IsSupported(_kAvqBoundary);
+                                    && _avqShader.IsSupported(_kAvqBoundary)
+                                    && _avqShader.IsSupported(_kAvqInitGlobal)
+                                    && _avqShader.IsSupported(_kAvqSplit);
                 if (!allAvqSupported)
                 {
                     _unavailableReason = "One or more AVQ ComputeShader kernels are not supported on current GPU.";
@@ -178,6 +188,10 @@ namespace KitWorks.TexZero.Editor
                 _kYCoCgFinalizeGain = _ycocgShader.FindKernel("YCoCgFinalizeGains");
                 _kYCoCgJointAssign = _ycocgShader.FindKernel("YCoCgJointAssignD4Exact");
                 _kYCoCgBoundary = _ycocgShader.FindKernel("YCoCgBoundaryRefineCheckerboard");
+                _kYCoCgInitShape = _ycocgShader.FindKernel("YCoCgInitGlobalShape");
+                _kYCoCgSplitShapes = _ycocgShader.FindKernel("YCoCgSelectAndSplitTopShapes");
+                _kYCoCgInitGain = _ycocgShader.FindKernel("YCoCgInitGlobalGain");
+                _kYCoCgSplitGains = _ycocgShader.FindKernel("YCoCgSelectAndSplitTopGains");
 
                 bool allYCoCgSupported = _ycocgShader.IsSupported(_kYCoCgDecompose)
                                       && _ycocgShader.IsSupported(_kYCoCgClearShape)
@@ -189,7 +203,11 @@ namespace KitWorks.TexZero.Editor
                                       && _ycocgShader.IsSupported(_kYCoCgAssignGain)
                                       && _ycocgShader.IsSupported(_kYCoCgFinalizeGain)
                                       && _ycocgShader.IsSupported(_kYCoCgJointAssign)
-                                      && _ycocgShader.IsSupported(_kYCoCgBoundary);
+                                      && _ycocgShader.IsSupported(_kYCoCgBoundary)
+                                      && _ycocgShader.IsSupported(_kYCoCgInitShape)
+                                      && _ycocgShader.IsSupported(_kYCoCgSplitShapes)
+                                      && _ycocgShader.IsSupported(_kYCoCgInitGain)
+                                      && _ycocgShader.IsSupported(_kYCoCgSplitGains);
                 if (!allYCoCgSupported)
                 {
                     _unavailableReason = "One or more YCoCgResidual ComputeShader kernels are not supported on current GPU.";
@@ -260,7 +278,7 @@ namespace KitWorks.TexZero.Editor
             float[] rawBlockAlpha,
             int totalBlocks,
             float[] centroids,
-            int dictSize,
+            ref int dictSize,
             bool useD4Symmetry,
             bool hasPunchthrough,
             int lbgIterations,
@@ -271,8 +289,9 @@ namespace KitWorks.TexZero.Editor
             byte[] outBlockSym)
         {
             if (!IsAvailable || !_avqReady || _avqShader == null) return false;
-            if (rawWeightedBlockRgb == null || centroids == null || outDictWords == null || outBlockToDict == null) return false;
-            if (totalBlocks <= 0 || dictSize <= 0) return false;
+            if (rawWeightedBlockRgb == null || outDictWords == null || outBlockToDict == null) return false;
+            int maxDictSize = dictSize;
+            if (totalBlocks <= 0 || maxDictSize <= 0) return false;
 
             ComputeBuffer rawRgbBuf = null;
             ComputeBuffer rawAlphaBuf = null;
@@ -282,7 +301,8 @@ namespace KitWorks.TexZero.Editor
             ComputeBuffer blockKeysBufB = null;
             ComputeBuffer accumRgbBuf = null;
             ComputeBuffer accumAlphaBuf = null;
-            ComputeBuffer countsBuf = null;
+            ComputeBuffer clusterStatsBuf = null;
+            ComputeBuffer activeDictBuf = null;
             ComputeBuffer dictWordsBuf = null;
             ComputeBuffer dictDecodedWBuf = null;
             ComputeBuffer dictHasHoleBuf = null;
@@ -302,25 +322,36 @@ namespace KitWorks.TexZero.Editor
                 else
                     rawAlphaBuf.SetData(new float[16]);
 
-                centroidsBuf = new ComputeBuffer(dictSize * 48, sizeof(float));
-                centroidsBuf.SetData(centroids, 0, 0, dictSize * 48);
+                bool gpuBuildCodebook = (centroids == null || centroids.Length < maxDictSize * 48);
+                centroidsBuf = new ComputeBuffer(maxDictSize * 48, sizeof(float));
+                activeDictBuf = new ComputeBuffer(1, sizeof(uint));
+                if (!gpuBuildCodebook)
+                {
+                    centroidsBuf.SetData(centroids, 0, 0, maxDictSize * 48);
+                    activeDictBuf.SetData(new uint[] { (uint)maxDictSize });
+                }
+                else
+                {
+                    activeDictBuf.SetData(new uint[] { 1u });
+                }
 
-                centroidMeansBuf = new ComputeBuffer(dictSize, sizeof(float) * 4);
+                centroidMeansBuf = new ComputeBuffer(maxDictSize, sizeof(float) * 4);
                 blockKeysBufA = new ComputeBuffer(totalBlocks, sizeof(uint));
                 blockKeysBufB = new ComputeBuffer(totalBlocks, sizeof(uint));
-                accumRgbBuf = new ComputeBuffer(dictSize * 48, sizeof(uint));
-                accumAlphaBuf = new ComputeBuffer(dictSize * 16, sizeof(uint));
-                countsBuf = new ComputeBuffer(dictSize, sizeof(uint));
-                dictWordsBuf = new ComputeBuffer(dictSize * 2, sizeof(uint));
-                dictDecodedWBuf = new ComputeBuffer(dictSize * 48, sizeof(float));
-                dictHasHoleBuf = new ComputeBuffer(dictSize, sizeof(uint));
+                accumRgbBuf = new ComputeBuffer(maxDictSize * 48, sizeof(uint));
+                accumAlphaBuf = new ComputeBuffer(maxDictSize * 16, sizeof(uint));
+                clusterStatsBuf = new ComputeBuffer(maxDictSize * 3, sizeof(uint));
+                dictWordsBuf = new ComputeBuffer(maxDictSize * 2, sizeof(uint));
+                dictDecodedWBuf = new ComputeBuffer(maxDictSize * 48, sizeof(float));
+                dictHasHoleBuf = new ComputeBuffer(maxDictSize, sizeof(uint));
 
                 int groupsBlocks = DivCeil(totalBlocks, 64);
-                int groupsDict = DivCeil(dictSize, 64);
-                int groupsClear = DivCeil(dictSize * 48, 64);
+                int groupsDict = DivCeil(maxDictSize, 64);
+                int groupsClear = DivCeil(maxDictSize * 48, 64);
 
                 _avqShader.SetInt("_TotalBlocks", totalBlocks);
-                _avqShader.SetInt("_DictSize", dictSize);
+                _avqShader.SetInt("_DictSize", maxDictSize);
+                _avqShader.SetInt("_SearchDictCap", maxDictSize);
                 _avqShader.SetInt("_UseD4", useD4Symmetry ? 1 : 0);
                 _avqShader.SetInt("_HasPunchthrough", hasPunchthrough ? 1 : 0);
                 _avqShader.SetFloat("_BoundaryWeight", boundaryContinuityWeight);
@@ -328,10 +359,11 @@ namespace KitWorks.TexZero.Editor
                 // Bind buffers to kernels
                 _avqShader.SetBuffer(_kAvqMeans, "_Centroids", centroidsBuf);
                 _avqShader.SetBuffer(_kAvqMeans, "_CentroidMeans", centroidMeansBuf);
+                _avqShader.SetBuffer(_kAvqMeans, "_ActiveDictSize", activeDictBuf);
 
                 _avqShader.SetBuffer(_kAvqClear, "_AccumRgb", accumRgbBuf);
                 _avqShader.SetBuffer(_kAvqClear, "_AccumAlpha", accumAlphaBuf);
-                _avqShader.SetBuffer(_kAvqClear, "_ClusterCounts", countsBuf);
+                _avqShader.SetBuffer(_kAvqClear, "_ClusterStats", clusterStatsBuf);
 
                 _avqShader.SetBuffer(_kAvqAssign, "_RawWeightedBlocks", rawRgbBuf);
                 _avqShader.SetBuffer(_kAvqAssign, "_RawBlockAlpha", rawAlphaBuf);
@@ -340,19 +372,68 @@ namespace KitWorks.TexZero.Editor
                 _avqShader.SetBuffer(_kAvqAssign, "_BlockKeys", blockKeysBufA);
                 _avqShader.SetBuffer(_kAvqAssign, "_AccumRgb", accumRgbBuf);
                 _avqShader.SetBuffer(_kAvqAssign, "_AccumAlpha", accumAlphaBuf);
-                _avqShader.SetBuffer(_kAvqAssign, "_ClusterCounts", countsBuf);
+                _avqShader.SetBuffer(_kAvqAssign, "_ClusterStats", clusterStatsBuf);
+                _avqShader.SetBuffer(_kAvqAssign, "_ActiveDictSize", activeDictBuf);
 
                 _avqShader.SetBuffer(_kAvqFinalize, "_AccumRgb", accumRgbBuf);
-                _avqShader.SetBuffer(_kAvqFinalize, "_ClusterCounts", countsBuf);
+                _avqShader.SetBuffer(_kAvqFinalize, "_ClusterStats", clusterStatsBuf);
                 _avqShader.SetBuffer(_kAvqFinalize, "_Centroids", centroidsBuf);
+                _avqShader.SetBuffer(_kAvqFinalize, "_ActiveDictSize", activeDictBuf);
 
                 _avqShader.SetBuffer(_kAvqEncodeBc1, "_Centroids", centroidsBuf);
                 _avqShader.SetBuffer(_kAvqEncodeBc1, "_AccumAlpha", accumAlphaBuf);
-                _avqShader.SetBuffer(_kAvqEncodeBc1, "_ClusterCounts", countsBuf);
+                _avqShader.SetBuffer(_kAvqEncodeBc1, "_ClusterStats", clusterStatsBuf);
                 _avqShader.SetBuffer(_kAvqEncodeBc1, "_DictWords", dictWordsBuf);
                 _avqShader.SetBuffer(_kAvqEncodeBc1, "_DictDecodedW", dictDecodedWBuf);
                 _avqShader.SetBuffer(_kAvqEncodeBc1, "_CentroidMeans", centroidMeansBuf);
                 _avqShader.SetBuffer(_kAvqEncodeBc1, "_DictHasHole", dictHasHoleBuf);
+                _avqShader.SetBuffer(_kAvqEncodeBc1, "_ActiveDictSize", activeDictBuf);
+
+                if (gpuBuildCodebook)
+                {
+                    _avqShader.SetBuffer(_kAvqInitGlobal, "_RawWeightedBlocks", rawRgbBuf);
+                    _avqShader.SetBuffer(_kAvqInitGlobal, "_AccumRgb", accumRgbBuf);
+                    _avqShader.SetBuffer(_kAvqInitGlobal, "_ClusterStats", clusterStatsBuf);
+                    _avqShader.SetBuffer(_kAvqInitGlobal, "_ActiveDictSize", activeDictBuf);
+
+                    _avqShader.SetBuffer(_kAvqSplit, "_RawWeightedBlocks", rawRgbBuf);
+                    _avqShader.SetBuffer(_kAvqSplit, "_BlockKeys", blockKeysBufA);
+                    _avqShader.SetBuffer(_kAvqSplit, "_ClusterStats", clusterStatsBuf);
+                    _avqShader.SetBuffer(_kAvqSplit, "_Centroids", centroidsBuf);
+                    _avqShader.SetBuffer(_kAvqSplit, "_ActiveDictSize", activeDictBuf);
+
+                    // Stage 0: Exact global mean centroid (K = 1) + initial SSE/farthest outlier
+                    _avqShader.SetInt("_SearchDictCap", 1);
+                    _avqShader.Dispatch(_kAvqClear, groupsClear, 1, 1);
+                    _avqShader.Dispatch(_kAvqInitGlobal, groupsBlocks, 1, 1);
+                    _avqShader.Dispatch(_kAvqFinalize, 1, 1, 1);
+
+                    _avqShader.SetInt("_DoAccumulate", 1);
+                    _avqShader.Dispatch(_kAvqMeans, 1, 1, 1);
+                    _avqShader.Dispatch(_kAvqClear, groupsClear, 1, 1);
+                    _avqShader.Dispatch(_kAvqAssign, groupsBlocks, 1, 1);
+                    _avqShader.Dispatch(_kAvqFinalize, 1, 1, 1);
+
+                    // Greedy Top-50%-SSE GPU LBG-Split from 1 -> maxDictSize (100% GPU-resident, 0 readback!)
+                    int estK = 1;
+                    while (estK < maxDictSize)
+                    {
+                        int splitBudget = (estK < 16)
+                            ? Math.Min(estK, maxDictSize - estK)
+                            : Math.Min(Math.Max(1, estK / 2), maxDictSize - estK);
+                        _avqShader.SetInt("_SplitBudget", splitBudget);
+                        _avqShader.Dispatch(_kAvqSplit, 1, 1, 1);
+
+                        estK += splitBudget;
+                        _avqShader.SetInt("_SearchDictCap", estK);
+                        int stageGroupsDict = DivCeil(estK, 64);
+                        _avqShader.Dispatch(_kAvqMeans, stageGroupsDict, 1, 1);
+                        _avqShader.Dispatch(_kAvqClear, groupsClear, 1, 1);
+                        _avqShader.Dispatch(_kAvqAssign, groupsBlocks, 1, 1);
+                        _avqShader.Dispatch(_kAvqFinalize, stageGroupsDict, 1, 1);
+                    }
+                    _avqShader.SetInt("_SearchDictCap", maxDictSize);
+                }
 
                 // GPU-resident LBG iterations (full D x 8 exact D4 + fixed-point atomic M-step)
                 int iters = Math.Max(1, lbgIterations);
@@ -377,7 +458,7 @@ namespace KitWorks.TexZero.Editor
                 ComputeBuffer finalKeysBuf = blockKeysBufA;
 
                 // Race-free 2-pass checkerboard boundary-aware assignment against exact BC1-decoded dictionary
-                if (boundaryContinuityWeight > 1e-5f && dictSize > 1 && boundaryMeta != null && boundaryMeta.Length == totalBlocks)
+                if (boundaryContinuityWeight > 1e-5f && maxDictSize > 1 && boundaryMeta != null && boundaryMeta.Length == totalBlocks)
                 {
                     boundaryMetaBuf = new ComputeBuffer(totalBlocks, Marshal.SizeOf<GpuBlockBoundaryMeta>());
                     boundaryMetaBuf.SetData(boundaryMeta);
@@ -387,6 +468,7 @@ namespace KitWorks.TexZero.Editor
                     _avqShader.SetBuffer(_kAvqBoundary, "_CentroidMeans", centroidMeansBuf);
                     _avqShader.SetBuffer(_kAvqBoundary, "_DictHasHole", dictHasHoleBuf);
                     _avqShader.SetBuffer(_kAvqBoundary, "_BoundaryMeta", boundaryMetaBuf);
+                    _avqShader.SetBuffer(_kAvqBoundary, "_ActiveDictSize", activeDictBuf);
 
                     // Pass 0: refine even-parity blocks (read A -> write B)
                     _avqShader.SetInt("_PassParity", 0);
@@ -403,8 +485,13 @@ namespace KitWorks.TexZero.Editor
                     finalKeysBuf = blockKeysBufA;
                 }
 
-                // Single readback of dict words + final block keys
-                dictWordsBuf.GetData(outDictWords, 0, 0, dictSize * 2);
+                // Single readback of active dict size + dict words + final block keys
+                var activeDictArr = new uint[1];
+                activeDictBuf.GetData(activeDictArr);
+                int actualDict = Math.Max(1, Math.Min(maxDictSize, (int)activeDictArr[0]));
+                dictSize = actualDict;
+
+                dictWordsBuf.GetData(outDictWords, 0, 0, actualDict * 2);
                 var keys = new uint[totalBlocks];
                 finalKeysBuf.GetData(keys, 0, 0, totalBlocks);
 
@@ -412,7 +499,7 @@ namespace KitWorks.TexZero.Editor
                 {
                     uint k = keys[b];
                     int c = (int)(k >> 3);
-                    if (c < 0 || c >= dictSize) c = 0;
+                    if (c < 0 || c >= actualDict) c = 0;
                     outBlockToDict[b] = c;
                     if (useD4Symmetry && outBlockSym != null)
                         outBlockSym[b] = (byte)(k & 7u);
@@ -434,7 +521,8 @@ namespace KitWorks.TexZero.Editor
                 SafeRelease(ref blockKeysBufB);
                 SafeRelease(ref accumRgbBuf);
                 SafeRelease(ref accumAlphaBuf);
-                SafeRelease(ref countsBuf);
+                SafeRelease(ref clusterStatsBuf);
+                SafeRelease(ref activeDictBuf);
                 SafeRelease(ref dictWordsBuf);
                 SafeRelease(ref dictDecodedWBuf);
                 SafeRelease(ref dictHasHoleBuf);
@@ -471,7 +559,7 @@ namespace KitWorks.TexZero.Editor
             outBlockGainIdx = null;
 
             if (!IsAvailable || !_ycocgReady || _ycocgShader == null) return false;
-            if (blockResidRgb == null || initShapeCentroids == null || totalBlocks <= 0 || shapeDictSize <= 0 || maxGainDict <= 0)
+            if (blockResidRgb == null || totalBlocks <= 0 || shapeDictSize <= 0 || maxGainDict <= 0)
                 return false;
 
             ComputeBuffer residRgbBuf = null;
@@ -480,7 +568,8 @@ namespace KitWorks.TexZero.Editor
             ComputeBuffer shapeCentroidsBuf = null;
             ComputeBuffer blockShapeKeyBuf = null;
             ComputeBuffer shapeAccumBuf = null;
-            ComputeBuffer shapeAccumWBuf = null;
+            ComputeBuffer shapeStatsBuf = null;
+            ComputeBuffer activeShapeDictBuf = null;
             ComputeBuffer shapeDictWordsBuf = null;
             ComputeBuffer qShapesBuf = null;
             ComputeBuffer qShapeNormSqBuf = null;
@@ -492,7 +581,8 @@ namespace KitWorks.TexZero.Editor
             ComputeBuffer anySoftShrunkBuf = null;
             ComputeBuffer gainCentroidsBuf = null;
             ComputeBuffer gainAccumBuf = null;
-            ComputeBuffer gainAccumWBuf = null;
+            ComputeBuffer gainStatsBuf = null;
+            ComputeBuffer activeGainDictBuf = null;
             ComputeBuffer qGainsW2Buf = null;
             ComputeBuffer codesBufA = null;
             ComputeBuffer codesBufB = null;
@@ -510,11 +600,22 @@ namespace KitWorks.TexZero.Editor
                 rawShapeBuf = new ComputeBuffer(totalBlocks * 16, sizeof(float));
                 shapeWeightBuf = new ComputeBuffer(totalBlocks, sizeof(float));
                 shapeCentroidsBuf = new ComputeBuffer(shapeDictSize * 16, sizeof(float));
-                shapeCentroidsBuf.SetData(initShapeCentroids, 0, 0, shapeDictSize * 16);
+                activeShapeDictBuf = new ComputeBuffer(1, sizeof(uint));
+
+                bool gpuBuildShapes = (initShapeCentroids == null || initShapeCentroids.Length < shapeDictSize * 16);
+                if (!gpuBuildShapes)
+                {
+                    shapeCentroidsBuf.SetData(initShapeCentroids, 0, 0, shapeDictSize * 16);
+                    activeShapeDictBuf.SetData(new uint[] { (uint)shapeDictSize });
+                }
+                else
+                {
+                    activeShapeDictBuf.SetData(new uint[] { 1u });
+                }
 
                 blockShapeKeyBuf = new ComputeBuffer(totalBlocks, sizeof(uint));
                 shapeAccumBuf = new ComputeBuffer(shapeDictSize * 16, sizeof(int));
-                shapeAccumWBuf = new ComputeBuffer(shapeDictSize, sizeof(uint));
+                shapeStatsBuf = new ComputeBuffer(shapeDictSize * 4, sizeof(uint));
                 shapeDictWordsBuf = new ComputeBuffer(shapeDictSize * 2, sizeof(uint));
                 qShapesBuf = new ComputeBuffer(shapeDictSize * 16, sizeof(float));
                 qShapeNormSqBuf = new ComputeBuffer(shapeDictSize, sizeof(float));
@@ -529,6 +630,7 @@ namespace KitWorks.TexZero.Editor
 
                 _ycocgShader.SetInt("_TotalBlocks", totalBlocks);
                 _ycocgShader.SetInt("_ShapeDictSize", shapeDictSize);
+                _ycocgShader.SetInt("_SearchShapeCap", shapeDictSize);
                 _ycocgShader.SetInt("_AdaptiveHighContrast", adaptiveHighContrastPrecision ? 1 : 0);
                 _ycocgShader.SetFloat("_ResidualSoftShrink", residualSoftShrink);
                 _ycocgShader.SetFloat("_BoundaryWeight", boundaryContinuityWeight);
@@ -539,22 +641,66 @@ namespace KitWorks.TexZero.Editor
                 _ycocgShader.SetBuffer(_kYCoCgDecompose, "_BlockShapeWeight", shapeWeightBuf);
                 _ycocgShader.Dispatch(_kYCoCgDecompose, groupsBlocks, 1, 1);
 
-                // 2. Full S x 8 x 2 exact D4 shape LBG refinement (4 GPU-resident iterations)
+                // 2. Bind shape LBG + GPU LBG-Split buffers (<= 7 UAVs -> 100% D3D11.0 compliant!)
                 _ycocgShader.SetBuffer(_kYCoCgClearShape, "_ShapeAccum", shapeAccumBuf);
-                _ycocgShader.SetBuffer(_kYCoCgClearShape, "_ShapeAccumW", shapeAccumWBuf);
+                _ycocgShader.SetBuffer(_kYCoCgClearShape, "_ShapeStats", shapeStatsBuf);
 
                 _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_BlockRawShape", rawShapeBuf);
                 _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_BlockShapeWeight", shapeWeightBuf);
                 _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_ShapeCentroids", shapeCentroidsBuf);
                 _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_BlockShapeKey", blockShapeKeyBuf);
                 _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_ShapeAccum", shapeAccumBuf);
-                _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_ShapeAccumW", shapeAccumWBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_ShapeStats", shapeStatsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_ActiveShapeDict", activeShapeDictBuf);
 
                 _ycocgShader.SetBuffer(_kYCoCgFinalizeShape, "_ShapeAccum", shapeAccumBuf);
-                _ycocgShader.SetBuffer(_kYCoCgFinalizeShape, "_ShapeAccumW", shapeAccumWBuf);
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeShape, "_ShapeStats", shapeStatsBuf);
                 _ycocgShader.SetBuffer(_kYCoCgFinalizeShape, "_ShapeCentroids", shapeCentroidsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeShape, "_ActiveShapeDict", activeShapeDictBuf);
 
                 _ycocgShader.SetInt("_DoAccumulate", 1);
+                if (gpuBuildShapes)
+                {
+                    _ycocgShader.SetBuffer(_kYCoCgInitShape, "_BlockRawShape", rawShapeBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgInitShape, "_BlockShapeWeight", shapeWeightBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgInitShape, "_ShapeAccum", shapeAccumBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgInitShape, "_ShapeStats", shapeStatsBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgInitShape, "_ActiveShapeDict", activeShapeDictBuf);
+
+                    _ycocgShader.SetBuffer(_kYCoCgSplitShapes, "_BlockRawShape", rawShapeBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgSplitShapes, "_ShapeStats", shapeStatsBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgSplitShapes, "_ShapeCentroids", shapeCentroidsBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgSplitShapes, "_ActiveShapeDict", activeShapeDictBuf);
+
+                    _ycocgShader.SetInt("_SearchShapeCap", 1);
+                    _ycocgShader.Dispatch(_kYCoCgClearShape, groupsClearShape, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgInitShape, groupsBlocks, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgFinalizeShape, 1, 1, 1);
+
+                    _ycocgShader.Dispatch(_kYCoCgClearShape, groupsClearShape, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgAssignShape, groupsBlocks, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgFinalizeShape, 1, 1, 1);
+
+                    int estS = 1;
+                    while (estS < shapeDictSize)
+                    {
+                        int splitBudget = (estS < 16)
+                            ? Math.Min(estS, shapeDictSize - estS)
+                            : Math.Min(Math.Max(1, estS / 2), shapeDictSize - estS);
+                        _ycocgShader.SetInt("_SplitBudget", splitBudget);
+                        _ycocgShader.Dispatch(_kYCoCgSplitShapes, 1, 1, 1);
+
+                        estS += splitBudget;
+                        _ycocgShader.SetInt("_SearchShapeCap", estS);
+                        int stageGroupsS = DivCeil(estS, 64);
+                        _ycocgShader.Dispatch(_kYCoCgClearShape, groupsClearShape, 1, 1);
+                        _ycocgShader.Dispatch(_kYCoCgAssignShape, groupsBlocks, 1, 1);
+                        _ycocgShader.Dispatch(_kYCoCgFinalizeShape, stageGroupsS, 1, 1);
+                    }
+                    _ycocgShader.SetInt("_SearchShapeCap", shapeDictSize);
+                }
+
+                // Full S x 8 x 2 exact D4 shape LBG refinement (4 GPU-resident iterations)
                 for (int it = 0; it < 4; it++)
                 {
                     _ycocgShader.Dispatch(_kYCoCgClearShape, groupsClearShape, 1, 1);
@@ -571,6 +717,7 @@ namespace KitWorks.TexZero.Editor
                 _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_QShapeNormSq", qShapeNormSqBuf);
                 _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_QShapeTopSq", qShapeTopSqBuf);
                 _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_QShapeLeftSq", qShapeLeftSqBuf);
+                _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_ActiveShapeDict", activeShapeDictBuf);
                 _ycocgShader.Dispatch(_kYCoCgQuantShape, groupsShapes, 1, 1);
 
                 // 4. Compute L2-optimal 3D RGB gains + Phase 7 C1 soft-shrinkage
@@ -584,65 +731,90 @@ namespace KitWorks.TexZero.Editor
                 _ycocgShader.SetBuffer(_kYCoCgOptGains, "_AnySoftShrunk", anySoftShrunkBuf);
                 _ycocgShader.Dispatch(_kYCoCgOptGains, groupsBlocks, 1, 1);
 
-                // 5. Fast deterministic strided TSVQ seeding for 3D RGB GainDict (< 1 ms on <= 8192 3D vectors)
-                var allGains = new float[totalBlocks * 3];
-                var allGainW = new float[totalBlocks];
-                var anyShrunkArr = new uint[1];
-                blockGainsBuf.GetData(allGains);
-                blockGainWeightsBuf.GetData(allGainW);
-                anySoftShrunkBuf.GetData(anyShrunkArr);
-                bool anySoftShrunk = anyShrunkArr[0] != 0u;
+                // 5. 100% GPU-Resident Greedy Top-SSE Gain LBG-Split + 4 LBG Refinement Iterations (0 mid-pipeline block readback!)
+                gainCentroidsBuf = new ComputeBuffer(maxGainDict * 3, sizeof(float));
+                gainAccumBuf = new ComputeBuffer(maxGainDict * 3, sizeof(int));
+                gainStatsBuf = new ComputeBuffer(maxGainDict * 4, sizeof(uint));
+                activeGainDictBuf = new ComputeBuffer(1, sizeof(uint));
+                activeGainDictBuf.SetData(new uint[] { 1u });
 
-                int maxSeedG = Math.Max(maxGainDict * 12, 3072);
-                int gStep = totalBlocks > maxSeedG ? Math.Max(1, totalBlocks / maxSeedG) : 1;
-                int gSeedCount = (totalBlocks + gStep - 1) / gStep;
-                var seedGains = new float[gSeedCount * 3];
-                var seedGainW = new float[gSeedCount];
-                for (int si = 0; si < gSeedCount; si++)
-                {
-                    int srcB = si * gStep;
-                    seedGains[si * 3] = allGains[srcB * 3];
-                    seedGains[si * 3 + 1] = allGains[srcB * 3 + 1];
-                    seedGains[si * 3 + 2] = allGains[srcB * 3 + 2];
-                    seedGainW[si] = allGainW[srcB];
-                }
-
-                float[] initGainCentroids = YCoCgResidualEncoder.BuildInitialWeightedCodebookFlat(
-                    seedGains, seedGainW, gSeedCount, 3, maxGainDict, out int actualGainDict);
-
-                gainCentroidsBuf = new ComputeBuffer(actualGainDict * 3, sizeof(float));
-                gainCentroidsBuf.SetData(initGainCentroids, 0, 0, actualGainDict * 3);
-                gainAccumBuf = new ComputeBuffer(actualGainDict * 3, sizeof(int));
-                gainAccumWBuf = new ComputeBuffer(actualGainDict, sizeof(uint));
-
-                int groupsGains = DivCeil(actualGainDict, 64);
-                int groupsClearGain = DivCeil(actualGainDict * 3, 64);
-                _ycocgShader.SetInt("_GainDictSize", actualGainDict);
+                int groupsGains = DivCeil(maxGainDict, 64);
+                int groupsClearGain = DivCeil(maxGainDict * 4, 64);
+                _ycocgShader.SetInt("_GainDictSize", maxGainDict);
 
                 _ycocgShader.SetBuffer(_kYCoCgClearGain, "_GainAccum", gainAccumBuf);
-                _ycocgShader.SetBuffer(_kYCoCgClearGain, "_GainAccumW", gainAccumWBuf);
+                _ycocgShader.SetBuffer(_kYCoCgClearGain, "_GainStats", gainStatsBuf);
+
+                _ycocgShader.SetBuffer(_kYCoCgInitGain, "_BlockGains", blockGainsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgInitGain, "_BlockGainWeights", blockGainWeightsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgInitGain, "_GainAccum", gainAccumBuf);
+                _ycocgShader.SetBuffer(_kYCoCgInitGain, "_GainStats", gainStatsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgInitGain, "_ActiveGainDict", activeGainDictBuf);
 
                 _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_BlockGains", blockGainsBuf);
                 _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_BlockGainWeights", blockGainWeightsBuf);
                 _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_GainCentroids", gainCentroidsBuf);
                 _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_GainAccum", gainAccumBuf);
-                _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_GainAccumW", gainAccumWBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_GainStats", gainStatsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_ActiveGainDict", activeGainDictBuf);
 
                 _ycocgShader.SetBuffer(_kYCoCgFinalizeGain, "_GainAccum", gainAccumBuf);
-                _ycocgShader.SetBuffer(_kYCoCgFinalizeGain, "_GainAccumW", gainAccumWBuf);
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeGain, "_GainStats", gainStatsBuf);
                 _ycocgShader.SetBuffer(_kYCoCgFinalizeGain, "_GainCentroids", gainCentroidsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeGain, "_ActiveGainDict", activeGainDictBuf);
 
-                // 6 GPU-resident Gain LBG iterations
-                for (int it = 0; it < 6; it++)
+                _ycocgShader.SetBuffer(_kYCoCgSplitGains, "_BlockGains", blockGainsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgSplitGains, "_GainStats", gainStatsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgSplitGains, "_GainCentroids", gainCentroidsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgSplitGains, "_ActiveGainDict", activeGainDictBuf);
+
+                _ycocgShader.SetInt("_SearchGainCap", 1);
+                _ycocgShader.Dispatch(_kYCoCgClearGain, groupsClearGain, 1, 1);
+                _ycocgShader.Dispatch(_kYCoCgInitGain, groupsBlocks, 1, 1);
+                _ycocgShader.Dispatch(_kYCoCgFinalizeGain, 1, 1, 1);
+
+                _ycocgShader.Dispatch(_kYCoCgClearGain, groupsClearGain, 1, 1);
+                _ycocgShader.Dispatch(_kYCoCgAssignGain, groupsBlocks, 1, 1);
+                _ycocgShader.Dispatch(_kYCoCgFinalizeGain, 1, 1, 1);
+
+                int estG = 1;
+                while (estG < maxGainDict)
+                {
+                    int splitBudget = (estG < 16)
+                        ? Math.Min(estG, maxGainDict - estG)
+                        : Math.Min(Math.Max(1, estG / 2), maxGainDict - estG);
+                    _ycocgShader.SetInt("_SplitBudget", splitBudget);
+                    _ycocgShader.Dispatch(_kYCoCgSplitGains, 1, 1, 1);
+
+                    estG += splitBudget;
+                    _ycocgShader.SetInt("_SearchGainCap", estG);
+                    int stageGroupsG = DivCeil(estG, 64);
+                    _ycocgShader.Dispatch(_kYCoCgClearGain, groupsClearGain, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgAssignGain, groupsBlocks, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgFinalizeGain, stageGroupsG, 1, 1);
+                }
+                _ycocgShader.SetInt("_SearchGainCap", maxGainDict);
+
+                for (int it = 0; it < 4; it++)
                 {
                     _ycocgShader.Dispatch(_kYCoCgClearGain, groupsClearGain, 1, 1);
                     _ycocgShader.Dispatch(_kYCoCgAssignGain, groupsBlocks, 1, 1);
                     _ycocgShader.Dispatch(_kYCoCgFinalizeGain, groupsGains, 1, 1);
                 }
 
-                // Read back small GainDict (<= 3 KB), enforce exact zero-gain entry, quantize to 10-10-10
+                // Read back only tiny scalars (12 bytes) + small GainDict (<= 3 KB) for exact RGB101010 quantization
+                var activeShapeArr = new uint[1];
+                var activeGainArr = new uint[1];
+                var anyShrunkArr = new uint[1];
+                activeShapeDictBuf.GetData(activeShapeArr);
+                activeGainDictBuf.GetData(activeGainArr);
+                anySoftShrunkBuf.GetData(anyShrunkArr);
+                int actualShapeDict = Math.Max(1, Math.Min(shapeDictSize, (int)activeShapeArr[0]));
+                int actualGainDict = Math.Max(1, Math.Min(maxGainDict, (int)activeGainArr[0]));
+                bool anySoftShrunk = anyShrunkArr[0] != 0u;
+
                 var refinedGains = new float[actualGainDict * 3];
-                gainCentroidsBuf.GetData(refinedGains);
+                gainCentroidsBuf.GetData(refinedGains, 0, 0, actualGainDict * 3);
 
                 int zeroGainIdx = 0;
                 if (anySoftShrunk && actualGainDict >= 2)
@@ -676,6 +848,8 @@ namespace KitWorks.TexZero.Editor
                 codesBufB = new ComputeBuffer(totalBlocks, sizeof(uint));
 
                 // 6. Full S x 8 x 2 x G Exact Joint Assignment
+                _ycocgShader.SetInt("_SearchShapeCap", actualShapeDict);
+                _ycocgShader.SetInt("_GainDictSize", actualGainDict);
                 _ycocgShader.SetInt("_ZeroGainIdx", zeroGainIdx);
                 _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_BlockResidRgb", residRgbBuf);
                 _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_BlockSoftShrunk", blockSoftShrunkBuf);
@@ -683,12 +857,13 @@ namespace KitWorks.TexZero.Editor
                 _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_QShapeNormSq", qShapeNormSqBuf);
                 _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_QGainsW2", qGainsW2Buf);
                 _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_OutBlockCodes", codesBufA);
+                _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_ActiveShapeDict", activeShapeDictBuf);
                 _ycocgShader.Dispatch(_kYCoCgJointAssign, groupsBlocks, 1, 1);
 
                 ComputeBuffer finalCodesBuf = codesBufA;
 
                 // 7. Race-Free 2-Pass Checkerboard Algebraic Boundary Continuity Refinement
-                if (boundaryContinuityWeight > 1e-5f && shapeDictSize > 1 && boundaryMeta != null && boundaryMeta.Length == totalBlocks)
+                if (boundaryContinuityWeight > 1e-5f && actualShapeDict > 1 && boundaryMeta != null && boundaryMeta.Length == totalBlocks)
                 {
                     boundaryMetaBuf = new ComputeBuffer(totalBlocks, Marshal.SizeOf<GpuBlockBoundaryMeta>());
                     boundaryMetaBuf.SetData(boundaryMeta);
@@ -700,6 +875,7 @@ namespace KitWorks.TexZero.Editor
                     _ycocgShader.SetBuffer(_kYCoCgBoundary, "_QShapeLeftSq", qShapeLeftSqBuf);
                     _ycocgShader.SetBuffer(_kYCoCgBoundary, "_QGainsW2", qGainsW2Buf);
                     _ycocgShader.SetBuffer(_kYCoCgBoundary, "_BoundaryMeta", boundaryMetaBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_ActiveShapeDict", activeShapeDictBuf);
 
                     // Pass 0: even parity (A -> B)
                     _ycocgShader.SetInt("_PassParity", 0);
@@ -717,8 +893,8 @@ namespace KitWorks.TexZero.Editor
                 }
 
                 // 8. Final readback
-                var shapeWords = new uint[shapeDictSize * 2];
-                shapeDictWordsBuf.GetData(shapeWords);
+                var shapeWords = new uint[actualShapeDict * 2];
+                shapeDictWordsBuf.GetData(shapeWords, 0, 0, actualShapeDict * 2);
                 var packedCodes = new uint[totalBlocks];
                 finalCodesBuf.GetData(packedCodes);
 
@@ -731,7 +907,7 @@ namespace KitWorks.TexZero.Editor
                 {
                     uint code = packedCodes[b];
                     int s = (int)(code & 0x3FFu);
-                    if (s >= shapeDictSize) s = 0;
+                    if (s >= actualShapeDict) s = 0;
                     int g = (int)((code >> 14) & 0x3FFu);
                     if (g >= actualGainDict) g = 0;
                     sIdxArr[b] = s;
@@ -741,7 +917,7 @@ namespace KitWorks.TexZero.Editor
                 }
 
                 outShapeDictWords = shapeWords;
-                outActualShapeDict = shapeDictSize;
+                outActualShapeDict = actualShapeDict;
                 outGainDictWords = gainDictWords;
                 outActualGainDict = actualGainDict;
                 outBlockShapeIdx = sIdxArr;
@@ -763,7 +939,8 @@ namespace KitWorks.TexZero.Editor
                 SafeRelease(ref shapeCentroidsBuf);
                 SafeRelease(ref blockShapeKeyBuf);
                 SafeRelease(ref shapeAccumBuf);
-                SafeRelease(ref shapeAccumWBuf);
+                SafeRelease(ref shapeStatsBuf);
+                SafeRelease(ref activeShapeDictBuf);
                 SafeRelease(ref shapeDictWordsBuf);
                 SafeRelease(ref qShapesBuf);
                 SafeRelease(ref qShapeNormSqBuf);
@@ -775,7 +952,8 @@ namespace KitWorks.TexZero.Editor
                 SafeRelease(ref anySoftShrunkBuf);
                 SafeRelease(ref gainCentroidsBuf);
                 SafeRelease(ref gainAccumBuf);
-                SafeRelease(ref gainAccumWBuf);
+                SafeRelease(ref gainStatsBuf);
+                SafeRelease(ref activeGainDictBuf);
                 SafeRelease(ref qGainsW2Buf);
                 SafeRelease(ref codesBufA);
                 SafeRelease(ref codesBufB);
