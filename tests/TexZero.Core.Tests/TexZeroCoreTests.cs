@@ -4005,5 +4005,533 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Equal(0, ((int)Math.Round(blobA.Main0.Y)) & 1); // AVQ BC1 dict 8B aligned
             Assert.Equal(0, ((int)Math.Round(blobA.Main2.X)) & 1); // FarMip BC1 8B aligned
         }
+
+        [Fact]
+        public void Phase22_MutationHardening_LilToonPolicy_EdgeBranchesAndSkipReasons()
+        {
+            // Null & empty shader names
+            var rNull = TexZeroLilToonPolicy.EvaluateShaderEligibility(null);
+            Assert.False(rNull.IsEligible);
+            Assert.Equal(TexZeroSkipCategory.NonLilToonShader, rNull.SkipCategory);
+            Assert.Equal("SkippedNonLilToon(<null>)", rNull.SkipCode);
+            Assert.False(string.IsNullOrEmpty(rNull.Reason));
+
+            var rEmpty = TexZeroLilToonPolicy.EvaluateShaderEligibility(string.Empty);
+            Assert.False(rEmpty.IsEligible);
+            Assert.Equal("SkippedNonLilToon(<null>)", rEmpty.SkipCode);
+
+            // Eligible shaders must have strictly empty SkipCode and Reason
+            var rStd = TexZeroLilToonPolicy.EvaluateShaderEligibility("lilToon");
+            Assert.True(rStd.IsEligible);
+            Assert.Equal(string.Empty, rStd.SkipCode);
+            Assert.Equal(string.Empty, rStd.Reason);
+            Assert.Equal(LilToonRenderVariant.Opaque, rStd.RenderVariant);
+
+            // Non-lilToon skip reason must be populated
+            var rOther = TexZeroLilToonPolicy.EvaluateShaderEligibility("Standard");
+            Assert.False(rOther.IsEligible);
+            Assert.Contains("Standard", rOther.Reason);
+
+            // lilToonMulti / Hidden/lilToonMultiOutline exhaustive state coverage
+            var rMultiOutlineOpaque = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "Hidden/lilToonMultiOutline",
+                new TexZeroMultiShaderState { HasTransparentMode = false, TransparentMode = 2, UseOutline = false });
+            Assert.True(rMultiOutlineOpaque.IsEligible);
+            Assert.Equal(LilToonRenderVariant.OpaqueOutline, rMultiOutlineOpaque.RenderVariant);
+
+            var rMultiOpaquePlain = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti",
+                new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 0, UseOutline = false });
+            Assert.True(rMultiOpaquePlain.IsEligible);
+            Assert.Equal(LilToonRenderVariant.Opaque, rMultiOpaquePlain.RenderVariant);
+
+            var rMultiCutout = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti",
+                new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 1, UseOutline = false });
+            Assert.True(rMultiCutout.IsEligible);
+            Assert.Equal(LilToonRenderVariant.Cutout, rMultiCutout.RenderVariant);
+
+            var rMultiCutoutOut = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti",
+                new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 1, UseOutline = true });
+            Assert.True(rMultiCutoutOut.IsEligible);
+            Assert.Equal(LilToonRenderVariant.CutoutOutline, rMultiCutoutOut.RenderVariant);
+
+            var rMultiTrans = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti",
+                new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 2, UseOutline = false });
+            Assert.True(rMultiTrans.IsEligible);
+            Assert.Equal(LilToonRenderVariant.Transparent, rMultiTrans.RenderVariant);
+
+            var rMultiTransOut = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti",
+                new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 2, UseOutline = true });
+            Assert.True(rMultiTransOut.IsEligible);
+            Assert.Equal(LilToonRenderVariant.TransparentOutline, rMultiTransOut.RenderVariant);
+
+            var rMultiOverlay = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti",
+                new TexZeroMultiShaderState { AsOverlay = true });
+            Assert.False(rMultiOverlay.IsEligible);
+            Assert.Contains("Overlay", rMultiOverlay.Reason);
+
+            var rMultiClip = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti",
+                new TexZeroMultiShaderState { UseClippingCanceller = true });
+            Assert.False(rMultiClip.IsEligible);
+            Assert.Equal("SkippedSpecialLilToon(Multi:ClippingCanceller)", rMultiClip.SkipCode);
+            Assert.False(string.IsNullOrEmpty(rMultiClip.Reason));
+
+            foreach (int mode in new[] { 3, 4, 5, 6, 99 })
+            {
+                var rm = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                    "_lil/lilToonMulti",
+                    new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = mode });
+                Assert.False(rm.IsEligible);
+                Assert.False(string.IsNullOrEmpty(rm.SkipCode));
+                Assert.False(string.IsNullOrEmpty(rm.Reason));
+            }
+            var rMode99 = TexZeroLilToonPolicy.EvaluateShaderEligibility(
+                "_lil/lilToonMulti",
+                new TexZeroMultiShaderState { HasTransparentMode = true, TransparentMode = 99 });
+            Assert.Equal("SkippedSpecialLilToon(Multi:Mode99)", rMode99.SkipCode);
+            Assert.Contains("99", rMode99.Reason);
+
+            // Feature compatibility: supported snapshot MUST leave SkipCode and Reason null/empty
+            var cleanCompat = TexZeroLilToonPolicy.EvaluateFeatureCompatibility(new TexZeroLilToonFeatureSnapshot());
+            Assert.True(cleanCompat.IsFullySupported);
+            Assert.True(string.IsNullOrEmpty(cleanCompat.SkipCode));
+            Assert.True(string.IsNullOrEmpty(cleanCompat.Reason));
+
+            var multiUnsup = TexZeroLilToonPolicy.EvaluateFeatureCompatibility(
+                new TexZeroLilToonFeatureSnapshot { UseParallax = true, UseDither = true });
+            Assert.False(multiUnsup.IsFullySupported);
+            Assert.Equal("SkippedUnsupportedLilFeature(Parallax+Dither)", multiUnsup.SkipCode);
+            Assert.Contains("Parallax, Dither", multiUnsup.Reason);
+
+            // Null safety on RequiresFullDataTexTier, IsEligibleMeshRendererTypeName, BuildEffectRendererSkipCode
+            Assert.False(TexZeroLilToonPolicy.RequiresFullDataTexTier(null));
+            Assert.False(TexZeroLilToonPolicy.IsEligibleMeshRendererTypeName(null));
+            Assert.False(TexZeroLilToonPolicy.IsEligibleMeshRendererTypeName(string.Empty));
+            Assert.Equal("SkippedEffectRenderer(UnknownRenderer)", TexZeroLilToonPolicy.BuildEffectRendererSkipCode(null));
+            Assert.Equal("SkippedEffectRenderer(UnknownRenderer)", TexZeroLilToonPolicy.BuildEffectRendererSkipCode(string.Empty));
+            Assert.Equal("SkippedEffectRenderer(ParticleSystemRenderer)", TexZeroLilToonPolicy.BuildEffectRendererSkipCode("ParticleSystemRenderer"));
+        }
+
+        [Fact]
+        public void Phase22_MutationHardening_GuardPolicy_AllChannelsSlotsProfilesAndSummary()
+        {
+            // Empty guard summary & null/empty helper behavior
+            var empty = new TexZeroMaterialGuardInfo();
+            Assert.False(empty.HasAnyGuard);
+            Assert.Equal(string.Empty, empty.BuildSummaryLabel());
+            Assert.False(empty.IsTextureSwapped(null));
+            Assert.False(empty.IsTextureSwapped(string.Empty));
+            Assert.False(empty.IsPropertyAnimated(null));
+            Assert.False(empty.IsPropertyAnimated(string.Empty));
+            Assert.False(empty.IsUvAnimatedForSlot(null));
+            Assert.False(empty.IsUvAnimatedForSlot(string.Empty));
+
+            empty.AddClip(null);
+            empty.AddClip(string.Empty);
+            empty.AddReason(null);
+            empty.AddReason(string.Empty);
+            Assert.Empty(empty.TriggerClips);
+            Assert.Empty(empty.Reasons);
+
+            // Deduplication on AddClip / AddReason and BuildSummaryLabel branches
+            empty.AddClip("ClipA");
+            empty.AddClip("ClipA");
+            Assert.Single(empty.TriggerClips);
+            empty.AddReason("ReasonA");
+            empty.AddReason("ReasonA");
+            Assert.Single(empty.Reasons);
+
+            var fallbackSummary = new TexZeroMaterialGuardInfo();
+            fallbackSummary.AnimatedProperties.Add("_CustomProp");
+            Assert.True(fallbackSummary.HasAnyGuard);
+            Assert.Equal("Animator Guard [Animator]: _CustomProp", fallbackSummary.BuildSummaryLabel());
+
+            var swapOnly = new TexZeroMaterialGuardInfo();
+            swapOnly.SwappedTextureProperties.Add("_BumpMap");
+            Assert.True(swapOnly.HasAnyGuard);
+            Assert.True(swapOnly.IsTextureSwapped("_BumpMap"));
+            Assert.False(swapOnly.IsTextureSwapped("_MainTex"));
+
+            // Every single sub-channel (.r/.g/.b/.a/.x/.y/.z/.w) must satisfy IsPropertyAnimated individually
+            foreach (string ch in new[] { ".r", ".g", ".b", ".a", ".x", ".y", ".z", ".w" })
+            {
+                var chInfo = new TexZeroMaterialGuardInfo();
+                chInfo.AnimatedProperties.Add("_TestVec" + ch);
+                Assert.True(chInfo.IsPropertyAnimated("_TestVec"), $"Channel {ch} must trigger IsPropertyAnimated");
+                Assert.False(chInfo.IsPropertyAnimated("_OtherVec"));
+            }
+
+            // IsUvAnimatedForSlot for _MainTex, _EmissionMap, and custom slots (_ST / _ScrollRotate / ScaleOffset)
+            var uvMain = new TexZeroMaterialGuardInfo { HasMainTexUvAnimation = true };
+            Assert.True(uvMain.IsUvAnimatedForSlot("_MainTex"));
+            Assert.False(uvMain.IsUvAnimatedForSlot("_EmissionMap"));
+            var uvEmi = new TexZeroMaterialGuardInfo { HasEmissionUvAnimation = true };
+            Assert.True(uvEmi.IsUvAnimatedForSlot("_EmissionMap"));
+            Assert.False(uvEmi.IsUvAnimatedForSlot("_MainTex"));
+            var uvCustomSt = new TexZeroMaterialGuardInfo();
+            uvCustomSt.AnimatedProperties.Add("_ShadowColorTex_ST");
+            Assert.True(uvCustomSt.IsUvAnimatedForSlot("_ShadowColorTex"));
+            var uvCustomSr = new TexZeroMaterialGuardInfo();
+            uvCustomSr.AnimatedProperties.Add("_OutlineTex_ScrollRotate");
+            Assert.True(uvCustomSr.IsUvAnimatedForSlot("_OutlineTex"));
+            var uvCustomSo = new TexZeroMaterialGuardInfo();
+            uvCustomSo.AnimatedProperties.Add("_AlphaMaskScaleOffset");
+            Assert.True(uvCustomSo.IsUvAnimatedForSlot("_AlphaMask"));
+
+            // RecordAnimatedBinding null/empty/non-material/dot==0 edge cases
+            TexZeroGuardPolicy.RecordAnimatedBinding(null, "C", "material._Color", false);
+            var gEdge = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(gEdge, "C", null, false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(gEdge, "C", string.Empty, false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(gEdge, "C", "m_LocalPosition.x", false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(gEdge, "C", "material.", false);
+            TexZeroGuardPolicy.RecordAnimatedBinding(gEdge, "C", "material.", true);
+            TexZeroGuardPolicy.RecordAnimatedBinding(gEdge, "C", "m_Other.Array.data[0]", true);
+            Assert.False(gEdge.HasAnyGuard);
+
+            // Object reference swaps: material swap, _MainTex, _BaseMap, _BaseColorMap, secondary slot
+            var gMatSwap = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(gMatSwap, "SwapClip", "m_Materials.Array.data[0]", true);
+            Assert.True(gMatSwap.HasMaterialSwap);
+            Assert.Contains("SwapClip", gMatSwap.TriggerClips);
+            Assert.Contains(gMatSwap.Reasons, r => r.Contains("Material swap") && r.Contains("m_Materials.Array.data[0]"));
+            Assert.Contains("Animator Guard [SwapClip]: Material swap", gMatSwap.BuildSummaryLabel());
+
+            foreach (string mainAlias in new[] { "_MainTex", "_BaseMap", "_BaseColorMap" })
+            {
+                var gTex = new TexZeroMaterialGuardInfo();
+                TexZeroGuardPolicy.RecordAnimatedBinding(gTex, "TexClip", "material." + mainAlias, true);
+                Assert.True(gTex.HasMainTexTextureSwap, mainAlias);
+                Assert.Contains(mainAlias, gTex.SwappedTextureProperties);
+                Assert.Contains(mainAlias, gTex.AnimatedProperties);
+                Assert.Contains("TexClip", gTex.TriggerClips);
+                Assert.Contains(gTex.Reasons, r => r.Contains("Texture swap") && r.Contains(mainAlias));
+            }
+            var gSecTex = new TexZeroMaterialGuardInfo();
+            TexZeroGuardPolicy.RecordAnimatedBinding(gSecTex, "SecClip", "material._BumpMap", true);
+            Assert.False(gSecTex.HasMainTexTextureSwap);
+            Assert.True(gSecTex.IsTextureSwapped("_BumpMap"));
+
+            // Emission UV anim bindings
+            foreach (string prop in new[]
+            {
+                "_EmissionMap_ST", "_EmissionMap_ScrollRotate",
+                "_EmissionBlendMask_ST", "_EmissionBlendMask_ScrollRotate",
+                "_Emission2ndMap_ST", "_Emission2ndMap_ScrollRotate",
+                "_Emission2ndBlendMask_ST", "_Emission2ndBlendMask_ScrollRotate"
+            })
+            {
+                var gi = new TexZeroMaterialGuardInfo();
+                TexZeroGuardPolicy.RecordAnimatedBinding(gi, "EmiClip", "material." + prop + ".x", false);
+                Assert.True(gi.HasEmissionUvAnimation, prop);
+                Assert.Contains(prop, gi.AnimatedProperties);
+                Assert.Contains(prop + ".x", gi.AnimatedProperties);
+                Assert.Contains(gi.Reasons, r => r.Contains("Emission UV anim") && r.Contains(prop));
+            }
+
+            // Secondary UV anim bindings
+            foreach (string prop in new[]
+            {
+                "_AlphaMask_ST", "_AlphaMask_ScrollRotate", "_AlphaMaskScaleOffset",
+                "_BumpMap_ST", "_Bump2ndMap_ST",
+                "_OutlineTex_ST", "_OutlineTex_ScrollRotate",
+                "_DissolveMask_ST", "_DissolveNoiseMask_ST", "_DissolveNoiseMask_ScrollRotate",
+                "_AudioLinkMask_ST", "_AudioLinkMask_ScrollRotate", "_GlitterColorTex_ST"
+            })
+            {
+                var gi = new TexZeroMaterialGuardInfo();
+                TexZeroGuardPolicy.RecordAnimatedBinding(gi, "SecUv", "material." + prop, false);
+                Assert.Contains(gi.Reasons, r => r.Contains("Secondary UV anim") && r.Contains(prop));
+            }
+
+            // Animated properties reason recording across key lilToon props
+            foreach (string prop in new[]
+            {
+                "_Color", "_EmissionColor", "_EmissionStrength", "_EmissionMainStrength",
+                "_Emission2ndColor", "_Emission2ndBlend", "_Cutoff", "_ShadowColor", "_MainTexHSVG",
+                "_UseBumpMap", "_UseBump2ndMap", "_BumpScale", "_Bump2ndScale",
+                "_UseEmission", "_UseEmission2nd", "_EmissionBlend",
+                "_UseMatCap", "_MatCapBlend", "_UseMatCap2nd", "_MatCap2ndBlend",
+                "_ShadowStrength", "_RimColor", "_OutlineWidth", "_OutlineColor",
+                "_AlphaMaskMode", "_AlphaMaskValue", "_AlphaMaskScale",
+                "_UseAudioLink", "_AudioLinkDefaultValue", "_AudioLinkUVParams",
+                "_AudioLink2Emission", "_AudioLink2Emission2nd", "_AudioLink2Main2nd", "_AudioLink2Main3rd",
+                "_AudioLink2Vertex", "_AudioLinkAsLocal", "_AudioLinkLocalMapParams",
+                "_DissolveParams", "_DissolvePos", "_DissolveColor", "_DissolveNoiseStrength",
+                "_Main2ndDissolveParams", "_Main3rdDissolveParams", "_Main2ndDissolveColor", "_Main3rdDissolveColor",
+                "_UseGlitter", "_GlitterColor", "_GlitterParams1", "_GlitterParams2",
+                "_UseParallax", "_Parallax", "_UseAnisotropy", "_UseDither", "_DistanceFade"
+            })
+            {
+                var gi = new TexZeroMaterialGuardInfo();
+                TexZeroGuardPolicy.RecordAnimatedBinding(gi, "PropClip", "material." + prop, false);
+                Assert.Contains(gi.Reasons, r => r.Contains("Animated prop") && r.Contains(prop));
+            }
+
+            // ApplyMainTexGuard branches
+            var noGuardMode = TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.BlockBC1Shader, gMatSwap, false, out bool disFalse, out string noteFalse);
+            Assert.Equal(TexZeroMode.BlockBC1Shader, noGuardMode);
+            Assert.False(disFalse);
+            Assert.Null(noteFalse);
+
+            var uvKeepVcol = TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.VertexColorBake, uvMain, true, out bool disUv1, out string noteUv1);
+            Assert.Equal(TexZeroMode.KeepTexture, uvKeepVcol);
+            Assert.True(disUv1);
+            Assert.Contains("VertexColorBake", noteUv1);
+
+            var uvKeepBlk = TexZeroGuardPolicy.ApplyMainTexGuard(TexZeroMode.BlockBC1Shader, uvMain, true, out bool disUv2, out string noteUv2);
+            Assert.Equal(TexZeroMode.BlockBC1Shader, uvKeepBlk);
+            Assert.True(disUv2);
+            Assert.Contains("UV Repack", noteUv2);
+
+            // CanStripOrFoldAlphaMask / CanStripOrFoldEmission / CanModifyPairedProperty / CanStripFeatureToggle
+            Assert.True(TexZeroGuardPolicy.CanBakeSecondarySlot(null, true, "_BumpMap"));
+            Assert.True(TexZeroGuardPolicy.CanBakeSecondarySlot(gMatSwap, false, "_BumpMap"));
+            Assert.False(TexZeroGuardPolicy.CanBakeSecondarySlot(gMatSwap, true, "_BumpMap"));
+
+            var gAlphaVal = new TexZeroMaterialGuardInfo();
+            gAlphaVal.AnimatedProperties.Add("_AlphaMaskValue");
+            Assert.False(TexZeroGuardPolicy.CanStripOrFoldAlphaMask(gAlphaVal, true));
+            Assert.True(TexZeroGuardPolicy.CanStripOrFoldAlphaMask(gAlphaVal, false));
+            var gAlphaScale = new TexZeroMaterialGuardInfo();
+            gAlphaScale.AnimatedProperties.Add("_AlphaMaskScale");
+            Assert.False(TexZeroGuardPolicy.CanStripOrFoldAlphaMask(gAlphaScale, true));
+            var gAlphaMode = new TexZeroMaterialGuardInfo();
+            gAlphaMode.AnimatedProperties.Add("_AlphaMaskMode");
+            Assert.False(TexZeroGuardPolicy.CanStripOrFoldAlphaMask(gAlphaMode, true));
+
+            var gEmi2Blend = new TexZeroMaterialGuardInfo();
+            gEmi2Blend.AnimatedProperties.Add("_Emission2ndBlend");
+            Assert.False(TexZeroGuardPolicy.CanStripOrFoldEmission(gEmi2Blend, true, "_Emission2ndMap", "_UseEmission2nd", "_Emission2ndColor", isSecondaryEmission: true));
+            Assert.True(TexZeroGuardPolicy.CanStripOrFoldEmission(gEmi2Blend, true, "_EmissionMap", "_UseEmission", "_EmissionColor", isSecondaryEmission: false));
+
+            var gEmi2Main = new TexZeroMaterialGuardInfo();
+            gEmi2Main.AnimatedProperties.Add("_Emission2ndMainStrength");
+            Assert.False(TexZeroGuardPolicy.CanStripOrFoldEmission(gEmi2Main, true, "_Emission2ndMap", "_UseEmission2nd", "_Emission2ndColor", isSecondaryEmission: true));
+
+            var gEmiMain = new TexZeroMaterialGuardInfo();
+            gEmiMain.AnimatedProperties.Add("_EmissionMainStrength");
+            Assert.False(TexZeroGuardPolicy.CanStripOrFoldEmission(gEmiMain, true, "_EmissionMap", "_UseEmission", "_EmissionColor", isSecondaryEmission: false));
+
+            Assert.True(TexZeroGuardPolicy.CanModifyPairedProperty(gMatSwap, false, "_Color"));
+            Assert.False(TexZeroGuardPolicy.CanModifyPairedProperty(gMatSwap, true, "_Color"));
+            Assert.True(TexZeroGuardPolicy.CanStripFeatureToggle(gMatSwap, false, "_UseShadow", "_ShadowStrength"));
+            Assert.False(TexZeroGuardPolicy.CanStripFeatureToggle(gMatSwap, true, "_UseShadow", "_ShadowStrength"));
+            var gStrOnly = new TexZeroMaterialGuardInfo();
+            gStrOnly.AnimatedProperties.Add("_ShadowStrength");
+            Assert.True(TexZeroGuardPolicy.CanStripFeatureToggle(gStrOnly, true, "_UseShadow", null));
+            Assert.False(TexZeroGuardPolicy.CanStripFeatureToggle(gStrOnly, true, "_UseShadow", "_ShadowStrength"));
+
+            // ResolveProfile all 4 profiles
+            var pAuto = TexZeroGuardPolicy.ResolveProfile(TexZeroOptimizationProfile.PracticalAuto, false, TexZeroSecondaryMaskPolicy.BakeToShader, TexZeroEmissionPolicy.Strip, TexZeroNormalPolicy.StripToFlat, false);
+            Assert.False(pAuto.ProtectDelicateParts);
+            Assert.Equal(TexZeroSecondaryMaskPolicy.FoldConstantOnly, pAuto.SecondaryMaskPolicy);
+            Assert.Equal(TexZeroEmissionPolicy.KeepTexture, pAuto.EmissionPolicy);
+            Assert.Equal(TexZeroNormalPolicy.KeepTexture, pAuto.NormalPolicy);
+            Assert.False(pAuto.EnableActiveUvCrop);
+
+            var pHigh = TexZeroGuardPolicy.ResolveProfile(TexZeroOptimizationProfile.HighCompression, false, TexZeroSecondaryMaskPolicy.KeepTexture, TexZeroEmissionPolicy.Strip, TexZeroNormalPolicy.KeepTexture, true);
+            Assert.True(pHigh.ProtectDelicateParts);
+            Assert.Equal(TexZeroSecondaryMaskPolicy.BakeToShader, pHigh.SecondaryMaskPolicy);
+            Assert.Equal(TexZeroEmissionPolicy.KeepTexture, pHigh.EmissionPolicy);
+            Assert.Equal(TexZeroNormalPolicy.BakeToPackedNormal, pHigh.NormalPolicy);
+            Assert.True(pHigh.EnableActiveUvCrop);
+
+            var pCust = TexZeroGuardPolicy.ResolveProfile(TexZeroOptimizationProfile.Custom, true, TexZeroSecondaryMaskPolicy.ReduceToScalar, TexZeroEmissionPolicy.Strip, TexZeroNormalPolicy.StripToFlat, true);
+            Assert.True(pCust.ProtectDelicateParts);
+            Assert.Equal(TexZeroSecondaryMaskPolicy.ReduceToScalar, pCust.SecondaryMaskPolicy);
+            Assert.Equal(TexZeroEmissionPolicy.Strip, pCust.EmissionPolicy);
+            Assert.Equal(TexZeroNormalPolicy.StripToFlat, pCust.NormalPolicy);
+        }
+
+        [Fact]
+        public void Phase22_MutationHardening_DataTexturePacker_BoundsFlagsSecondariesAndAlpha()
+        {
+            // Argument validation & legacy 256-word width vs RGFloat 128-texel width
+            Assert.Throws<ArgumentOutOfRangeException>(() => TexZeroDataTexturePacker.PackWordsToRgba32(new uint[4], 0, 1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => TexZeroDataTexturePacker.PackWordsToRgba32(new uint[4], 128, 0));
+            Assert.Throws<ArgumentNullException>(() => TexZeroDataTexturePacker.UnpackRgba32ToWords(null));
+            Assert.Throws<ArgumentNullException>(() => TexZeroDataTexturePacker.Pack(null));
+
+            byte[] nullWordsBuf = TexZeroDataTexturePacker.PackWordsToRgba32(null, 128, 1);
+            Assert.Equal(128 * 1 * 8, nullWordsBuf.Length);
+            Assert.All(nullWordsBuf, b => Assert.Equal(0, b));
+
+            // Oversized words array must truncate cleanly to texel capacity without throwing
+            var bigWords = new uint[600];
+            for (int i = 0; i < bigWords.Length; i++) bigWords[i] = 0x11223344u + (uint)i;
+            byte[] legacy256 = TexZeroDataTexturePacker.PackWordsToRgba32(bigWords, 256, 2);
+            Assert.Equal(256 * 2 * 4, legacy256.Length);
+            Assert.Equal(bigWords[0], TexZeroDataTexturePacker.ReadWordSimulatedHlsl(legacy256, 256, 0));
+            Assert.Equal(bigWords[257], TexZeroDataTexturePacker.ReadWordSimulatedHlsl(legacy256, 256, 257));
+            Assert.Equal(0u, TexZeroDataTexturePacker.ReadWordSimulatedHlsl(null, 128, 0));
+            Assert.Equal(0u, TexZeroDataTexturePacker.ReadWordSimulatedHlsl(legacy256, 128, -1));
+            Assert.Equal(0u, TexZeroDataTexturePacker.ReadWordSimulatedHlsl(legacy256, 128, 99999));
+
+            // BuildAvqFarMip null & resolution clamping (32..128, multiple of 4)
+            Assert.Null(TexZeroDataTexturePacker.BuildAvqFarMip(null, UvCropRect.Full, 64));
+            RgbaImage grad64 = ProceduralTextureFactory.CreateSmoothGradient(64);
+            var mipLow = TexZeroDataTexturePacker.BuildAvqFarMip(grad64, UvCropRect.Full, 16);
+            Assert.Equal(32, mipLow.Width);
+            var mipMid = TexZeroDataTexturePacker.BuildAvqFarMip(grad64, UvCropRect.Full, 63);
+            Assert.Equal(60, mipMid.Width);
+            var mipHigh = TexZeroDataTexturePacker.BuildAvqFarMip(grad64, UvCropRect.Full, 256);
+            Assert.Equal(128, mipHigh.Width);
+
+            // Pack flags + TextureBytes + all secondary slots + FarMip + AVQ without D4 + smooth alpha + punchthrough alpha
+            RgbaImage alphaImg = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    alphaImg.SetPixel(x, y, new Float4(x / 63f, y / 63f, 0.5f, (x < 32) ? 0.2f : 1.0f));
+            var ycocgAlpha = YCoCgResidualEncoder.Encode(alphaImg, targetBaseRes: 32, maxShapeDict: 16, maxGainDict: 16, maxConstantBytes: 24000, uvCrop: new UvCropRect(0.1f, 0.1f, 0.8f, 0.8f));
+            var mask4 = SecondarySlotEncoder.EncodeMask4Bit("_AlphaMask", grad64, 32, 64);
+            var norm2Ch = SecondarySlotEncoder.EncodeNormal2Ch(grad64, 32, 8);
+            var norm2Ch4 = SecondarySlotEncoder.EncodeNormal2Ch(grad64, 32, 4);
+            var colBc1 = BlockBC1Encoder.Encode(grad64, 32, 4096);
+
+            var blobY = TexZeroDataTexturePacker.Pack(new BakedShaderPayload
+            {
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = ycocgAlpha,
+                UseRepackedUv = false,
+                RepackedUvOnUv0 = true, // Must NOT set RepackedOnUv0 when UseRepackedUv is false!
+                OutlineUsesMain = true,
+                EnableAntiMosaic = true,
+                FastForwardAdd = true,
+                AlphaMask = mask4,
+                BumpMap = norm2Ch,
+                EmissionMap = colBc1,
+                EmissionBlendMask = mask4,
+                ShadowStrengthMask = mask4,
+                ShadowColorTex = colBc1,
+                OutlineWidthMask = mask4,
+                RimColorMask = mask4,
+                MatCapBlendMask = mask4,
+                BacklightColorMask = mask4
+            });
+            Assert.Equal(blobY.Width * blobY.Height * 8, blobY.TextureBytes);
+            Assert.Equal(0u, blobY.Flags & DataTexFlags.UseRepackedUv);
+            Assert.Equal(0u, blobY.Flags & DataTexFlags.RepackedOnUv0);
+            Assert.NotEqual(0u, blobY.Flags & DataTexFlags.OutlineUsesMain);
+            Assert.NotEqual(0u, blobY.Flags & DataTexFlags.EnableAntiMosaic);
+            Assert.NotEqual(0u, blobY.Flags & DataTexFlags.FastForwardAdd);
+            Assert.NotEqual(0u, blobY.Flags & DataTexFlags.HasMainSmoothAlpha);
+            Assert.NotEqual(0u, blobY.Flags & DataTexFlags.HasUvCrop);
+            Assert.NotEqual(0u, blobY.Flags & DataTexFlags.ShadowAlphaOnly);
+            Assert.Equal(3f, blobY.SecBump0.W);
+            Assert.Equal(2f, blobY.SecBump1.Z); // 8bpc -> tpu=2
+            Assert.True(blobY.SecEmiMask.Y > 0.5f);
+            Assert.True(blobY.SecRim.Y > 0.5f && blobY.SecRim.W == 0f);
+            Assert.True(blobY.SecBacklight.Y > 0.5f && blobY.SecBacklight.W == 0f);
+            Assert.Contains(blobY.PackedSlots, s => s.Contains("_MainTex(DataTex YCoCgResidual"));
+            Assert.Contains(blobY.PackedSlots, s => s.Contains("_AlphaMask("));
+            Assert.Contains(blobY.PackedSlots, s => s.Contains("_BumpMap(32px 8bpc)"));
+            Assert.Contains(blobY.PackedSlots, s => s.Contains("_EmissionBlendMask("));
+
+            // AVQ with UseRepackedUv + RepackedUvOnUv0 + FarMip + Rim/Backlight BC1 + 4bpc normal + non-D4
+            var avqNoD4 = AdaptiveVqBc1Encoder.Encode(alphaImg, maxDictSize: 32, maxConstantBytes: 24000, useD4Symmetry: false);
+            var blobA = TexZeroDataTexturePacker.Pack(new BakedShaderPayload
+            {
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avqNoD4,
+                AvqFarMipBc1 = mipLow,
+                UseRepackedUv = true,
+                RepackedUvOnUv0 = true,
+                BumpMap = norm2Ch4,
+                RimColorTex = colBc1,
+                BacklightColorTex = colBc1
+            });
+            Assert.NotEqual(0u, blobA.Flags & DataTexFlags.UseRepackedUv);
+            Assert.NotEqual(0u, blobA.Flags & DataTexFlags.RepackedOnUv0);
+            Assert.Equal(0u, blobA.Flags & DataTexFlags.AvqD4Symmetry);
+            Assert.Equal(0u, blobA.Flags & DataTexFlags.HasUvCrop);
+            Assert.Equal(32f, blobA.Main2.Y); // FarMip width
+            Assert.Equal(4f, blobA.SecBump1.Z); // 4bpc -> tpu=4
+            Assert.True(blobA.SecRim.W > 0.5f);
+            Assert.True(blobA.SecBacklight.W > 0.5f);
+            Assert.Contains(blobA.PackedSlots, s => s.Contains("Mip=32px"));
+
+            // MainKind == None must NOT set ShadowAlphaOnly
+            var blobNone = TexZeroDataTexturePacker.Pack(new BakedShaderPayload { MainKind = BakedMainEncodingKind.KeepTexture });
+            Assert.Equal(DataTexMainKind.None, blobNone.MainKind);
+            Assert.Equal(0u, blobNone.Flags & DataTexFlags.ShadowAlphaOnly);
+        }
+
+        [Fact]
+        public void Phase22_MutationHardening_HybridClassifier_NullFallbackKeywordsSkinAndBimodal()
+        {
+            // Null image fallback
+            var nullRes = HybridMaterialClassifier.ClassifyZeroTex(null);
+            Assert.Equal(TexZeroMode.YCoCgResidual1024, nullRes.RecommendedZeroTexMode);
+            Assert.Equal(1f, nullRes.SmoothnessScore);
+            Assert.Equal(0f, nullRes.HighFreqScore);
+            Assert.False(string.IsNullOrEmpty(nullRes.Reason));
+            Assert.StartsWith("YCoCgRes ", nullRes.BuildSummary());
+
+            // Flat constant image -> ultra-smooth YCoCgResidual1024
+            RgbaImage flat = new RgbaImage(64, 64);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    flat.SetPixel(x, y, new Float4(0.5f, 0.5f, 0.5f, 1f));
+            var flatRes = HybridMaterialClassifier.ClassifyZeroTex(flat);
+            Assert.Equal(TexZeroMode.YCoCgResidual1024, flatRes.RecommendedZeroTexMode);
+            Assert.Contains("Ultra-smooth", flatRes.Reason);
+
+            // Sharp high-frequency plaid -> AdaptiveVqBc1_1024 & BuildSummary starts with "AVQ "
+            RgbaImage plaid = ProceduralTextureFactory.CreatePlaidPattern(256);
+            var plaidRes = HybridMaterialClassifier.ClassifyZeroTex(plaid);
+            Assert.Equal(TexZeroMode.AdaptiveVqBc1_1024, plaidRes.RecommendedZeroTexMode);
+            Assert.StartsWith("AVQ ", plaidRes.BuildSummary());
+            Assert.True(plaidRes.HighFreqScore > 0.55f);
+
+            // Warm skin gradient vs cool blue gradient -> warm skin must record SmoothSkinToneGradientFraction > 0
+            RgbaImage warmSkin = new RgbaImage(256, 256);
+            RgbaImage coolBlue = new RgbaImage(256, 256);
+            for (int y = 0; y < 256; y++)
+            {
+                for (int x = 0; x < 256; x++)
+                {
+                    float t = x / 255f;
+                    warmSkin.SetPixel(x, y, new Float4(0.92f - 0.06f * t, 0.78f - 0.06f * t, 0.68f - 0.05f * t, 1f));
+                    coolBlue.SetPixel(x, y, new Float4(0.18f + 0.06f * t, 0.35f + 0.06f * t, 0.78f - 0.05f * t, 1f));
+                }
+            }
+            var skinRes = HybridMaterialClassifier.ClassifyZeroTex(warmSkin);
+            var blueRes = HybridMaterialClassifier.ClassifyZeroTex(coolBlue);
+            Assert.True(skinRes.SmoothSkinToneGradientFraction > 0.8f);
+            Assert.Equal(0f, blueRes.SmoothSkinToneGradientFraction);
+
+            // SelectFocalFaceMaterialIndex edge cases: null, empty, single, negative BlendShapeCount, keyword tie-breaker
+            Assert.Equal(-1, HybridMaterialClassifier.SelectFocalFaceMaterialIndex(null));
+            Assert.Equal(-1, HybridMaterialClassifier.SelectFocalFaceMaterialIndex(Array.Empty<HybridFocalCandidate>()));
+            var singleCand = new HybridFocalCandidate(null, null, flat, -5);
+            Assert.Equal(string.Empty, singleCand.MaterialName);
+            Assert.Equal(string.Empty, singleCand.TextureName);
+            Assert.Equal(0, singleCand.BlendShapeCount);
+            Assert.Equal(0, HybridMaterialClassifier.SelectFocalFaceMaterialIndex(new[] { singleCand }));
+
+            // Identical image & blendshapes: "face" keyword must win over "hair"/"costume"
+            int faceIdx = HybridMaterialClassifier.SelectFocalFaceMaterialIndex(new[]
+            {
+                null,
+                new HybridFocalCandidate("Costume_Main", "cloth_tex", warmSkin, 0),
+                new HybridFocalCandidate("Avatar_Head_Face", "kao_tex", warmSkin, 0)
+            });
+            Assert.Equal(2, faceIdx);
+
+            // Higher BlendShape count (facial expressions) must beat non-face candidate with same texture
+            int bsIdx = HybridMaterialClassifier.SelectFocalFaceMaterialIndex(new[]
+            {
+                new HybridFocalCandidate("Part_A", "tex_a", warmSkin, 0),
+                new HybridFocalCandidate("Part_B", "tex_b", warmSkin, 52)
+            });
+            Assert.Equal(1, bsIdx);
+        }
     }
 }
