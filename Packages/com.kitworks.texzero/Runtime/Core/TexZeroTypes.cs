@@ -60,6 +60,50 @@ namespace KitWorks.TexZero.Core
         Max2048 = 2048
     }
 
+    /// <summary>
+    /// Phase 18: Encoding execution backend selection.
+    /// Auto uses Unity HLSL ComputeShader GPU encoding when available and transparently falls back to deterministic single-threaded CPU.
+    /// </summary>
+    public enum TexZeroEncodingBackend
+    {
+        Auto = 0,
+        GpuCompute = 1,
+        CpuDeterministic = 2
+    }
+
+    /// <summary>
+    /// Phase 18: Per-build or per-material encoding stage timing breakdown (ms) and resolved backend metadata.
+    /// </summary>
+    public sealed class TexZeroEncodeBreakdown
+    {
+        public string BackendName = "CPU Single-Threaded";
+        public bool UsedGpuCompute;
+        public double TextureReadMs;
+        public double UvRepackMs;
+        public double AvqEncodeMs;
+        public double YCoCgEncodeMs;
+        public double SecondaryBc5Bc1Ms;
+        public double PackMs;
+        public double TotalEncodeMs;
+
+        public void AddFrom(TexZeroEncodeBreakdown other)
+        {
+            if (other == null) return;
+            TextureReadMs += other.TextureReadMs;
+            UvRepackMs += other.UvRepackMs;
+            AvqEncodeMs += other.AvqEncodeMs;
+            YCoCgEncodeMs += other.YCoCgEncodeMs;
+            SecondaryBc5Bc1Ms += other.SecondaryBc5Bc1Ms;
+            PackMs += other.PackMs;
+            TotalEncodeMs += other.TotalEncodeMs;
+        }
+
+        public string BuildCompactSummary()
+        {
+            return $"Read {TextureReadMs:F0}ms | UV {UvRepackMs:F0}ms | AVQ {AvqEncodeMs:F0}ms | YCoCg {YCoCgEncodeMs:F0}ms | Sec {SecondaryBc5Bc1Ms:F0}ms | Pack {PackMs:F0}ms";
+        }
+    }
+
     public sealed class TexZeroDataTexBudgetProfile
     {
         public TexZeroDataTexBudget Budget;

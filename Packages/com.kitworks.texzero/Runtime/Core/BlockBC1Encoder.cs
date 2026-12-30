@@ -43,7 +43,8 @@ namespace KitWorks.TexZero.Core
             RgbaImage image,
             int targetResolution = 256,
             int maxConstantBytes = HardMaxConstantBytes,
-            UvCropRect? uvCrop = null)
+            UvCropRect? uvCrop = null,
+            ITexZeroGpuAccelerator gpuAccelerator = null)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
@@ -79,35 +80,68 @@ namespace KitWorks.TexZero.Core
             int blockCount = blocksX * blocksY;
             var blockWords = new uint[blockCount * 2];
 
-            var blkR = new float[16];
-            var blkG = new float[16];
-            var blkB = new float[16];
-            var blkA = new float[16];
-
-            for (int by = 0; by < blocksY; by++)
+            bool gpuDone = false;
+            if (gpuAccelerator != null && gpuAccelerator.IsAvailable)
             {
-                for (int bx = 0; bx < blocksX; bx++)
+                var blockRgba = new float[blockCount * 64];
+                for (int by = 0; by < blocksY; by++)
                 {
-                    int pIdx = 0;
-                    for (int ly = 0; ly < 4; ly++)
+                    for (int bx = 0; bx < blocksX; bx++)
                     {
-                        int py = by * 4 + ly;
-                        for (int lx = 0; lx < 4; lx++)
+                        int dst = (by * blocksX + bx) * 64;
+                        int pIdx = 0;
+                        for (int ly = 0; ly < 4; ly++)
                         {
-                            int px = bx * 4 + lx;
-                            int o = (py * res + px) * 4;
-                            blkR[pIdx] = working.Pixels[o];
-                            blkG[pIdx] = working.Pixels[o + 1];
-                            blkB[pIdx] = working.Pixels[o + 2];
-                            blkA[pIdx] = working.Pixels[o + 3];
-                            pIdx++;
+                            int py = by * 4 + ly;
+                            for (int lx = 0; lx < 4; lx++)
+                            {
+                                int px = bx * 4 + lx;
+                                int o = (py * res + px) * 4;
+                                int d4 = dst + pIdx * 4;
+                                blockRgba[d4] = working.Pixels[o];
+                                blockRgba[d4 + 1] = working.Pixels[o + 1];
+                                blockRgba[d4 + 2] = working.Pixels[o + 2];
+                                blockRgba[d4 + 3] = working.Pixels[o + 3];
+                                pIdx++;
+                            }
                         }
                     }
+                }
+                gpuDone = gpuAccelerator.TryEncodeBc1Blocks(blockRgba, blockCount, hasPunchthrough, blockWords);
+            }
 
-                    EncodeBlock(blkR, blkG, blkB, blkA, hasPunchthrough, out uint w0, out uint w1);
-                    int bIdx = by * blocksX + bx;
-                    blockWords[bIdx * 2] = w0;
-                    blockWords[bIdx * 2 + 1] = w1;
+            if (!gpuDone)
+            {
+                var blkR = new float[16];
+                var blkG = new float[16];
+                var blkB = new float[16];
+                var blkA = new float[16];
+
+                for (int by = 0; by < blocksY; by++)
+                {
+                    for (int bx = 0; bx < blocksX; bx++)
+                    {
+                        int pIdx = 0;
+                        for (int ly = 0; ly < 4; ly++)
+                        {
+                            int py = by * 4 + ly;
+                            for (int lx = 0; lx < 4; lx++)
+                            {
+                                int px = bx * 4 + lx;
+                                int o = (py * res + px) * 4;
+                                blkR[pIdx] = working.Pixels[o];
+                                blkG[pIdx] = working.Pixels[o + 1];
+                                blkB[pIdx] = working.Pixels[o + 2];
+                                blkA[pIdx] = working.Pixels[o + 3];
+                                pIdx++;
+                            }
+                        }
+
+                        EncodeBlock(blkR, blkG, blkB, blkA, hasPunchthrough, out uint w0, out uint w1);
+                        int bIdx = by * blocksX + bx;
+                        blockWords[bIdx * 2] = w0;
+                        blockWords[bIdx * 2 + 1] = w1;
+                    }
                 }
             }
 

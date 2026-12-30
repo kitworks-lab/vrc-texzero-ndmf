@@ -167,7 +167,8 @@ namespace KitWorks.TexZero.Core
             float boundaryContinuityWeight = 0.45f,
             bool adaptiveHighContrastPrecision = true,
             bool allowExtendedBudget = false,
-            int maxNativeResolution = NativeResolution)
+            int maxNativeResolution = NativeResolution,
+            ITexZeroGpuAccelerator gpuAccelerator = null)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
@@ -578,16 +579,7 @@ namespace KitWorks.TexZero.Core
             else
             {
                 var blockResidRgb = new float[totalBlocks * 48];
-                var blockCanonShape = new float[totalBlocks * 16];
-                var blockSym = new byte[totalBlocks];
-                var blockSign = new byte[totalBlocks];
-                var blockWeight = new float[totalBlocks]; // gain energy weight for shape clustering
-
                 int writeBlk = 0;
-                Span<float> tmpE = stackalloc float[48];
-                Span<float> tmpS = stackalloc float[16];
-                Span<float> canonS = stackalloc float[16];
-
                 for (int ty = 0; ty < TileGrid; ty++)
                 {
                     for (int tx = 0; tx < TileGrid; tx++)
@@ -598,6 +590,7 @@ namespace KitWorks.TexZero.Core
 
                         RgbaImage src = (lvl == 3) ? img2048 : ((lvl == 2) ? img1024 : img512);
                         float[] baseArr = (lvl == 3) ? baseUp2048 : ((lvl == 2) ? baseUp1024 : baseUp512);
+                        float[] srcPix = src.Pixels;
                         int srcRes = (lvl == 3) ? MaxNativeResolution : ((lvl == 2) ? NativeResolution : 512);
                         int blocksPerSide = 2 << lvl; // L1=4, L2=8, L3=16
                         int tileOriginX = tx * (blocksPerSide * 4);
@@ -607,6 +600,7 @@ namespace KitWorks.TexZero.Core
                         {
                             for (int bx = 0; bx < blocksPerSide; bx++)
                             {
+                                int rDst = writeBlk * 48;
                                 int k = 0;
                                 for (int ly = 0; ly < 4; ly++)
                                 {
@@ -617,226 +611,301 @@ namespace KitWorks.TexZero.Core
                                         int p = rowPix + lx;
                                         int o4 = p * 4;
                                         int o3 = p * 3;
-                                        tmpE[k * 3] = src.Pixels[o4] - baseArr[o3];
-                                        tmpE[k * 3 + 1] = src.Pixels[o4 + 1] - baseArr[o3 + 1];
-                                        tmpE[k * 3 + 2] = src.Pixels[o4 + 2] - baseArr[o3 + 2];
+                                        int d3 = rDst + k * 3;
+                                        blockResidRgb[d3] = srcPix[o4] - baseArr[o3];
+                                        blockResidRgb[d3 + 1] = srcPix[o4 + 1] - baseArr[o3 + 1];
+                                        blockResidRgb[d3 + 2] = srcPix[o4 + 2] - baseArr[o3 + 2];
                                         k++;
                                     }
                                 }
-
-                                int rDst = writeBlk * 48;
-                                for (int d = 0; d < 48; d++) blockResidRgb[rDst + d] = tmpE[d];
-
-                                // Rank-1 SVD decomposition: E[16x3] ~= s[16] * g[3]
-                                DecomposeRank1(tmpE, tmpS, out float gEnergy);
-                                CanonicalizeShapeD4(tmpS, canonS, out byte sym, out byte signFlip);
-
-                                int sDst = writeBlk * 16;
-                                for (int d = 0; d < 16; d++) blockCanonShape[sDst + d] = canonS[d];
-                                blockSym[writeBlk] = sym;
-                                blockSign[writeBlk] = signFlip;
-                                blockWeight[writeBlk] = Math.Max(0.01f, gEnergy);
                                 writeBlk++;
                             }
                         }
                     }
                 }
 
-                // 6a. Cluster 16D canonical shapes via weighted LBG-TSVQ + global refinement
-                int targetShapes = Math.Min(shapeCap, totalBlocks);
-                float[][] shapeCentroids = ClusterVectorsWeighted(blockCanonShape, blockWeight, totalBlocks, 16, targetShapes, out int[] blockShapeIdx, refineIters: 4);
-                actualShapeDict = shapeCentroids.Length;
-                shapeBits = Math.Max(1, BitsNeeded(actualShapeDict));
+                bool tryGpu = gpuAccelerator != null && gpuAccelerator.IsAvailable;
+                bool gpuSucceeded = false;
+                shapeDictWords = null;
+                gainDictWords = null;
+                int[] blockShapeIdx = null;
+                byte[] blockSym = null;
+                byte[] blockSign = null;
+                int[] blockGainIdx = null;
 
-                // Quantize ShapeDict to 4-bit signed [-7..+7] and keep exact dequantized table for optimal gain fitting!
-                shapeDictWords = new uint[actualShapeDict * 2];
-                var qShapes = new float[actualShapeDict * 16];
-                var qShapeNormSq = new float[actualShapeDict];
-
-                for (int s = 0; s < actualShapeDict; s++)
+                if (tryGpu)
                 {
-                    // Phase 12: Peak-unit re-normalization before 4-bit quantization recovers full [-7..+7] precision (0 extra bits!)
-                    float scaleNorm = 1f;
-                    if (adaptiveHighContrastPrecision)
+                    int targetShapes = Math.Min(shapeCap, totalBlocks);
+                    int maxSeed = Math.Max(targetShapes * 32, 8192);
+                    int seedStep = totalBlocks > maxSeed ? Math.Max(1, totalBlocks / maxSeed) : 1;
+                    int seedCount = (totalBlocks + seedStep - 1) / seedStep;
+
+                    var seedShapes = new float[seedCount * 16];
+                    var seedWeights = new float[seedCount];
+                    Span<float> tmpS = stackalloc float[16];
+                    Span<float> canonS = stackalloc float[16];
+                    for (int si = 0; si < seedCount; si++)
                     {
-                        float maxAbsC = 0f;
+                        int b = si * seedStep;
+                        ReadOnlySpan<float> eSpan = new ReadOnlySpan<float>(blockResidRgb, b * 48, 48);
+                        DecomposeRank1(eSpan, tmpS, out float gEnergy);
+                        CanonicalizeShapeD4(tmpS, canonS, out _, out _);
+                        int dst = si * 16;
+                        for (int d = 0; d < 16; d++) seedShapes[dst + d] = canonS[d];
+                        seedWeights[si] = Math.Max(0.01f, gEnergy);
+                    }
+
+                    float[] initShapeCentroids = BuildInitialWeightedCodebookFlat(
+                        seedShapes, seedWeights, seedCount, 16, targetShapes, out int initShapeCount);
+
+                    GpuBlockBoundaryMeta[] boundaryMeta = (boundaryContinuityWeight > 1e-5f && initShapeCount > 1)
+                        ? TexZeroGpuBoundaryHelper.BuildBlockBoundaryMeta(tileLevel, totalBlocks)
+                        : null;
+
+                    gpuSucceeded = gpuAccelerator.TryEncodeYCoCgResidualBlocks(
+                        blockResidRgb,
+                        totalBlocks,
+                        initShapeCentroids,
+                        initShapeCount,
+                        Math.Min(gainCap, totalBlocks),
+                        residualSoftShrink,
+                        boundaryContinuityWeight,
+                        adaptiveHighContrastPrecision,
+                        boundaryMeta,
+                        out shapeDictWords,
+                        out actualShapeDict,
+                        out gainDictWords,
+                        out actualGainDict,
+                        out blockShapeIdx,
+                        out blockSym,
+                        out blockSign,
+                        out blockGainIdx);
+
+                    if (gpuSucceeded)
+                    {
+                        shapeBits = Math.Max(1, BitsNeeded(actualShapeDict));
+                        gainBits = Math.Max(1, BitsNeeded(actualGainDict));
+                    }
+                }
+
+                if (!gpuSucceeded)
+                {
+                    var blockCanonShape = new float[totalBlocks * 16];
+                    blockSym = new byte[totalBlocks];
+                    blockSign = new byte[totalBlocks];
+                    var blockWeight = new float[totalBlocks]; // gain energy weight for shape clustering
+
+                    Span<float> tmpS = stackalloc float[16];
+                    Span<float> canonS = stackalloc float[16];
+                    for (int b = 0; b < totalBlocks; b++)
+                    {
+                        ReadOnlySpan<float> eSpan = new ReadOnlySpan<float>(blockResidRgb, b * 48, 48);
+                        DecomposeRank1(eSpan, tmpS, out float gEnergy);
+                        CanonicalizeShapeD4(tmpS, canonS, out byte sym, out byte signFlip);
+
+                        int sDst = b * 16;
+                        for (int d = 0; d < 16; d++) blockCanonShape[sDst + d] = canonS[d];
+                        blockSym[b] = sym;
+                        blockSign[b] = signFlip;
+                        blockWeight[b] = Math.Max(0.01f, gEnergy);
+                    }
+
+                    // 6a. Cluster 16D canonical shapes via weighted LBG-TSVQ + global refinement
+                    int targetShapes = Math.Min(shapeCap, totalBlocks);
+                    float[][] shapeCentroids = ClusterVectorsWeighted(blockCanonShape, blockWeight, totalBlocks, 16, targetShapes, out blockShapeIdx, refineIters: 4);
+                    actualShapeDict = shapeCentroids.Length;
+                    shapeBits = Math.Max(1, BitsNeeded(actualShapeDict));
+
+                    // Quantize ShapeDict to 4-bit signed [-7..+7] and keep exact dequantized table for optimal gain fitting!
+                    shapeDictWords = new uint[actualShapeDict * 2];
+                    var qShapes = new float[actualShapeDict * 16];
+                    var qShapeNormSq = new float[actualShapeDict];
+
+                    for (int s = 0; s < actualShapeDict; s++)
+                    {
+                        // Phase 12: Peak-unit re-normalization before 4-bit quantization recovers full [-7..+7] precision (0 extra bits!)
+                        float scaleNorm = 1f;
+                        if (adaptiveHighContrastPrecision)
+                        {
+                            float maxAbsC = 0f;
+                            for (int k = 0; k < 16; k++)
+                            {
+                                float av = Math.Abs(shapeCentroids[s][k]);
+                                if (av > maxAbsC) maxAbsC = av;
+                            }
+                            if (maxAbsC > 1e-4f) scaleNorm = 1f / maxAbsC;
+                        }
+
+                        uint w0 = 0u, w1 = 0u;
+                        float normSq = 0f;
                         for (int k = 0; k < 16; k++)
                         {
-                            float av = Math.Abs(shapeCentroids[s][k]);
-                            if (av > maxAbsC) maxAbsC = av;
+                            float v = ClampSigned1(shapeCentroids[s][k] * scaleNorm);
+                            int qSigned = ClampInt((int)Math.Round(v * 7f), -7, 7);
+                            uint qStored = (uint)(qSigned + 7); // 0..14
+                            if (k < 8) w0 |= (qStored << (k * 4));
+                            else w1 |= (qStored << ((k - 8) * 4));
+
+                            float deq = qSigned * (1f / 7f);
+                            qShapes[s * 16 + k] = deq;
+                            normSq += deq * deq;
                         }
-                        if (maxAbsC > 1e-4f) scaleNorm = 1f / maxAbsC;
+                        shapeDictWords[s * 2] = w0;
+                        shapeDictWords[s * 2 + 1] = w1;
+                        qShapeNormSq[s] = normSq;
                     }
 
-                    uint w0 = 0u, w1 = 0u;
-                    float normSq = 0f;
-                    for (int k = 0; k < 16; k++)
+                    // 6b. Given exact quantized 4-bit shapes, compute L2-optimal 3D RGB gain g = (gR, gG, gB) for each block,
+                    //     apply Phase 7 flat-area soft-shrinkage (eliminates micro-residual 4x4 block speckle on smooth surfaces!),
+                    //     and canonicalize g into positive-luma hemisphere (recording sign flip in blockSign)!
+                    var blockGains = new float[totalBlocks * 3];
+                    var gainWeights = new float[totalBlocks];
+                    var blockSoftShrunk = new bool[totalBlocks];
+                    bool anySoftShrunk = false;
+
+                    for (int b = 0; b < totalBlocks; b++)
                     {
-                        float v = ClampSigned1(shapeCentroids[s][k] * scaleNorm);
-                        int qSigned = ClampInt((int)Math.Round(v * 7f), -7, 7);
-                        uint qStored = (uint)(qSigned + 7); // 0..14
-                        if (k < 8) w0 |= (qStored << (k * 4));
-                        else w1 |= (qStored << ((k - 8) * 4));
-
-                        float deq = qSigned * (1f / 7f);
-                        qShapes[s * 16 + k] = deq;
-                        normSq += deq * deq;
-                    }
-                    shapeDictWords[s * 2] = w0;
-                    shapeDictWords[s * 2 + 1] = w1;
-                    qShapeNormSq[s] = normSq;
-                }
-
-                // 6b. Given exact quantized 4-bit shapes, compute L2-optimal 3D RGB gain g = (gR, gG, gB) for each block,
-                //     apply Phase 7 flat-area soft-shrinkage (eliminates micro-residual 4x4 block speckle on smooth surfaces!),
-                //     and canonicalize g into positive-luma hemisphere (recording sign flip in blockSign)!
-                var blockGains = new float[totalBlocks * 3];
-                var gainWeights = new float[totalBlocks];
-                var blockSoftShrunk = new bool[totalBlocks];
-                bool anySoftShrunk = false;
-
-                for (int b = 0; b < totalBlocks; b++)
-                {
-                    int sIdx = blockShapeIdx[b];
-                    byte sym = blockSym[b];
-                    float denom = qShapeNormSq[sIdx];
-                    if (denom < 1e-6f)
-                    {
-                        blockGains[b * 3] = 0f;
-                        blockGains[b * 3 + 1] = 0f;
-                        blockGains[b * 3 + 2] = 0f;
-                        blockSign[b] = 0;
-                        gainWeights[b] = 0.01f;
-                        blockSoftShrunk[b] = true;
-                        anySoftShrunk = true;
-                        continue;
-                    }
-
-                    int rOff = b * 48;
-                    int qsOff = sIdx * 16;
-                    float dotR = 0f, dotG = 0f, dotB = 0f;
-                    for (int k = 0; k < 16; k++)
-                    {
-                        int ck = D4ForwardMap[sym, k];
-                        float sv = qShapes[qsOff + ck];
-                        dotR += blockResidRgb[rOff + k * 3] * sv;
-                        dotG += blockResidRgb[rOff + k * 3 + 1] * sv;
-                        dotB += blockResidRgb[rOff + k * 3 + 2] * sv;
-                    }
-
-                    float invDen = 1f / denom;
-                    float gr = ClampSigned1(dotR * invDen);
-                    float gg = ClampSigned1(dotG * invDen);
-                    float gb = ClampSigned1(dotB * invDen);
-
-                    // Phase 7: Smooth C1 deadzone soft-shrink on flat/low-energy blocks (zero attenuation on strong edges!)
-                    if (residualSoftShrink > 1e-5f)
-                    {
-                        float gMag = (float)Math.Sqrt((gr * gr + gg * gg + gb * gb) * (1f / 3f));
-                        if (gMag <= residualSoftShrink)
+                        int sIdx = blockShapeIdx[b];
+                        byte sym = blockSym[b];
+                        float denom = qShapeNormSq[sIdx];
+                        if (denom < 1e-6f)
                         {
-                            gr = 0f; gg = 0f; gb = 0f;
+                            blockGains[b * 3] = 0f;
+                            blockGains[b * 3 + 1] = 0f;
+                            blockGains[b * 3 + 2] = 0f;
+                            blockSign[b] = 0;
+                            gainWeights[b] = 0.01f;
                             blockSoftShrunk[b] = true;
                             anySoftShrunk = true;
+                            continue;
                         }
-                        else if (gMag < residualSoftShrink * 2.5f)
+
+                        int rOff = b * 48;
+                        int qsOff = sIdx * 16;
+                        float dotR = 0f, dotG = 0f, dotB = 0f;
+                        for (int k = 0; k < 16; k++)
                         {
-                            float t = (gMag - residualSoftShrink) / (residualSoftShrink * 1.5f);
-                            float smooth = t * t * (3f - 2f * t);
-                            gr *= smooth; gg *= smooth; gb *= smooth;
+                            int ck = D4ForwardMap[sym, k];
+                            float sv = qShapes[qsOff + ck];
+                            dotR += blockResidRgb[rOff + k * 3] * sv;
+                            dotG += blockResidRgb[rOff + k * 3 + 1] * sv;
+                            dotB += blockResidRgb[rOff + k * 3 + 2] * sv;
+                        }
+
+                        float invDen = 1f / denom;
+                        float gr = ClampSigned1(dotR * invDen);
+                        float gg = ClampSigned1(dotG * invDen);
+                        float gb = ClampSigned1(dotB * invDen);
+
+                        // Phase 7: Smooth C1 deadzone soft-shrink on flat/low-energy blocks (zero attenuation on strong edges!)
+                        if (residualSoftShrink > 1e-5f)
+                        {
+                            float gMag = (float)Math.Sqrt((gr * gr + gg * gg + gb * gb) * (1f / 3f));
+                            if (gMag <= residualSoftShrink)
+                            {
+                                gr = 0f; gg = 0f; gb = 0f;
+                                blockSoftShrunk[b] = true;
+                                anySoftShrunk = true;
+                            }
+                            else if (gMag < residualSoftShrink * 2.5f)
+                            {
+                                float t = (gMag - residualSoftShrink) / (residualSoftShrink * 1.5f);
+                                float smooth = t * t * (3f - 2f * t);
+                                gr *= smooth; gg *= smooth; gb *= smooth;
+                            }
+                        }
+
+                        // Canonicalize gain sign into positive hemisphere so GainDict has 2x effective resolution via 1-bit sign!
+                        float luma = 0.299f * gr + 0.587f * gg + 0.114f * gb;
+                        bool neg = (luma < -1e-5f) || (Math.Abs(luma) <= 1e-5f && (gr < -1e-5f || (Math.Abs(gr) <= 1e-5f && gg < 0f)));
+                        if (neg)
+                        {
+                            gr = -gr; gg = -gg; gb = -gb;
+                            blockSign[b] = 1;
+                        }
+                        else
+                        {
+                            blockSign[b] = 0;
+                        }
+
+                        blockGains[b * 3] = gr;
+                        blockGains[b * 3 + 1] = gg;
+                        blockGains[b * 3 + 2] = gb;
+                        if (adaptiveHighContrastPrecision)
+                        {
+                            gainWeights[b] = blockSoftShrunk[b] ? 1e-5f : Math.Max(0.05f, denom);
+                        }
+                        else
+                        {
+                            gainWeights[b] = Math.Max(0.05f, denom);
                         }
                     }
 
-                    // Canonicalize gain sign into positive hemisphere so GainDict has 2x effective resolution via 1-bit sign!
-                    float luma = 0.299f * gr + 0.587f * gg + 0.114f * gb;
-                    bool neg = (luma < -1e-5f) || (Math.Abs(luma) <= 1e-5f && (gr < -1e-5f || (Math.Abs(gr) <= 1e-5f && gg < 0f)));
-                    if (neg)
+                    // 6c. Cluster 3D RGB gains via weighted LBG-TSVQ + global refinement
+                    int targetGains = Math.Min(gainCap, totalBlocks);
+                    float[][] gainCentroids = ClusterVectorsWeighted(blockGains, gainWeights, totalBlocks, 3, targetGains, out blockGainIdx, refineIters: 6);
+                    actualGainDict = gainCentroids.Length;
+                    gainBits = Math.Max(1, BitsNeeded(actualGainDict));
+
+                    // Guarantee an exact zero-gain entry when soft-shrinkage is active so flat blocks emit 0.000 residual!
+                    int zeroGainIdx = 0;
+                    if (anySoftShrunk && actualGainDict >= 2)
                     {
-                        gr = -gr; gg = -gg; gb = -gb;
-                        blockSign[b] = 1;
-                    }
-                    else
-                    {
-                        blockSign[b] = 0;
+                        float minNorm = float.MaxValue;
+                        for (int g = 0; g < actualGainDict; g++)
+                        {
+                            float n2 = gainCentroids[g][0] * gainCentroids[g][0] + gainCentroids[g][1] * gainCentroids[g][1] + gainCentroids[g][2] * gainCentroids[g][2];
+                            if (n2 < minNorm) { minNorm = n2; zeroGainIdx = g; }
+                        }
+                        gainCentroids[zeroGainIdx][0] = 0f;
+                        gainCentroids[zeroGainIdx][1] = 0f;
+                        gainCentroids[zeroGainIdx][2] = 0f;
                     }
 
-                    blockGains[b * 3] = gr;
-                    blockGains[b * 3 + 1] = gg;
-                    blockGains[b * 3 + 2] = gb;
-                    if (adaptiveHighContrastPrecision)
-                    {
-                        gainWeights[b] = blockSoftShrunk[b] ? 1e-5f : Math.Max(0.05f, denom);
-                    }
-                    else
-                    {
-                        gainWeights[b] = Math.Max(0.05f, denom);
-                    }
-                }
-
-                // 6c. Cluster 3D RGB gains via weighted LBG-TSVQ + global refinement
-                int targetGains = Math.Min(gainCap, totalBlocks);
-                float[][] gainCentroids = ClusterVectorsWeighted(blockGains, gainWeights, totalBlocks, 3, targetGains, out int[] blockGainIdx, refineIters: 6);
-                actualGainDict = gainCentroids.Length;
-                gainBits = Math.Max(1, BitsNeeded(actualGainDict));
-
-                // Guarantee an exact zero-gain entry when soft-shrinkage is active so flat blocks emit 0.000 residual!
-                int zeroGainIdx = 0;
-                if (anySoftShrunk && actualGainDict >= 2)
-                {
-                    float minNorm = float.MaxValue;
+                    // Quantize GainDict to 10-10-10 signed RGB ([-511..+511]/511)
+                    gainDictWords = new uint[actualGainDict];
+                    var qGains = new float[actualGainDict * 3];
                     for (int g = 0; g < actualGainDict; g++)
                     {
-                        float n2 = gainCentroids[g][0] * gainCentroids[g][0] + gainCentroids[g][1] * gainCentroids[g][1] + gainCentroids[g][2] * gainCentroids[g][2];
-                        if (n2 < minNorm) { minNorm = n2; zeroGainIdx = g; }
+                        uint word = PackGain101010(gainCentroids[g][0], gainCentroids[g][1], gainCentroids[g][2]);
+                        gainDictWords[g] = word;
+                        UnpackGain101010(word, out qGains[g * 3], out qGains[g * 3 + 1], out qGains[g * 3 + 2]);
                     }
-                    gainCentroids[zeroGainIdx][0] = 0f;
-                    gainCentroids[zeroGainIdx][1] = 0f;
-                    gainCentroids[zeroGainIdx][2] = 0f;
-                }
 
-                // Quantize GainDict to 10-10-10 signed RGB ([-511..+511]/511)
-                gainDictWords = new uint[actualGainDict];
-                var qGains = new float[actualGainDict * 3];
-                for (int g = 0; g < actualGainDict; g++)
-                {
-                    uint word = PackGain101010(gainCentroids[g][0], gainCentroids[g][1], gainCentroids[g][2]);
-                    gainDictWords[g] = word;
-                    UnpackGain101010(word, out qGains[g * 3], out qGains[g * 3 + 1], out qGains[g * 3 + 2]);
-                }
-
-                // 6d. Final optimal Gain+Sign assignment against quantized 10-10-10 GainDict (1D sorted expanding-window exact search!)
-                BuildSortedGainIndex(qGains, actualGainDict, out int[] gainOrder, out float[] sortedGainProj, out float[] sortedQGains);
-                for (int b = 0; b < totalBlocks; b++)
-                {
-                    if (blockSoftShrunk[b])
+                    // 6d. Final optimal Gain+Sign assignment against quantized 10-10-10 GainDict (1D sorted expanding-window exact search!)
+                    BuildSortedGainIndex(qGains, actualGainDict, out int[] gainOrder, out float[] sortedGainProj, out float[] sortedQGains);
+                    for (int b = 0; b < totalBlocks; b++)
                     {
-                        blockGainIdx[b] = zeroGainIdx;
-                        blockSign[b] = 0;
-                        continue;
+                        if (blockSoftShrunk[b])
+                        {
+                            blockGainIdx[b] = zeroGainIdx;
+                            blockSign[b] = 0;
+                            continue;
+                        }
+                        float gr = blockGains[b * 3];
+                        float gg = blockGains[b * 3 + 1];
+                        float gb = blockGains[b * 3 + 2];
+                        byte curSign = blockSign[b];
+                        FindNearestSignedGain(
+                            gr, gg, gb, qGains, gainOrder, sortedGainProj, sortedQGains, actualGainDict,
+                            blockGainIdx[b], out int bestG, out byte flipSign);
+                        blockGainIdx[b] = bestG;
+                        blockSign[b] = (byte)(curSign ^ flipSign);
                     }
-                    float gr = blockGains[b * 3];
-                    float gg = blockGains[b * 3 + 1];
-                    float gb = blockGains[b * 3 + 2];
-                    byte curSign = blockSign[b];
-                    FindNearestSignedGain(
-                        gr, gg, gb, qGains, gainOrder, sortedGainProj, sortedQGains, actualGainDict,
-                        blockGainIdx[b], out int bestG, out byte flipSign);
-                    blockGainIdx[b] = bestG;
-                    blockSign[b] = (byte)(curSign ^ flipSign);
-                }
 
-                // 6d-2. Phase 7/12/17 Algebraic Boundary-Aware Residual Assignment (exact 16D dot-product reformulation -> 12x-50x faster, 0.00 dB loss!)
-                if (boundaryContinuityWeight > 1e-5f && actualShapeDict > 1)
-                {
-                    RefineResidualBoundaryContinuity(
-                        img2048, baseUp2048,
-                        img1024, baseUp1024, img512, baseUp512, enableL3,
-                        tileLevel, blockResidRgb, blockSoftShrunk,
-                        qShapes, qShapeNormSq, actualShapeDict,
-                        qGains, actualGainDict, gainOrder, sortedGainProj, sortedQGains,
-                        blockShapeIdx, blockSym, blockSign, blockGainIdx,
-                        boundaryContinuityWeight,
-                        adaptiveHighContrastPrecision);
+                    // 6d-2. Phase 7/12/17 Algebraic Boundary-Aware Residual Assignment (exact 16D dot-product reformulation -> 12x-50x faster, 0.00 dB loss!)
+                    if (boundaryContinuityWeight > 1e-5f && actualShapeDict > 1)
+                    {
+                        RefineResidualBoundaryContinuity(
+                            img2048, baseUp2048,
+                            img1024, baseUp1024, img512, baseUp512, enableL3,
+                            tileLevel, blockResidRgb, blockSoftShrunk,
+                            qShapes, qShapeNormSq, actualShapeDict,
+                            qGains, actualGainDict, gainOrder, sortedGainProj, sortedQGains,
+                            blockShapeIdx, blockSym, blockSign, blockGainIdx,
+                            boundaryContinuityWeight,
+                            adaptiveHighContrastPrecision);
+                    }
                 }
 
                 // 6e. Pack bit stream (use 64-bit bitPos arithmetic so extended 128KB/256KB budgets can never overflow)
@@ -2017,6 +2086,66 @@ namespace KitWorks.TexZero.Core
             outSym = bestSym;
             for (int k = 0; k < 16; k++)
                 dstCanon[D4ForwardMap[bestSym, k]] = srcShape[k] * sign;
+        }
+
+        /// <summary>
+        /// Deterministic weighted LBG-TSVQ initializer returning flat centroids [actualK * dim].
+        /// Used by both CPU and GPU accelerator paths to seed well-spread initial codebooks.
+        /// </summary>
+        public static float[] BuildInitialWeightedCodebookFlat(
+            float[] data,
+            float[] weights,
+            int count,
+            int dim,
+            int targetK,
+            out int actualK)
+        {
+            if (count <= 0 || targetK <= 0)
+            {
+                actualK = 1;
+                return new float[dim];
+            }
+            int capK = Math.Min(targetK, count);
+            var perm = new int[count];
+            for (int i = 0; i < count; i++) perm[i] = i;
+
+            var flatCentroids = new float[capK * dim];
+            var slices = new VecClusterSlice[capK];
+            int kCount = 1;
+            slices[0] = CreateWeightedSlice(perm, 0, count, 0, data, weights, dim, flatCentroids);
+
+            var tmpA = new float[dim];
+            var tmpB = new float[dim];
+
+            while (kCount < capK)
+            {
+                int bestIdx = -1;
+                double bestSse = 1e-7;
+                for (int c = 0; c < kCount; c++)
+                {
+                    if (slices[c].Count >= 2 && slices[c].TotalSse > bestSse)
+                    {
+                        bestSse = slices[c].TotalSse;
+                        bestIdx = c;
+                    }
+                }
+                if (bestIdx < 0) break;
+
+                if (!SplitWeightedSlice(perm, slices[bestIdx], kCount, data, weights, dim, flatCentroids, tmpA, tmpB, out VecClusterSlice left, out VecClusterSlice right))
+                {
+                    slices[bestIdx].TotalSse = 0.0;
+                    continue;
+                }
+                slices[bestIdx] = left;
+                slices[kCount] = right;
+                kCount++;
+            }
+
+            actualK = kCount;
+            var orderedFlat = new float[kCount * dim];
+            for (int c = 0; c < kCount; c++)
+                Array.Copy(flatCentroids, slices[c].CentroidIdx * dim, orderedFlat, c * dim, dim);
+            return orderedFlat;
         }
 
         private static float[][] ClusterVectorsWeighted(

@@ -236,7 +236,8 @@ namespace KitWorks.TexZero.Core
             bool useD4Symmetry = true,
             float boundaryContinuityWeight = 0.45f,
             bool allowExtendedBudget = false,
-            int maxNativeResolution = NativeResolution)
+            int maxNativeResolution = NativeResolution,
+            ITexZeroGpuAccelerator gpuAccelerator = null)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
             var sw = Stopwatch.StartNew();
@@ -690,190 +691,346 @@ namespace KitWorks.TexZero.Core
             }
             else
             {
-                var blockRgb = new float[totalBlocks * 48];
-                float[] blockAlpha = hasPunchthrough ? new float[totalBlocks * 16] : null;
+                bool tryGpu = gpuAccelerator != null && gpuAccelerator.IsAvailable;
+                bool gpuSucceeded = false;
+                dictWords = null;
+                var blockToDict = new int[totalBlocks];
                 byte[] blockSym = useD4Symmetry ? new byte[totalBlocks] : null;
-                int writeBlk = 0;
 
-                Span<float> rawRgb = stackalloc float[48];
-                Span<float> rawAlpha = stackalloc float[16];
-                Span<float> rawLuma = stackalloc float[16];
-
-                for (int ty = 0; ty < TileGrid; ty++)
+                if (tryGpu)
                 {
-                    for (int tx = 0; tx < TileGrid; tx++)
+                    // Phase 18 GPU path: extract raw un-canonicalized perceptually-weighted 4x4 blocks
+                    // so GPU ComputeShader evaluates ALL D x 8 exact D4 symmetries (no canonical D4 approximation!).
+                    var rawWeightedRgb = new float[totalBlocks * 48];
+                    float[] rawAlphaAll = hasPunchthrough ? new float[totalBlocks * 16] : null;
+                    int writeBlk = 0;
+                    float swR = SqrtWeightR, swG = SqrtWeightG, swB = SqrtWeightB;
+
+                    for (int ty = 0; ty < TileGrid; ty++)
                     {
-                        int tIdx = ty * TileGrid + tx;
-                        byte lvl = tileLevel[tIdx];
-                        if (lvl == 0) continue;
-
-                        RgbaImage src = (lvl == 3) ? img2048 : ((lvl == 2) ? img1024 : img512);
-                        int srcRes = (lvl == 3) ? MaxNativeResolution : ((lvl == 2) ? NativeResolution : 512);
-                        int blocksPerSide = 2 << lvl; // L1=4, L2=8, L3=16
-                        int tileOriginX = tx * (blocksPerSide * 4);
-                        int tileOriginY = ty * (blocksPerSide * 4);
-
-                        for (int by = 0; by < blocksPerSide; by++)
+                        for (int tx = 0; tx < TileGrid; tx++)
                         {
-                            for (int bx = 0; bx < blocksPerSide; bx++)
-                            {
-                                int k = 0;
-                                for (int ly = 0; ly < 4; ly++)
-                                {
-                                    int py = tileOriginY + by * 4 + ly;
-                                    int rowOff = (py * srcRes + tileOriginX + bx * 4) * 4;
-                                    for (int lx = 0; lx < 4; lx++)
-                                    {
-                                        int o = rowOff + lx * 4;
-                                        float r = src.Pixels[o];
-                                        float g = src.Pixels[o + 1];
-                                        float b = src.Pixels[o + 2];
-                                        rawRgb[k * 3] = r;
-                                        rawRgb[k * 3 + 1] = g;
-                                        rawRgb[k * 3 + 2] = b;
-                                        rawLuma[k] = 0.299f * r + 0.587f * g + 0.114f * b;
-                                        if (hasPunchthrough) rawAlpha[k] = src.Pixels[o + 3];
-                                        k++;
-                                    }
-                                }
+                            int tIdx = ty * TileGrid + tx;
+                            byte lvl = tileLevel[tIdx];
+                            if (lvl == 0) continue;
 
-                                int dst = writeBlk * 48;
-                                int aDst = writeBlk * 16;
-                                float swR = SqrtWeightR, swG = SqrtWeightG, swB = SqrtWeightB;
-                                if (useD4Symmetry)
+                            RgbaImage src = (lvl == 3) ? img2048 : ((lvl == 2) ? img1024 : img512);
+                            int srcRes = (lvl == 3) ? MaxNativeResolution : ((lvl == 2) ? NativeResolution : 512);
+                            int blocksPerSide = 2 << lvl;
+                            int tileOriginX = tx * (blocksPerSide * 4);
+                            int tileOriginY = ty * (blocksPerSide * 4);
+                            float[] srcPix = src.Pixels;
+
+                            for (int by = 0; by < blocksPerSide; by++)
+                            {
+                                for (int bx = 0; bx < blocksPerSide; bx++)
                                 {
-                                    byte sym = ChooseCanonicalD4Symmetry(rawLuma);
-                                    blockSym[writeBlk] = sym;
-                                    for (int pk = 0; pk < 16; pk++)
+                                    int dst = writeBlk * 48;
+                                    int aDst = writeBlk * 16;
+                                    int k = 0;
+                                    for (int ly = 0; ly < 4; ly++)
                                     {
-                                        int ck = YCoCgResidualEncoder.D4ForwardMap[sym, pk];
-                                        blockRgb[dst + ck * 3] = rawRgb[pk * 3] * swR;
-                                        blockRgb[dst + ck * 3 + 1] = rawRgb[pk * 3 + 1] * swG;
-                                        blockRgb[dst + ck * 3 + 2] = rawRgb[pk * 3 + 2] * swB;
-                                        if (hasPunchthrough) blockAlpha[aDst + ck] = rawAlpha[pk];
+                                        int py = tileOriginY + by * 4 + ly;
+                                        int rowOff = (py * srcRes + tileOriginX + bx * 4) * 4;
+                                        for (int lx = 0; lx < 4; lx++)
+                                        {
+                                            int o = rowOff + lx * 4;
+                                            int d3 = dst + k * 3;
+                                            rawWeightedRgb[d3] = srcPix[o] * swR;
+                                            rawWeightedRgb[d3 + 1] = srcPix[o + 1] * swG;
+                                            rawWeightedRgb[d3 + 2] = srcPix[o + 2] * swB;
+                                            if (hasPunchthrough) rawAlphaAll[aDst + k] = srcPix[o + 3];
+                                            k++;
+                                        }
                                     }
+                                    writeBlk++;
                                 }
-                                else
-                                {
-                                    for (int pk = 0; pk < 16; pk++)
-                                    {
-                                        int p3 = pk * 3;
-                                        blockRgb[dst + p3] = rawRgb[p3] * swR;
-                                        blockRgb[dst + p3 + 1] = rawRgb[p3 + 1] * swG;
-                                        blockRgb[dst + p3 + 2] = rawRgb[p3 + 2] * swB;
-                                    }
-                                    if (hasPunchthrough)
-                                        for (int pk = 0; pk < 16; pk++) blockAlpha[aDst + pk] = rawAlpha[pk];
-                                }
-                                writeBlk++;
                             }
                         }
                     }
-                }
 
-                // Phase 17: Zero-alloc flat-slice LBG-TSVQ clustering into <= dictCap BC1 blocks (100% single-threaded deterministic!)
-                int targetDict = Math.Min(dictCap, totalBlocks);
-                var perm = new int[totalBlocks];
-                for (int i = 0; i < totalBlocks; i++) perm[i] = i;
-
-                var flatCentroids = new float[targetDict * 48];
-                var slices = new ClusterSlice[targetDict];
-                int clusterCount = 1;
-                slices[0] = CreateClusterSlice(perm, 0, totalBlocks, 0, blockRgb, flatCentroids);
-
-                var tmpCA = new float[48];
-                var tmpCB = new float[48];
-                while (clusterCount < targetDict)
-                {
-                    int bestIdx = -1;
-                    double bestSse = 1e-6;
-                    for (int c = 0; c < clusterCount; c++)
+                    // Fast deterministic strided TSVQ seeding (<= 16,384 canonical blocks) to initialize D well-spread centroids
+                    int targetDict = Math.Min(dictCap, totalBlocks);
+                    int maxSeedBlocks = Math.Max(targetDict * 16, 16384);
+                    int seedStep = totalBlocks > maxSeedBlocks ? Math.Max(1, totalBlocks / maxSeedBlocks) : 1;
+                    int seedCount = (totalBlocks + seedStep - 1) / seedStep;
+                    var seedRgb = new float[seedCount * 48];
+                    Span<float> tmpLuma = stackalloc float[16];
+                    float iswR = InvSqrtWeightR, iswG = InvSqrtWeightG, iswB = InvSqrtWeightB;
+                    for (int si = 0; si < seedCount; si++)
                     {
-                        if (slices[c].Count >= 2 && slices[c].TotalSse > bestSse)
+                        int srcOff = (si * seedStep) * 48;
+                        int dstOff = si * 48;
+                        if (useD4Symmetry)
                         {
-                            bestSse = slices[c].TotalSse;
-                            bestIdx = c;
+                            for (int pk = 0; pk < 16; pk++)
+                            {
+                                int p3 = srcOff + pk * 3;
+                                tmpLuma[pk] = 0.299f * (rawWeightedRgb[p3] * iswR)
+                                            + 0.587f * (rawWeightedRgb[p3 + 1] * iswG)
+                                            + 0.114f * (rawWeightedRgb[p3 + 2] * iswB);
+                            }
+                            byte sym = ChooseCanonicalD4Symmetry(tmpLuma);
+                            for (int pk = 0; pk < 16; pk++)
+                            {
+                                int ck3 = YCoCgResidualEncoder.D4ForwardMap[sym, pk] * 3;
+                                int p3 = pk * 3;
+                                seedRgb[dstOff + ck3] = rawWeightedRgb[srcOff + p3];
+                                seedRgb[dstOff + ck3 + 1] = rawWeightedRgb[srcOff + p3 + 1];
+                                seedRgb[dstOff + ck3 + 2] = rawWeightedRgb[srcOff + p3 + 2];
+                            }
+                        }
+                        else
+                        {
+                            Array.Copy(rawWeightedRgb, srcOff, seedRgb, dstOff, 48);
                         }
                     }
-                    if (bestIdx < 0) break;
 
-                    if (!SplitClusterSlice(perm, slices[bestIdx], clusterCount, blockRgb, flatCentroids, tmpCA, tmpCB, out ClusterSlice left, out ClusterSlice right))
+                    var seedPerm = new int[seedCount];
+                    for (int i = 0; i < seedCount; i++) seedPerm[i] = i;
+                    var flatCentroids = new float[targetDict * 48];
+                    var slices = new ClusterSlice[targetDict];
+                    int clusterCount = 1;
+                    slices[0] = CreateClusterSlice(seedPerm, 0, seedCount, 0, seedRgb, flatCentroids);
+                    var tmpCA = new float[48];
+                    var tmpCB = new float[48];
+                    while (clusterCount < targetDict)
                     {
-                        slices[bestIdx].TotalSse = 0.0;
-                        continue;
-                    }
-                    slices[bestIdx] = left;
-                    slices[clusterCount] = right;
-                    clusterCount++;
-                }
-
-                actualDictSize = clusterCount;
-                dictIndexBits = Math.Max(1, BitsNeeded(actualDictSize));
-                bitsPerIndex = dictIndexBits + symBits;
-
-                var orderedCentroids = new float[actualDictSize * 48];
-                var blockToDict = new int[totalBlocks];
-                for (int c = 0; c < actualDictSize; c++)
-                {
-                    Array.Copy(flatCentroids, slices[c].CentroidIdx * 48, orderedCentroids, c * 48, 48);
-                    int start = slices[c].Start;
-                    int end = start + slices[c].Count;
-                    for (int m = start; m < end; m++)
-                        blockToDict[perm[m]] = c;
-                }
-
-                // Phase 17: Exact 3-Stage Lower-Bound Global Perceptual LBG Refinement (1D luma sort + 3D mean + 4-quadrant bound, 0.00 dB loss!)
-                RefineGlobalLbgFast(blockRgb, totalBlocks, orderedCentroids, actualDictSize, blockToDict, maxIters: 4);
-
-                dictWords = new uint[actualDictSize * 2];
-                var tmpR = new float[16];
-                var tmpG = new float[16];
-                var tmpB = new float[16];
-                var tmpA = new float[16];
-                double[] alphaSums = hasPunchthrough ? new double[actualDictSize * 16] : null;
-                int[] alphaCounts = hasPunchthrough ? new int[actualDictSize] : null;
-                if (hasPunchthrough)
-                {
-                    for (int b = 0; b < totalBlocks; b++)
-                    {
-                        int c = blockToDict[b];
-                        alphaCounts[c]++;
-                        int aSrc = b * 16;
-                        int aDst = c * 16;
-                        for (int k = 0; k < 16; k++) alphaSums[aDst + k] += blockAlpha[aSrc + k];
-                    }
-                }
-
-                float iswR = InvSqrtWeightR, iswG = InvSqrtWeightG, iswB = InvSqrtWeightB;
-                for (int c = 0; c < actualDictSize; c++)
-                {
-                    int cOff = c * 48;
-                    for (int k = 0; k < 16; k++)
-                    {
-                        tmpR[k] = orderedCentroids[cOff + k * 3] * iswR;
-                        tmpG[k] = orderedCentroids[cOff + k * 3 + 1] * iswG;
-                        tmpB[k] = orderedCentroids[cOff + k * 3 + 2] * iswB;
-                        if (hasPunchthrough && alphaCounts[c] > 0)
-                            tmpA[k] = (float)(alphaSums[c * 16 + k] / alphaCounts[c]);
-                        else
-                            tmpA[k] = 1f;
+                        int bestIdx = -1;
+                        double bestSse = 1e-6;
+                        for (int c = 0; c < clusterCount; c++)
+                        {
+                            if (slices[c].Count >= 2 && slices[c].TotalSse > bestSse)
+                            {
+                                bestSse = slices[c].TotalSse;
+                                bestIdx = c;
+                            }
+                        }
+                        if (bestIdx < 0) break;
+                        if (!SplitClusterSlice(seedPerm, slices[bestIdx], clusterCount, seedRgb, flatCentroids, tmpCA, tmpCB, out ClusterSlice left, out ClusterSlice right))
+                        {
+                            slices[bestIdx].TotalSse = 0.0;
+                            continue;
+                        }
+                        slices[bestIdx] = left;
+                        slices[clusterCount] = right;
+                        clusterCount++;
                     }
 
-                    BlockBC1Encoder.EncodeBlock(tmpR, tmpG, tmpB, tmpA, hasPunchthrough, out uint w0, out uint w1);
-                    dictWords[c * 2] = w0;
-                    dictWords[c * 2 + 1] = w1;
+                    actualDictSize = clusterCount;
+                    dictIndexBits = Math.Max(1, BitsNeeded(actualDictSize));
+                    bitsPerIndex = dictIndexBits + symBits;
+
+                    var orderedCentroids = new float[actualDictSize * 48];
+                    for (int c = 0; c < actualDictSize; c++)
+                        Array.Copy(flatCentroids, slices[c].CentroidIdx * 48, orderedCentroids, c * 48, 48);
+
+                    dictWords = new uint[actualDictSize * 2];
+                    GpuBlockBoundaryMeta[] boundaryMeta = (boundaryContinuityWeight > 1e-5f && actualDictSize > 1)
+                        ? TexZeroGpuBoundaryHelper.BuildBlockBoundaryMeta(tileLevel, totalBlocks)
+                        : null;
+
+                    gpuSucceeded = gpuAccelerator.TryRefineAndAssignAdaptiveVqBc1(
+                        rawWeightedRgb,
+                        rawAlphaAll,
+                        totalBlocks,
+                        orderedCentroids,
+                        actualDictSize,
+                        useD4Symmetry,
+                        hasPunchthrough,
+                        lbgIterations: 4,
+                        boundaryContinuityWeight,
+                        boundaryMeta,
+                        dictWords,
+                        blockToDict,
+                        blockSym);
                 }
 
-                // Phase 7: Boundary-Aware VQ Assignment against exact BC1-decoded dictionary entries
-                // Suppresses 4x4 block-boundary step discontinuities while preserving true source edges!
-                if (boundaryContinuityWeight > 1e-5f && actualDictSize > 1)
+                if (!gpuSucceeded)
                 {
-                    RefineBoundaryAwareAssignment(
-                        img2048, img1024, img512, enableL3, tileLevel,
-                        dictWords, actualDictSize,
-                        blockToDict, blockSym,
-                        useD4Symmetry, hasPunchthrough,
-                        boundaryContinuityWeight);
+                    var blockRgb = new float[totalBlocks * 48];
+                    float[] blockAlpha = hasPunchthrough ? new float[totalBlocks * 16] : null;
+                    int writeBlk = 0;
+
+                    Span<float> rawRgb = stackalloc float[48];
+                    Span<float> rawAlpha = stackalloc float[16];
+                    Span<float> rawLuma = stackalloc float[16];
+
+                    for (int ty = 0; ty < TileGrid; ty++)
+                    {
+                        for (int tx = 0; tx < TileGrid; tx++)
+                        {
+                            int tIdx = ty * TileGrid + tx;
+                            byte lvl = tileLevel[tIdx];
+                            if (lvl == 0) continue;
+
+                            RgbaImage src = (lvl == 3) ? img2048 : ((lvl == 2) ? img1024 : img512);
+                            int srcRes = (lvl == 3) ? MaxNativeResolution : ((lvl == 2) ? NativeResolution : 512);
+                            int blocksPerSide = 2 << lvl; // L1=4, L2=8, L3=16
+                            int tileOriginX = tx * (blocksPerSide * 4);
+                            int tileOriginY = ty * (blocksPerSide * 4);
+
+                            for (int by = 0; by < blocksPerSide; by++)
+                            {
+                                for (int bx = 0; bx < blocksPerSide; bx++)
+                                {
+                                    int k = 0;
+                                    for (int ly = 0; ly < 4; ly++)
+                                    {
+                                        int py = tileOriginY + by * 4 + ly;
+                                        int rowOff = (py * srcRes + tileOriginX + bx * 4) * 4;
+                                        for (int lx = 0; lx < 4; lx++)
+                                        {
+                                            int o = rowOff + lx * 4;
+                                            float r = src.Pixels[o];
+                                            float g = src.Pixels[o + 1];
+                                            float b = src.Pixels[o + 2];
+                                            rawRgb[k * 3] = r;
+                                            rawRgb[k * 3 + 1] = g;
+                                            rawRgb[k * 3 + 2] = b;
+                                            rawLuma[k] = 0.299f * r + 0.587f * g + 0.114f * b;
+                                            if (hasPunchthrough) rawAlpha[k] = src.Pixels[o + 3];
+                                            k++;
+                                        }
+                                    }
+
+                                    int dst = writeBlk * 48;
+                                    int aDst = writeBlk * 16;
+                                    float swR = SqrtWeightR, swG = SqrtWeightG, swB = SqrtWeightB;
+                                    if (useD4Symmetry)
+                                    {
+                                        byte sym = ChooseCanonicalD4Symmetry(rawLuma);
+                                        blockSym[writeBlk] = sym;
+                                        for (int pk = 0; pk < 16; pk++)
+                                        {
+                                            int ck = YCoCgResidualEncoder.D4ForwardMap[sym, pk];
+                                            blockRgb[dst + ck * 3] = rawRgb[pk * 3] * swR;
+                                            blockRgb[dst + ck * 3 + 1] = rawRgb[pk * 3 + 1] * swG;
+                                            blockRgb[dst + ck * 3 + 2] = rawRgb[pk * 3 + 2] * swB;
+                                            if (hasPunchthrough) blockAlpha[aDst + ck] = rawAlpha[pk];
+                                        }
+                                    }
+                                    else
+                                    {
+                                        for (int pk = 0; pk < 16; pk++)
+                                        {
+                                            int p3 = pk * 3;
+                                            blockRgb[dst + p3] = rawRgb[p3] * swR;
+                                            blockRgb[dst + p3 + 1] = rawRgb[p3 + 1] * swG;
+                                            blockRgb[dst + p3 + 2] = rawRgb[p3 + 2] * swB;
+                                        }
+                                        if (hasPunchthrough)
+                                            for (int pk = 0; pk < 16; pk++) blockAlpha[aDst + pk] = rawAlpha[pk];
+                                    }
+                                    writeBlk++;
+                                }
+                            }
+                        }
+                    }
+
+                    // Phase 17: Zero-alloc flat-slice LBG-TSVQ clustering into <= dictCap BC1 blocks (100% single-threaded deterministic!)
+                    int targetDict = Math.Min(dictCap, totalBlocks);
+                    var perm = new int[totalBlocks];
+                    for (int i = 0; i < totalBlocks; i++) perm[i] = i;
+
+                    var flatCentroids = new float[targetDict * 48];
+                    var slices = new ClusterSlice[targetDict];
+                    int clusterCount = 1;
+                    slices[0] = CreateClusterSlice(perm, 0, totalBlocks, 0, blockRgb, flatCentroids);
+
+                    var tmpCA = new float[48];
+                    var tmpCB = new float[48];
+                    while (clusterCount < targetDict)
+                    {
+                        int bestIdx = -1;
+                        double bestSse = 1e-6;
+                        for (int c = 0; c < clusterCount; c++)
+                        {
+                            if (slices[c].Count >= 2 && slices[c].TotalSse > bestSse)
+                            {
+                                bestSse = slices[c].TotalSse;
+                                bestIdx = c;
+                            }
+                        }
+                        if (bestIdx < 0) break;
+
+                        if (!SplitClusterSlice(perm, slices[bestIdx], clusterCount, blockRgb, flatCentroids, tmpCA, tmpCB, out ClusterSlice left, out ClusterSlice right))
+                        {
+                            slices[bestIdx].TotalSse = 0.0;
+                            continue;
+                        }
+                        slices[bestIdx] = left;
+                        slices[clusterCount] = right;
+                        clusterCount++;
+                    }
+
+                    actualDictSize = clusterCount;
+                    dictIndexBits = Math.Max(1, BitsNeeded(actualDictSize));
+                    bitsPerIndex = dictIndexBits + symBits;
+
+                    var orderedCentroids = new float[actualDictSize * 48];
+                    for (int c = 0; c < actualDictSize; c++)
+                    {
+                        Array.Copy(flatCentroids, slices[c].CentroidIdx * 48, orderedCentroids, c * 48, 48);
+                        int start = slices[c].Start;
+                        int end = start + slices[c].Count;
+                        for (int m = start; m < end; m++)
+                            blockToDict[perm[m]] = c;
+                    }
+
+                    // Phase 17: Exact 3-Stage Lower-Bound Global Perceptual LBG Refinement (1D luma sort + 3D mean + 4-quadrant bound, 0.00 dB loss!)
+                    RefineGlobalLbgFast(blockRgb, totalBlocks, orderedCentroids, actualDictSize, blockToDict, maxIters: 4);
+
+                    dictWords = new uint[actualDictSize * 2];
+                    var tmpR = new float[16];
+                    var tmpG = new float[16];
+                    var tmpB = new float[16];
+                    var tmpA = new float[16];
+                    double[] alphaSums = hasPunchthrough ? new double[actualDictSize * 16] : null;
+                    int[] alphaCounts = hasPunchthrough ? new int[actualDictSize] : null;
+                    if (hasPunchthrough)
+                    {
+                        for (int b = 0; b < totalBlocks; b++)
+                        {
+                            int c = blockToDict[b];
+                            alphaCounts[c]++;
+                            int aSrc = b * 16;
+                            int aDst = c * 16;
+                            for (int k = 0; k < 16; k++) alphaSums[aDst + k] += blockAlpha[aSrc + k];
+                        }
+                    }
+
+                    float iswR = InvSqrtWeightR, iswG = InvSqrtWeightG, iswB = InvSqrtWeightB;
+                    for (int c = 0; c < actualDictSize; c++)
+                    {
+                        int cOff = c * 48;
+                        for (int k = 0; k < 16; k++)
+                        {
+                            tmpR[k] = orderedCentroids[cOff + k * 3] * iswR;
+                            tmpG[k] = orderedCentroids[cOff + k * 3 + 1] * iswG;
+                            tmpB[k] = orderedCentroids[cOff + k * 3 + 2] * iswB;
+                            if (hasPunchthrough && alphaCounts[c] > 0)
+                                tmpA[k] = (float)(alphaSums[c * 16 + k] / alphaCounts[c]);
+                            else
+                                tmpA[k] = 1f;
+                        }
+
+                        BlockBC1Encoder.EncodeBlock(tmpR, tmpG, tmpB, tmpA, hasPunchthrough, out uint w0, out uint w1);
+                        dictWords[c * 2] = w0;
+                        dictWords[c * 2 + 1] = w1;
+                    }
+
+                    // Phase 7: Boundary-Aware VQ Assignment against exact BC1-decoded dictionary entries
+                    // Suppresses 4x4 block-boundary step discontinuities while preserving true source edges!
+                    if (boundaryContinuityWeight > 1e-5f && actualDictSize > 1)
+                    {
+                        RefineBoundaryAwareAssignment(
+                            img2048, img1024, img512, enableL3, tileLevel,
+                            dictWords, actualDictSize,
+                            blockToDict, blockSym,
+                            useD4Symmetry, hasPunchthrough,
+                            boundaryContinuityWeight);
+                    }
                 }
 
                 long totalBits = (long)totalBlocks * bitsPerIndex;

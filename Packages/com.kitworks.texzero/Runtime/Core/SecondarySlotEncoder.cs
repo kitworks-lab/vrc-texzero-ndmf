@@ -258,7 +258,8 @@ namespace KitWorks.TexZero.Core
         public static PackedNormalBc5Result EncodeNormalBc5(
             RgbaImage normalRgba,
             int targetResolution = 160,
-            int maxUint4Budget = 512)
+            int maxUint4Budget = 512,
+            ITexZeroGpuAccelerator gpuAccelerator = null)
         {
             if (normalRgba == null) throw new ArgumentNullException(nameof(normalRgba));
             int budgetU4 = Math.Max(64, maxUint4Budget);
@@ -319,27 +320,57 @@ namespace KitWorks.TexZero.Core
             if (!useVq || blockCount <= dictCap)
             {
                 var words = new uint[blockCount * 3];
-                Span<float> bxArr = stackalloc float[16];
-                Span<float> byArr = stackalloc float[16];
-
-                for (int by = 0; by < blocksY; by++)
+                bool gpuDone = false;
+                if (gpuAccelerator != null && gpuAccelerator.IsAvailable)
                 {
-                    for (int bx = 0; bx < blocksX; bx++)
+                    var vecs = new float[blockCount * 32];
+                    for (int by = 0; by < blocksY; by++)
                     {
-                        int k = 0;
-                        for (int ly = 0; ly < 4; ly++)
+                        for (int bx = 0; bx < blocksX; bx++)
                         {
-                            int rowOff = ((by * 4 + ly) * res + bx * 4) * 4;
-                            for (int lx = 0; lx < 4; lx++)
+                            int dst = (by * blocksX + bx) * 32;
+                            int k = 0;
+                            for (int ly = 0; ly < 4; ly++)
                             {
-                                int o = rowOff + lx * 4;
-                                bxArr[k] = Clamp01(small.Pixels[o]);
-                                byArr[k] = Clamp01(small.Pixels[o + 1]);
-                                k++;
+                                int rowOff = ((by * 4 + ly) * res + bx * 4) * 4;
+                                for (int lx = 0; lx < 4; lx++)
+                                {
+                                    int o = rowOff + lx * 4;
+                                    vecs[dst + k * 2] = Clamp01(small.Pixels[o]);
+                                    vecs[dst + k * 2 + 1] = Clamp01(small.Pixels[o + 1]);
+                                    k++;
+                                }
                             }
                         }
-                        int bOff = (by * blocksX + bx) * 3;
-                        EncodeBc5Block96(bxArr, byArr, out words[bOff], out words[bOff + 1], out words[bOff + 2]);
+                    }
+                    gpuDone = gpuAccelerator.TryRefineAndEncodeNormalBc5(
+                        vecs, blockCount, isVq: false, centroids: null, dictSize: 0, refineIters: 0, words, outAssignments: null);
+                }
+
+                if (!gpuDone)
+                {
+                    Span<float> bxArr = stackalloc float[16];
+                    Span<float> byArr = stackalloc float[16];
+
+                    for (int by = 0; by < blocksY; by++)
+                    {
+                        for (int bx = 0; bx < blocksX; bx++)
+                        {
+                            int k = 0;
+                            for (int ly = 0; ly < 4; ly++)
+                            {
+                                int rowOff = ((by * 4 + ly) * res + bx * 4) * 4;
+                                for (int lx = 0; lx < 4; lx++)
+                                {
+                                    int o = rowOff + lx * 4;
+                                    bxArr[k] = Clamp01(small.Pixels[o]);
+                                    byArr[k] = Clamp01(small.Pixels[o + 1]);
+                                    k++;
+                                }
+                            }
+                            int bOff = (by * blocksX + bx) * 3;
+                            EncodeBc5Block96(bxArr, byArr, out words[bOff], out words[bOff + 1], out words[bOff + 2]);
+                        }
                     }
                 }
 
@@ -384,22 +415,45 @@ namespace KitWorks.TexZero.Core
                     }
                 }
 
-                float[][] centroids = ClusterNormalBlocks(vecs, blockCount, dictCap, out int[] assignments, refineIters: 4);
-                int actualDict = centroids.Length;
-                int bpi = Math.Max(1, BitsNeeded(actualDict));
+                int actualDict;
+                uint[] dictWords;
+                int[] assignments;
 
-                var dictWords = new uint[actualDict * 3];
-                Span<float> bxArr = stackalloc float[16];
-                Span<float> byArr = stackalloc float[16];
-                for (int c = 0; c < actualDict; c++)
+                bool gpuDone = false;
+                if (gpuAccelerator != null && gpuAccelerator.IsAvailable)
                 {
-                    for (int k = 0; k < 16; k++)
-                    {
-                        bxArr[k] = centroids[c][k * 2];
-                        byArr[k] = centroids[c][k * 2 + 1];
-                    }
-                    EncodeBc5Block96(bxArr, byArr, out dictWords[c * 3], out dictWords[c * 3 + 1], out dictWords[c * 3 + 2]);
+                    float[] initCentroids = BuildInitialNormalCodebookFlat(vecs, blockCount, dictCap, out actualDict);
+                    dictWords = new uint[actualDict * 3];
+                    assignments = new int[blockCount];
+                    gpuDone = gpuAccelerator.TryRefineAndEncodeNormalBc5(
+                        vecs, blockCount, isVq: true, initCentroids, actualDict, refineIters: 4, dictWords, assignments);
                 }
+                else
+                {
+                    actualDict = 0;
+                    dictWords = null;
+                    assignments = null;
+                }
+
+                if (!gpuDone)
+                {
+                    float[][] centroids = ClusterNormalBlocks(vecs, blockCount, dictCap, out assignments, refineIters: 4);
+                    actualDict = centroids.Length;
+                    dictWords = new uint[actualDict * 3];
+                    Span<float> bxArr = stackalloc float[16];
+                    Span<float> byArr = stackalloc float[16];
+                    for (int c = 0; c < actualDict; c++)
+                    {
+                        for (int k = 0; k < 16; k++)
+                        {
+                            bxArr[k] = centroids[c][k * 2];
+                            byArr[k] = centroids[c][k * 2 + 1];
+                        }
+                        EncodeBc5Block96(bxArr, byArr, out dictWords[c * 3], out dictWords[c * 3 + 1], out dictWords[c * 3 + 2]);
+                    }
+                }
+
+                int bpi = Math.Max(1, BitsNeeded(actualDict));
 
                 int totalBits = blockCount * bpi;
                 var packedIdx = new uint[(totalBits + 31) / 32 + 1];
@@ -539,6 +593,51 @@ namespace KitWorks.TexZero.Core
             public int Count;
             public int CentroidIdx;
             public double TotalSse;
+        }
+
+        private static float[] BuildInitialNormalCodebookFlat(float[] vecs, int count, int targetK, out int actualK)
+        {
+            int capK = Math.Min(targetK, count);
+            var perm = new int[count];
+            for (int i = 0; i < count; i++) perm[i] = i;
+
+            var flatCentroids = new float[capK * 32];
+            var slices = new NormalClusterSlice[capK];
+            int kCount = 1;
+            slices[0] = CreateNormalSlice(perm, 0, count, 0, vecs, flatCentroids);
+
+            var tmpA = new float[32];
+            var tmpB = new float[32];
+
+            while (kCount < capK)
+            {
+                int best = -1;
+                double bestSse = 1e-7;
+                for (int c = 0; c < kCount; c++)
+                {
+                    if (slices[c].Count >= 2 && slices[c].TotalSse > bestSse)
+                    {
+                        bestSse = slices[c].TotalSse;
+                        best = c;
+                    }
+                }
+                if (best < 0) break;
+
+                if (!SplitNormalSlice(perm, slices[best], kCount, vecs, flatCentroids, tmpA, tmpB, out NormalClusterSlice left, out NormalClusterSlice right))
+                {
+                    slices[best].TotalSse = 0.0;
+                    continue;
+                }
+                slices[best] = left;
+                slices[kCount] = right;
+                kCount++;
+            }
+
+            actualK = kCount;
+            var ordered = new float[kCount * 32];
+            for (int c = 0; c < kCount; c++)
+                Array.Copy(flatCentroids, slices[c].CentroidIdx * 32, ordered, c * 32, 32);
+            return ordered;
         }
 
         private static float[][] ClusterNormalBlocks(float[] vecs, int count, int targetK, out int[] assignments, int refineIters)
