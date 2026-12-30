@@ -135,6 +135,28 @@ namespace KitWorks.TexZero.Core
             return br | (bg << 8) | (bb << 16) | (ba << 24);
         }
 
+        /// <summary>
+        /// Phase 20: Encodes an ultra-compact pre-filtered area-box BC1 mip base (64px = 2 KB, 128px = 8 KB)
+        /// for AdaptiveVqBc1 far-distance LOD anti-aliasing and fast mip fallback without degrading close-up budget.
+        /// </summary>
+        public static BlockBC1Result BuildAvqFarMip(
+            RgbaImage sourceImage,
+            UvCropRect crop,
+            int mipResolution,
+            ITexZeroGpuAccelerator gpuAccelerator = null)
+        {
+            if (sourceImage == null) return null;
+            int res = Math.Max(32, Math.Min(128, (mipResolution / 4) * 4));
+            RgbaImage boxed = sourceImage.CropAndResizeAreaBox(crop, res, res);
+            int maxBytes = (res * res) / 2 + 1024;
+            return BlockBC1Encoder.Encode(
+                boxed,
+                targetResolution: res,
+                maxConstantBytes: maxBytes,
+                uvCrop: UvCropRect.Full,
+                gpuAccelerator: gpuAccelerator);
+        }
+
         public static TexZeroDataTextureBlob Pack(BakedShaderPayload payload)
         {
             if (payload == null) throw new ArgumentNullException(nameof(payload));
@@ -215,7 +237,15 @@ namespace KitWorks.TexZero.Core
 
                 blob.Main0 = new Float4(hdrOff, dictOff, idxOff, avq.DictSize);
                 blob.Main1 = new Float4(avq.BitsPerIndex, dBits, 0f, 0f);
-                blob.Main2 = Float4.Zero;
+                if (payload.AvqFarMipBc1 != null && payload.AvqFarMipBc1.BlockWords != null && payload.AvqFarMipBc1.BlockWords.Length > 0)
+                {
+                    int mipOff = appendWords(payload.AvqFarMipBc1.BlockWords);
+                    blob.Main2 = new Float4(mipOff, payload.AvqFarMipBc1.Width, payload.AvqFarMipBc1.Height, payload.AvqFarMipBc1.BlocksX);
+                }
+                else
+                {
+                    blob.Main2 = Float4.Zero;
+                }
 
                 if (avq.HasSmoothAlpha && avq.AlphaWords != null)
                 {
@@ -236,7 +266,8 @@ namespace KitWorks.TexZero.Core
 
                 blob.TileStatsSummary = avq.BuildLevelSummary();
                 string lvlTag = avq.Level3TileCount > 0 ? $"L3={avq.Level3TileCount} L2={avq.Level2TileCount}/1024" : $"L2={avq.Level2TileCount}/1024";
-                blob.PackedSlots.Add($"_MainTex(DataTex AdaptiveVQ-{avq.Width} D={avq.DictSize}{(avq.UseD4Symmetry ? "x8D4" : "")} {lvlTag})");
+                string mipTag = payload.AvqFarMipBc1 != null ? $" Mip={payload.AvqFarMipBc1.Width}px" : "";
+                blob.PackedSlots.Add($"_MainTex(DataTex AdaptiveVQ-{avq.Width} D={avq.DictSize}{(avq.UseD4Symmetry ? "x8D4" : "")} {lvlTag}{mipTag})");
             }
 
             if (blob.MainKind != DataTexMainKind.None && !mainShadowNeedsRgb)

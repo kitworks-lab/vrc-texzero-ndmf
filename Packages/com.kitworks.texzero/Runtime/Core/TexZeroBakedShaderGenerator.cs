@@ -128,6 +128,7 @@ namespace KitWorks.TexZero.Core
         public PackedPaletteResult MainPackedPalette;
         public BlockDctResult MainBlockDct;
         public AdaptiveVqBc1Result MainAdaptiveVqBc1;
+        public BlockBC1Result AvqFarMipBc1;
         public AdaptiveDctResult MainAdaptiveDct;
         public YCoCgResidualResult MainYCoCgResidual;
         public EdgeSplitSmoothBakedResult MainEdgeSplitSmooth;

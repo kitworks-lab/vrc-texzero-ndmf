@@ -788,6 +788,74 @@ namespace KitWorks.TexZero.Core
             return dst;
         }
 
+        /// <summary>
+        /// Exact deterministic area-box downsampling within a UV crop rect (hardware mipmap equivalent).
+        /// Prevents high-frequency aliasing when generating compact far-distance LOD mip bases.
+        /// </summary>
+        public RgbaImage CropAndResizeAreaBox(UvCropRect crop, int newWidth, int newHeight)
+        {
+            if (newWidth <= 0 || newHeight <= 0)
+                throw new ArgumentOutOfRangeException(nameof(newWidth));
+
+            if (newWidth >= Width || newHeight >= Height)
+                return CropAndResizeBilinear(crop, newWidth, newHeight);
+
+            var dst = new RgbaImage(newWidth, newHeight);
+            float[] srcPix = Pixels;
+            float[] dstPix = dst.Pixels;
+            int srcW = Width;
+            int srcH = Height;
+            int rowStride = srcW * 4;
+
+            float uMin = crop.IsCropped ? crop.UMin : 0f;
+            float vMin = crop.IsCropped ? crop.VMin : 0f;
+            float cw = crop.IsCropped ? crop.Width : 1f;
+            float ch = crop.IsCropped ? crop.Height : 1f;
+            float invNewW = 1f / newWidth;
+            float invNewH = 1f / newHeight;
+
+            for (int y = 0; y < newHeight; y++)
+            {
+                float v0 = vMin + (y * invNewH) * ch;
+                float v1 = vMin + ((y + 1) * invNewH) * ch;
+                int sy0 = ClampInt((int)Math.Floor(v0 * srcH), 0, srcH - 1);
+                int sy1 = ClampInt((int)Math.Ceiling(v1 * srcH), sy0 + 1, srcH);
+                int dRow = y * newWidth * 4;
+
+                for (int x = 0; x < newWidth; x++)
+                {
+                    float u0 = uMin + (x * invNewW) * cw;
+                    float u1 = uMin + ((x + 1) * invNewW) * cw;
+                    int sx0 = ClampInt((int)Math.Floor(u0 * srcW), 0, srcW - 1);
+                    int sx1 = ClampInt((int)Math.Ceiling(u1 * srcW), sx0 + 1, srcW);
+
+                    float sr = 0f, sg = 0f, sb = 0f, sa = 0f;
+                    int count = 0;
+                    for (int sy = sy0; sy < sy1; sy++)
+                    {
+                        int rOff = sy * rowStride;
+                        for (int sx = sx0; sx < sx1; sx++)
+                        {
+                            int o = rOff + sx * 4;
+                            sr += srcPix[o];
+                            sg += srcPix[o + 1];
+                            sb += srcPix[o + 2];
+                            sa += srcPix[o + 3];
+                            count++;
+                        }
+                    }
+
+                    float inv = count > 0 ? (1f / count) : 1f;
+                    int d = dRow + x * 4;
+                    dstPix[d] = sr * inv;
+                    dstPix[d + 1] = sg * inv;
+                    dstPix[d + 2] = sb * inv;
+                    dstPix[d + 3] = sa * inv;
+                }
+            }
+            return dst;
+        }
+
         public string ComputeContentHashHex()
         {
             RgbaImage small = (Width <= 64 && Height <= 64) ? this : ResizeBilinear(64, 64);

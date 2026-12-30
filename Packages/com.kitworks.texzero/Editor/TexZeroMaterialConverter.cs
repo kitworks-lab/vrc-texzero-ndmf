@@ -1570,6 +1570,12 @@ namespace KitWorks.TexZero.Editor
                         breakdown.AvqEncodeMs += swMain.Elapsed.TotalMilliseconds;
                         payload.MainAdaptiveVqBc1 = avq;
                         usedU4 += avq.TotalUint4s;
+
+                        // Phase 20: Compact pre-filtered area-box BC1 mip base (64px=2KB for 60KB, 128px=8KB for 128-512KB)
+                        // Appended outside mainBudgetU4 so close-up quality & 60KB 0-Diff parity remain 100% untouched!
+                        int farMipRes = plan.DataTexBudget == TexZeroDataTexBudget.Budget60KB ? 64 : 128;
+                        payload.AvqFarMipBc1 = TexZeroDataTexturePacker.BuildAvqFarMip(
+                            mainImg, effectiveCrop, farMipRes, gpuAccelerator);
                     }
                 }
 
