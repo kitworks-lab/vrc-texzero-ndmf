@@ -104,7 +104,7 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 18 — GPU Compute エンコーダ + 極小 DataTexture (0-Bake・Native 2048px L3) + 0.00MB ZeroTex", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 20 — ランタイムGPU最適化 (Core/Full自動分離+遠景LOD) + GPU Compute + 極小 DataTexture (0-Bake・2048px L3)", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
             EditorGUILayout.Space(4);
@@ -167,10 +167,11 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DResolution)), new GUIContent("Focal Face Target Res (512 / 1024)"));
 
             EditorGUILayout.Space(4);
-            EditorGUILayout.LabelField("Phase 14/17: 極小 DataTexture モード (事前ベイク不要・共有固定シェーダー・Native 2048px L3)", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Phase 14/17/20: 極小 DataTexture モード (事前ベイク不要・共有固定シェーダー・Native 2048px L3・ランタイムGPU最適化)", EditorStyles.boldLabel);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DataTexBudget)), new GUIContent("DataTexture Budget (60 / 128 / 256 / 512KB)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DataTexMaxSourceResolution)), new GUIContent("Max Source Resolution (1024px / Native 2048px L3)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EncodingBackend)), new GUIContent("Encoding Backend (Auto / GPU Compute / CPU)"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.RuntimeLodOptimization)), new GUIContent("Runtime LOD Optimization (Core Split + Far Mip LOD)"));
 
             EditorGUILayout.Space(4);
             EditorGUILayout.LabelField("Phase 13: Quest / Android & iOS モバイル安全ポリシー", EditorStyles.boldLabel);
@@ -338,6 +339,7 @@ namespace KitWorks.TexZero.Editor
             optimizer.DefaultMainTexMode = mode;
             optimizer.DataTexBudget = budget;
             optimizer.DataTexMaxSourceResolution = maxSourceRes;
+            optimizer.RuntimeLodOptimization = true;
             optimizer.HybridFocalTex2DResolution = TexZeroTex2DTargetResolution.Max512;
             optimizer.DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
             optimizer.EnableImportanceUvRepack = true;

@@ -137,6 +137,7 @@ namespace KitWorks.TexZero.Editor
         public bool UsesDataTexture;
         public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
         public TexZeroMaxSourceResolution DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max1024;
+        public bool RuntimeLodOptimization = true;
         public BakedLilFeatureMask ActiveFeatures = BakedLilFeatureMask.All;
         public readonly List<TexZeroSecondarySlotPlan> BakedSecondarySlots = new List<TexZeroSecondarySlotPlan>();
         public string CompositeBakeHash;
@@ -536,6 +537,7 @@ namespace KitWorks.TexZero.Editor
             plan.Tex2DTargetResolution = optimizer.ResolveTex2DTargetResolution(rule);
             plan.DataTexBudget = optimizer.ResolveDataTexBudget(rule);
             plan.DataTexMaxSourceResolution = optimizer.ResolveDataTexMaxSourceResolution(rule);
+            plan.RuntimeLodOptimization = optimizer.RuntimeLodOptimization;
             plan.DctPreset = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
 
             Texture2D mainTex = srcMat.HasProperty("_MainTex") ? srcMat.GetTexture("_MainTex") as Texture2D : null;
@@ -1234,7 +1236,7 @@ namespace KitWorks.TexZero.Editor
                     if (blob != null)
                     {
                         TexZeroLilToonFeatureSnapshot tierSnap = plan.FeatureSnapshot ?? TexZeroShaderResolver.BuildFeatureSnapshot(clonedMat, guard);
-                        DataTexShaderTier resolvedTier = DiagnosticForceFullDataTexShader
+                        DataTexShaderTier resolvedTier = (DiagnosticForceFullDataTexShader || !plan.RuntimeLodOptimization)
                             ? DataTexShaderTier.Full
                             : TexZeroLilToonPolicy.ResolveDataTexShaderTier(blob.MainKind, tierSnap);
                         Shader dataTexShader = TexZeroShaderResolver.FindDataTexShader(plan.RenderVariant, resolvedTier) ?? fullDataTexShader;
@@ -1286,6 +1288,7 @@ namespace KitWorks.TexZero.Editor
                         clonedMat.SetFloat("_TZ_CrispVersion", (float)plan.CrispBoundaryVersion);
                         clonedMat.SetFloat("_TZ_CrispEdgeStrength", plan.EnableCrispColorBoundary ? Mathf.Clamp01(plan.CrispEdgeStrength) : 0f);
                         clonedMat.SetFloat("_TZ_CrispEdgeThreshold", Mathf.Clamp(plan.CrispEdgeThreshold, 0.02f, 0.50f));
+                        clonedMat.SetFloat("_TZ_RuntimeLodOpt", plan.RuntimeLodOptimization ? 1f : 0f);
 
                         if (detachMain)
                             PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);

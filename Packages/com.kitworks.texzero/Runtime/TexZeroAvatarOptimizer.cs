@@ -161,6 +161,10 @@ namespace KitWorks.TexZero
         [Tooltip("Auto (default): uses Pure Unity HLSL ComputeShader GPU encoding when supported, transparently falling back to single-threaded CPU otherwise. GpuCompute: prefers GPU with fallback warning if unavailable. CpuDeterministic: forces single-threaded CPU encoder.")]
         public TexZeroEncodingBackend EncodingBackend = TexZeroEncodingBackend.Auto;
 
+        [Header("Phase 20: Runtime GPU Time Optimization (Core/Full Split & Far-Distance LOD)")]
+        [Tooltip("ON (recommended default): automatically routes eligible DataTexture materials to lightweight AvqCore/YCoCgCore shaders and enables ddx/ddy far-distance Mip-equivalent LOD (beats original lilToon GPU frame time while preserving close-up quality). OFF: forces monolithic Full DataTex shader with legacy cross-block loop for A/B benchmarking and 60KB legacy 0-Diff verification.")]
+        public bool RuntimeLodOptimization = true;
+
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
         public TexZeroEmissionPolicy DefaultEmissionPolicy = TexZeroEmissionPolicy.KeepTexture;
