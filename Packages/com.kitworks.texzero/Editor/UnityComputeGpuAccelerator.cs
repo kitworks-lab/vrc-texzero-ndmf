@@ -47,9 +47,17 @@ namespace KitWorks.TexZero.Editor
         private int _kYCoCgJointAssign = -1;
         private int _kYCoCgBoundary = -1;
 
+        private int _kBc5Means = -1;
+        private int _kBc5Clear = -1;
+        private int _kBc5Assign = -1;
+        private int _kBc5Finalize = -1;
+        private int _kBc5Encode = -1;
+        private int _kBc1Encode = -1;
+
         private bool _initialized;
         private bool _avqReady;
         private bool _ycocgReady;
+        private bool _secondaryReady;
         private string _unavailableReason = string.Empty;
 
         static UnityComputeGpuAccelerator()
@@ -67,7 +75,7 @@ namespace KitWorks.TexZero.Editor
             {
                 if (DiagnosticForceUnavailable) return false;
                 EnsureInitialized();
-                return _avqReady && _ycocgReady;
+                return _avqReady && _ycocgReady && _secondaryReady;
             }
         }
 
@@ -91,6 +99,7 @@ namespace KitWorks.TexZero.Editor
             _initialized = false;
             _avqReady = false;
             _ycocgReady = false;
+            _secondaryReady = false;
             _avqShader = null;
             _ycocgShader = null;
             _secondaryShader = null;
@@ -188,12 +197,50 @@ namespace KitWorks.TexZero.Editor
                     return;
                 }
                 _ycocgReady = true;
-                _unavailableReason = string.Empty;
             }
             catch (Exception ex)
             {
                 _unavailableReason = $"Failed to initialize YCoCgResidual ComputeShader: {ex.Message}";
                 _ycocgReady = false;
+                return;
+            }
+
+            _secondaryShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(SecondaryComputeShaderPath);
+            if (_secondaryShader == null)
+            {
+                _unavailableReason = $"ComputeShader not found at '{SecondaryComputeShaderPath}'";
+                _secondaryReady = false;
+                return;
+            }
+
+            try
+            {
+                _kBc5Means = _secondaryShader.FindKernel("Bc5ComputeMeans");
+                _kBc5Clear = _secondaryShader.FindKernel("Bc5ClearAccum");
+                _kBc5Assign = _secondaryShader.FindKernel("Bc5VqAssignExact");
+                _kBc5Finalize = _secondaryShader.FindKernel("Bc5FinalizeCentroids");
+                _kBc5Encode = _secondaryShader.FindKernel("EncodeBc5Blocks96");
+                _kBc1Encode = _secondaryShader.FindKernel("EncodeBc1Blocks64");
+
+                bool allSecSupported = _secondaryShader.IsSupported(_kBc5Means)
+                                    && _secondaryShader.IsSupported(_kBc5Clear)
+                                    && _secondaryShader.IsSupported(_kBc5Assign)
+                                    && _secondaryShader.IsSupported(_kBc5Finalize)
+                                    && _secondaryShader.IsSupported(_kBc5Encode)
+                                    && _secondaryShader.IsSupported(_kBc1Encode);
+                if (!allSecSupported)
+                {
+                    _unavailableReason = "One or more Secondary BC5/BC1 ComputeShader kernels are not supported on current GPU.";
+                    _secondaryReady = false;
+                    return;
+                }
+                _secondaryReady = true;
+                _unavailableReason = string.Empty;
+            }
+            catch (Exception ex)
+            {
+                _unavailableReason = $"Failed to initialize Secondary ComputeShader: {ex.Message}";
+                _secondaryReady = false;
             }
         }
 
@@ -746,7 +793,117 @@ namespace KitWorks.TexZero.Editor
             uint[] outBlockWords,
             int[] outAssignments)
         {
-            return false;
+            if (!IsAvailable || !_secondaryReady || _secondaryShader == null) return false;
+            if (blockXy == null || outBlockWords == null || blockCount <= 0) return false;
+
+            ComputeBuffer srcXyBuf = null;
+            ComputeBuffer centroidsBuf = null;
+            ComputeBuffer meansBuf = null;
+            ComputeBuffer assignBuf = null;
+            ComputeBuffer accumXyBuf = null;
+            ComputeBuffer countsBuf = null;
+            ComputeBuffer outBc5Buf = null;
+
+            try
+            {
+                if (!isVq)
+                {
+                    srcXyBuf = new ComputeBuffer(blockCount * 32, sizeof(float));
+                    srcXyBuf.SetData(blockXy, 0, 0, blockCount * 32);
+                    outBc5Buf = new ComputeBuffer(blockCount * 3, sizeof(uint));
+
+                    _secondaryShader.SetInt("_BlockCount", blockCount);
+                    _secondaryShader.SetBuffer(_kBc5Encode, "_SourceXy", srcXyBuf);
+                    _secondaryShader.SetBuffer(_kBc5Encode, "_OutBc5Words", outBc5Buf);
+                    _secondaryShader.Dispatch(_kBc5Encode, DivCeil(blockCount, 64), 1, 1);
+
+                    outBc5Buf.GetData(outBlockWords, 0, 0, blockCount * 3);
+                    return true;
+                }
+
+                if (centroids == null || outAssignments == null || dictSize <= 0) return false;
+
+                srcXyBuf = new ComputeBuffer(blockCount * 32, sizeof(float));
+                srcXyBuf.SetData(blockXy, 0, 0, blockCount * 32);
+                centroidsBuf = new ComputeBuffer(dictSize * 32, sizeof(float));
+                centroidsBuf.SetData(centroids, 0, 0, dictSize * 32);
+                meansBuf = new ComputeBuffer(dictSize, sizeof(float) * 2);
+                assignBuf = new ComputeBuffer(blockCount, sizeof(uint));
+                accumXyBuf = new ComputeBuffer(dictSize * 32, sizeof(uint));
+                countsBuf = new ComputeBuffer(dictSize, sizeof(uint));
+                outBc5Buf = new ComputeBuffer(dictSize * 3, sizeof(uint));
+
+                int groupsBlocks = DivCeil(blockCount, 64);
+                int groupsDict = DivCeil(dictSize, 64);
+                int groupsClear = DivCeil(dictSize * 32, 64);
+
+                _secondaryShader.SetInt("_BlockCount", blockCount);
+                _secondaryShader.SetInt("_DictSize", dictSize);
+                _secondaryShader.SetInt("_UseD4", 0);
+
+                _secondaryShader.SetBuffer(_kBc5Means, "_Centroids", centroidsBuf);
+                _secondaryShader.SetBuffer(_kBc5Means, "_CentroidMeans", meansBuf);
+
+                _secondaryShader.SetBuffer(_kBc5Clear, "_AccumXy", accumXyBuf);
+                _secondaryShader.SetBuffer(_kBc5Clear, "_ClusterCounts", countsBuf);
+
+                _secondaryShader.SetBuffer(_kBc5Assign, "_SourceXy", srcXyBuf);
+                _secondaryShader.SetBuffer(_kBc5Assign, "_Centroids", centroidsBuf);
+                _secondaryShader.SetBuffer(_kBc5Assign, "_CentroidMeans", meansBuf);
+                _secondaryShader.SetBuffer(_kBc5Assign, "_Assignments", assignBuf);
+                _secondaryShader.SetBuffer(_kBc5Assign, "_AccumXy", accumXyBuf);
+                _secondaryShader.SetBuffer(_kBc5Assign, "_ClusterCounts", countsBuf);
+
+                _secondaryShader.SetBuffer(_kBc5Finalize, "_AccumXy", accumXyBuf);
+                _secondaryShader.SetBuffer(_kBc5Finalize, "_ClusterCounts", countsBuf);
+                _secondaryShader.SetBuffer(_kBc5Finalize, "_Centroids", centroidsBuf);
+
+                int iters = Math.Max(1, refineIters);
+                _secondaryShader.SetInt("_DoAccumulate", 1);
+                for (int it = 0; it < iters; it++)
+                {
+                    _secondaryShader.Dispatch(_kBc5Means, groupsDict, 1, 1);
+                    _secondaryShader.Dispatch(_kBc5Clear, groupsClear, 1, 1);
+                    _secondaryShader.Dispatch(_kBc5Assign, groupsBlocks, 1, 1);
+                    _secondaryShader.Dispatch(_kBc5Finalize, groupsDict, 1, 1);
+                }
+
+                // Final assignment against converged centroids
+                _secondaryShader.Dispatch(_kBc5Means, groupsDict, 1, 1);
+                _secondaryShader.SetInt("_DoAccumulate", 0);
+                _secondaryShader.Dispatch(_kBc5Assign, groupsBlocks, 1, 1);
+
+                // Encode converged dictionary centroids to BC5-96 on GPU
+                _secondaryShader.SetInt("_BlockCount", dictSize);
+                _secondaryShader.SetBuffer(_kBc5Encode, "_SourceXy", centroidsBuf);
+                _secondaryShader.SetBuffer(_kBc5Encode, "_OutBc5Words", outBc5Buf);
+                _secondaryShader.Dispatch(_kBc5Encode, groupsDict, 1, 1);
+
+                outBc5Buf.GetData(outBlockWords, 0, 0, dictSize * 3);
+                var rawAssign = new uint[blockCount];
+                assignBuf.GetData(rawAssign, 0, 0, blockCount);
+                for (int b = 0; b < blockCount; b++)
+                {
+                    int idx = (int)rawAssign[b];
+                    outAssignments[b] = (idx >= 0 && idx < dictSize) ? idx : 0;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[TexZero GPU] BC5 ComputeShader failed ({ex.Message}); falling back to CPU Single-Threaded.");
+                return false;
+            }
+            finally
+            {
+                SafeRelease(ref srcXyBuf);
+                SafeRelease(ref centroidsBuf);
+                SafeRelease(ref meansBuf);
+                SafeRelease(ref assignBuf);
+                SafeRelease(ref accumXyBuf);
+                SafeRelease(ref countsBuf);
+                SafeRelease(ref outBc5Buf);
+            }
         }
 
         public bool TryEncodeBc1Blocks(
@@ -755,7 +912,36 @@ namespace KitWorks.TexZero.Editor
             bool allowPunchthroughAlpha,
             uint[] outBlockWords)
         {
-            return false;
+            if (!IsAvailable || !_secondaryReady || _secondaryShader == null) return false;
+            if (blockRgba == null || outBlockWords == null || blockCount <= 0) return false;
+
+            ComputeBuffer srcRgbaBuf = null;
+            ComputeBuffer outBc1Buf = null;
+            try
+            {
+                srcRgbaBuf = new ComputeBuffer(blockCount * 64, sizeof(float));
+                srcRgbaBuf.SetData(blockRgba, 0, 0, blockCount * 64);
+                outBc1Buf = new ComputeBuffer(blockCount * 2, sizeof(uint));
+
+                _secondaryShader.SetInt("_BlockCount", blockCount);
+                _secondaryShader.SetInt("_HasPunchthrough", allowPunchthroughAlpha ? 1 : 0);
+                _secondaryShader.SetBuffer(_kBc1Encode, "_SourceRgba", srcRgbaBuf);
+                _secondaryShader.SetBuffer(_kBc1Encode, "_OutBc1Words", outBc1Buf);
+                _secondaryShader.Dispatch(_kBc1Encode, DivCeil(blockCount, 64), 1, 1);
+
+                outBc1Buf.GetData(outBlockWords, 0, 0, blockCount * 2);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[TexZero GPU] BC1 ComputeShader failed ({ex.Message}); falling back to CPU Single-Threaded.");
+                return false;
+            }
+            finally
+            {
+                SafeRelease(ref srcRgbaBuf);
+                SafeRelease(ref outBc1Buf);
+            }
         }
     }
 }
