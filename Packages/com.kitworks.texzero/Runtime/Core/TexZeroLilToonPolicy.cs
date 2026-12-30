@@ -3,6 +3,13 @@ using System.Collections.Generic;
 
 namespace KitWorks.TexZero.Core
 {
+    public enum DataTexShaderTier
+    {
+        Full = 0,
+        AvqCore = 1,
+        YCoCgCore = 2
+    }
+
     public enum TexZeroSkipCategory
     {
         None = 0,
@@ -68,10 +75,13 @@ namespace KitWorks.TexZero.Core
         public bool UseIdMask;
         public bool UseUdimDiscard;
 
-        // Features natively supported since Phase 15 TexZero shaders (recorded for diagnostics / pruning)
+        // Features natively supported since Phase 15 TexZero shaders (recorded for diagnostics / pruning / Core vs Full tier routing)
         public bool UseBump2ndMap;
+        public bool Bump2ndAnimated;
         public bool UseEmission2nd;
+        public bool Emission2ndAnimated;
         public bool UseMatCap2nd;
+        public bool MatCap2ndAnimated;
         public bool HasMainTexScrollRotate;
         public bool HasEmissionScrollRotate;
         public bool HasEmissionMaskScrollRotate;
@@ -325,6 +335,74 @@ namespace KitWorks.TexZero.Core
             }
 
             return res;
+        }
+
+        /// <summary>
+        /// Phase 20 pure-C# policy: returns true when a material enables (or animates) any heavy special lilToon
+        /// feature excluded from Core DataTex shaders (Glitter, Dissolve, LayerDissolve, AudioLink, Normal2nd,
+        /// MatCap2nd, Emission2nd), requiring automatic routing to the Full 6 DataTex shaders.
+        /// </summary>
+        public static bool RequiresFullDataTexTier(TexZeroLilToonFeatureSnapshot snap)
+        {
+            if (snap == null) return false;
+            return snap.UseGlitter || snap.GlitterAnimated ||
+                   snap.UseDissolve || snap.UseMain2ndDissolve || snap.UseMain3rdDissolve || snap.DissolveAnimated ||
+                   snap.UseAudioLink || snap.AudioLinkAnimated ||
+                   snap.UseBump2ndMap || snap.Bump2ndAnimated ||
+                   snap.UseMatCap2nd || snap.MatCap2ndAnimated ||
+                   snap.UseEmission2nd || snap.Emission2ndAnimated;
+        }
+
+        /// <summary>
+        /// Phase 20 pure-C# DataTex shader tier resolver: picks decoder-specialized Core shaders
+        /// (AvqCore / YCoCgCore) for ~95% of standard avatar materials and automatically upgrades to Full
+        /// whenever any special feature is active/animated or MainKind is dual/none.
+        /// </summary>
+        public static DataTexShaderTier ResolveDataTexShaderTier(
+            DataTexMainKind mainKind,
+            TexZeroLilToonFeatureSnapshot snap)
+        {
+            if (RequiresFullDataTexTier(snap))
+                return DataTexShaderTier.Full;
+
+            switch (mainKind)
+            {
+                case DataTexMainKind.AdaptiveVqBc1_1024:
+                    return DataTexShaderTier.AvqCore;
+                case DataTexMainKind.YCoCgResidual1024:
+                    return DataTexShaderTier.YCoCgCore;
+                default:
+                    return DataTexShaderTier.Full;
+            }
+        }
+
+        public static string GetDataTexShaderName(LilToonRenderVariant variant, DataTexShaderTier tier)
+        {
+            string prefix;
+            switch (tier)
+            {
+                case DataTexShaderTier.AvqCore:
+                    prefix = "TexZero/lilToonDataTexAvq";
+                    break;
+                case DataTexShaderTier.YCoCgCore:
+                    prefix = "TexZero/lilToonDataTexYCoCg";
+                    break;
+                case DataTexShaderTier.Full:
+                default:
+                    prefix = "TexZero/lilToonDataTex";
+                    break;
+            }
+
+            switch (variant)
+            {
+                case LilToonRenderVariant.OpaqueOutline: return prefix + "Outline";
+                case LilToonRenderVariant.Cutout: return prefix + "Cutout";
+                case LilToonRenderVariant.CutoutOutline: return prefix + "CutoutOutline";
+                case LilToonRenderVariant.Transparent: return prefix + "Transparent";
+                case LilToonRenderVariant.TransparentOutline: return prefix + "TransparentOutline";
+                case LilToonRenderVariant.Opaque:
+                default: return prefix;
+            }
         }
 
         /// <summary>

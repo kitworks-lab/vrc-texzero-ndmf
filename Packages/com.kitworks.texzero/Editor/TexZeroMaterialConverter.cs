@@ -231,6 +231,9 @@ namespace KitWorks.TexZero.Editor
 
     public static class TexZeroMaterialConverter
     {
+        /// <summary>Diagnostics/benchmarking only: forces Full monolithic DataTex shaders instead of Phase 20 Core split shaders.</summary>
+        public static bool DiagnosticForceFullDataTexShader = false;
+
         private struct SecondarySlotSpec
         {
             public readonly string TexProp;
@@ -1203,9 +1206,10 @@ namespace KitWorks.TexZero.Editor
             }
             else if (plan.UsesDataTexture)
             {
-                // Phase 14/18: Zero-Bake DataTexture path (GPU ComputeShader or CPU Single-Threaded fallback + shared fixed shader!)
-                Shader dataTexShader = TexZeroShaderResolver.FindDataTexShader(plan.RenderVariant);
-                if (dataTexShader != null)
+                // Phase 14/18/20: Zero-Bake DataTexture path (GPU ComputeShader or CPU Single-Threaded fallback
+                // + automatic Core/Full decoder-specialized shared fixed shader selection!)
+                Shader fullDataTexShader = TexZeroShaderResolver.FindDataTexShader(plan.RenderVariant, DataTexShaderTier.Full);
+                if (fullDataTexShader != null)
                 {
                     TexZeroResolvedBackend resolvedBackend = ResolveEncodingBackend(optimizer, logWarning: false);
                     TexZeroEncodeBreakdown localBreakdown = null;
@@ -1229,6 +1233,12 @@ namespace KitWorks.TexZero.Editor
 
                     if (blob != null)
                     {
+                        TexZeroLilToonFeatureSnapshot tierSnap = plan.FeatureSnapshot ?? TexZeroShaderResolver.BuildFeatureSnapshot(clonedMat, guard);
+                        DataTexShaderTier resolvedTier = DiagnosticForceFullDataTexShader
+                            ? DataTexShaderTier.Full
+                            : TexZeroLilToonPolicy.ResolveDataTexShaderTier(blob.MainKind, tierSnap);
+                        Shader dataTexShader = TexZeroShaderResolver.FindDataTexShader(plan.RenderVariant, resolvedTier) ?? fullDataTexShader;
+
                         usedBakedBlobShader = true;
                         Texture2D mainTex = plan.MainTex;
                         bool detachMain = plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && mainTex != null;
@@ -1311,7 +1321,7 @@ namespace KitWorks.TexZero.Editor
                         entry.ResultShaderName = dataTexShader.name;
                         entry.EncodeTimeMs = sw.Elapsed.TotalMilliseconds;
                         entry.AdaptiveTileSummary = blob.TileStatsSummary;
-                        notes.Add($"DataTex({blob.Width}x{blob.Height} {blob.TextureBytes / 1024.0:F1}KB, 0-bake)");
+                        notes.Add($"DataTex({resolvedTier}, {blob.Width}x{blob.Height} {blob.TextureBytes / 1024.0:F1}KB, 0-bake)");
                         if (plan.MainUvCrop.IsCropped)
                             notes.Add($"ActiveUV {plan.MainUvCrop.AreaFraction * 100f:F0}%");
                         if (entry.BakedSecondarySlots > 0)

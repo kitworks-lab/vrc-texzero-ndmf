@@ -152,10 +152,16 @@ namespace KitWorks.TexZero.Editor
             }
             snap.UseUdimDiscard = udimOn;
 
-            // Natively supported features (diagnostics & UV safety)
+            // Natively supported features (diagnostics, UV safety, & Phase 20 Core/Full tier routing)
             snap.UseBump2ndMap = flagOn("_UseBump2ndMap");
+            snap.Bump2ndAnimated = anim("_UseBump2ndMap") || anim("_Bump2ndScale") || anim("_Bump2ndMap_ST");
             snap.UseEmission2nd = flagOn("_UseEmission2nd");
+            snap.Emission2ndAnimated = anim("_UseEmission2nd") || anim("_Emission2ndColor") || anim("_Emission2ndBlend") ||
+                                       anim("_Emission2ndBlink") || anim("_Emission2ndMap_ST") || anim("_Emission2ndMap_ScrollRotate") ||
+                                       anim("_Emission2ndBlendMask_ST") || anim("_Emission2ndBlendMask_ScrollRotate");
             snap.UseMatCap2nd = flagOn("_UseMatCap2nd");
+            snap.MatCap2ndAnimated = anim("_UseMatCap2nd") || anim("_MatCap2ndColor") || anim("_MatCap2ndBlend") ||
+                                     anim("_MatCap2ndLod") || anim("_MatCap2ndTex_ST");
             snap.HasMainTexScrollRotate = vecNonZero("_MainTex_ScrollRotate");
             snap.HasEmissionScrollRotate = (flagOn("_UseEmission") && vecNonZero("_EmissionMap_ScrollRotate")) ||
                                            (flagOn("_UseEmission2nd") && vecNonZero("_Emission2ndMap_ScrollRotate"));
@@ -230,21 +236,22 @@ namespace KitWorks.TexZero.Editor
 
         public static string GetDataTexShaderName(LilToonRenderVariant variant)
         {
-            switch (variant)
-            {
-                case LilToonRenderVariant.OpaqueOutline: return "TexZero/lilToonDataTexOutline";
-                case LilToonRenderVariant.Cutout: return "TexZero/lilToonDataTexCutout";
-                case LilToonRenderVariant.CutoutOutline: return "TexZero/lilToonDataTexCutoutOutline";
-                case LilToonRenderVariant.Transparent: return "TexZero/lilToonDataTexTransparent";
-                case LilToonRenderVariant.TransparentOutline: return "TexZero/lilToonDataTexTransparentOutline";
-                case LilToonRenderVariant.Opaque:
-                default: return "TexZero/lilToonDataTex";
-            }
+            return TexZeroLilToonPolicy.GetDataTexShaderName(variant, DataTexShaderTier.Full);
+        }
+
+        public static string GetDataTexShaderName(LilToonRenderVariant variant, DataTexShaderTier tier)
+        {
+            return TexZeroLilToonPolicy.GetDataTexShaderName(variant, tier);
         }
 
         public static Shader FindDataTexShader(LilToonRenderVariant variant)
         {
-            return Shader.Find(GetDataTexShaderName(variant));
+            return Shader.Find(GetDataTexShaderName(variant, DataTexShaderTier.Full));
+        }
+
+        public static Shader FindDataTexShader(LilToonRenderVariant variant, DataTexShaderTier tier)
+        {
+            return Shader.Find(GetDataTexShaderName(variant, tier));
         }
 
         /// <summary>
