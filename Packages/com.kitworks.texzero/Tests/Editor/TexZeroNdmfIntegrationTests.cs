@@ -5573,5 +5573,283 @@ namespace KitWorks.TexZero.Tests
                 AssetDatabase.DeleteAsset(prefabPath);
             }
         }
+
+        // =========================================================================================
+        // Phase 19: GPU UV Repack ComputeShader Tests (0 err/warn, 2048px Parity, Seam Check,
+        //           Multi-Slot Reuse, 100% Bit-Determinism, Mesh UV Identity, Fallback, 0 Leaks)
+        // =========================================================================================
+
+        [Test]
+        public void Phase19_UvRepackComputeShader_CompilesZeroErrorsZeroWarnings_AndAll8KernelsSupported()
+        {
+            AssertComputeShaderZeroErrorsAndWarnings(
+                UnityComputeGpuAccelerator.UvRepackComputeShaderPath,
+                new[]
+                {
+                    "UvClearCoverage",
+                    "UvRasterizeTriTiles",
+                    "UvFillDegenerateIslands",
+                    "UvSampleRepacked",
+                    "UvDilateStep",
+                    "UvAccumValidMean",
+                    "UvFillEmpty",
+                    "UvDownsampleRgba8"
+                });
+
+            if (SystemInfo.supportsComputeShaders && SystemInfo.graphicsDeviceType != UnityEngine.Rendering.GraphicsDeviceType.Null)
+            {
+                Assert.IsTrue(UnityComputeGpuAccelerator.Instance.IsAvailable,
+                    $"Expected UnityComputeGpuAccelerator.IsAvailable with TexZeroUvRepack.compute on {SystemInfo.graphicsDeviceName}, reason: {UnityComputeGpuAccelerator.Instance.UnavailableReason}");
+                Debug.Log($"[Phase19 Compute Check] TexZeroUvRepack.compute (8 kernels) 0 err / 0 warn on {UnityComputeGpuAccelerator.Instance.BackendDisplayName}");
+            }
+        }
+
+        [Test]
+        public void Phase19_GpuUvRepack2048_ParityWithCpu_ZeroSeamBleed_BitDeterministic_AndMultiSlotReuse()
+        {
+            if (!UnityComputeGpuAccelerator.Instance.IsAvailable)
+            {
+                Debug.Log($"[Phase19 GPU UV Repack] Skipping real-GPU assertion in headless mode ({UnityComputeGpuAccelerator.Instance.UnavailableReason}).");
+                return;
+            }
+
+            ITexZeroGpuAccelerator gpu = UnityComputeGpuAccelerator.Instance;
+            Mesh multiMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P19ParityMesh");
+            var uvs = new Float2[multiMesh.uv.Length];
+            for (int i = 0; i < uvs.Length; i++) uvs[i] = new Float2(multiMesh.uv[i].x, multiMesh.uv[i].y);
+            var submeshes = new List<UvSubmeshInput>
+            {
+                new UvSubmeshInput { MeshIndex = 0, SubmeshIndex = 0, Uv0 = uvs, Triangles = multiMesh.GetTriangles(0) }
+            };
+
+            // Build bright 2048px source with vivid non-black islands so any dark seam bleed or black dot stands out immediately
+            RgbaImage src2048 = ProceduralTextureFactory.CreateAnimeCostumePattern(2048);
+            for (int i = 0; i < src2048.Pixels.Length; i += 4)
+            {
+                src2048.Pixels[i] = Mathf.Lerp(0.18f, 0.96f, src2048.Pixels[i]);
+                src2048.Pixels[i + 1] = Mathf.Lerp(0.18f, 0.96f, src2048.Pixels[i + 1]);
+                src2048.Pixels[i + 2] = Mathf.Lerp(0.18f, 0.96f, src2048.Pixels[i + 2]);
+                src2048.Pixels[i + 3] = 1f;
+            }
+            RgbaImage secNorm512 = CreateNormalImage(512);
+            RgbaImage secMask512 = ProceduralTextureFactory.CreateSmoothGradient(512);
+
+            UvRepackLayout layout = UvImportanceRepacker.ComputeLayout(submeshes, src2048, targetResolution: 2048, padding: 12);
+            Assert.IsFalse(layout.WasSkipped);
+            Assert.GreaterOrEqual(layout.IslandCount, 2);
+
+            var swCpu = System.Diagnostics.Stopwatch.StartNew();
+            RgbaImage cpuAtlas = UvImportanceRepacker.ResampleRepackedImage(layout, submeshes, src2048);
+            swCpu.Stop();
+
+            var swGpu1 = System.Diagnostics.Stopwatch.StartNew();
+            RgbaImage gpuAtlas1 = UvImportanceRepacker.ResampleRepackedImage(layout, submeshes, src2048, gpu);
+            swGpu1.Stop();
+
+            RgbaImage gpuAtlas2 = UvImportanceRepacker.ResampleRepackedImage(layout, submeshes, src2048, gpu);
+
+            // 1. 100% Bit-Exact Determinism across 2 consecutive 2048x2048 GPU runs
+            Assert.AreEqual(gpuAtlas1.Pixels.Length, gpuAtlas2.Pixels.Length);
+            int byteDiffs = 0;
+            for (int i = 0; i < gpuAtlas1.Pixels.Length; i++)
+            {
+                if (gpuAtlas1.Pixels[i] != gpuAtlas2.Pixels[i]) { byteDiffs++; break; }
+            }
+            Assert.AreEqual(0, byteDiffs, "2048x2048 GPU UV Repack must be 100% bit-exact across consecutive runs!");
+
+            // 2. High PSNR & SSIM Parity against CPU reference + Zero black dots / zero seam bleed
+            QualityMetrics qParity = ImageMetrics.Compute(cpuAtlas, gpuAtlas1);
+            Debug.Log($"[Phase19 UV Repack 2048] CPU={swCpu.Elapsed.TotalMilliseconds:F1}ms -> GPU={swGpu1.Elapsed.TotalMilliseconds:F1}ms ({swCpu.Elapsed.TotalMilliseconds / Math.Max(0.1, swGpu1.Elapsed.TotalMilliseconds):F2}x) | Parity PSNR={qParity.PsnrRgbDb:F2}dB SSIM={qParity.Ssim:F6}");
+            Assert.Greater(qParity.PsnrRgbDb, 45.0, $"GPU vs CPU 2048px UV repack PSNR too low: {qParity.PsnrRgbDb:F2} dB");
+            Assert.Greater(qParity.Ssim, 0.999, $"GPU vs CPU 2048px UV repack SSIM too low: {qParity.Ssim:F6}");
+
+            // Verify zero black-dot / dark-seam bleed inside every island and its 4px dilated gutter border
+            int darkOutliers = 0;
+            for (int islIdx = 0; islIdx < layout.Islands.Count; islIdx++)
+            {
+                UvRepackedIsland isl = layout.Islands[islIdx];
+                int x0 = Math.Max(0, isl.DstX - 4);
+                int y0 = Math.Max(0, isl.DstY - 4);
+                int x1 = Math.Min(2047, isl.DstX + isl.DstW + 3);
+                int y1 = Math.Min(2047, isl.DstY + isl.DstH + 3);
+                for (int py = y0; py <= y1; py++)
+                {
+                    for (int px = x0; px <= x1; px++)
+                    {
+                        Float4 c = gpuAtlas1.GetPixel(px, py);
+                        if (c.X < 0.08f && c.Y < 0.08f && c.Z < 0.08f) darkOutliers++;
+                    }
+                }
+            }
+            Assert.AreEqual(0, darkOutliers, $"Detected {darkOutliers} black/dark-seam pixels in island/gutter regions!");
+
+            // 3. Multi-slot session reuse (Main 2048 + Normal 256 + Mask 256 from single GPU coverage context)
+            RgbaImage cpuSecNorm256 = UvImportanceRepacker.ResampleRepackedImage(layout, submeshes, secNorm512).ResizeBilinear(256, 256);
+            using (UvRepackGpuSession session = UvImportanceRepacker.CreateGpuRepackSession(layout, submeshes, gpu))
+            {
+                Assert.IsTrue(session.UsesGpu);
+                RgbaImage sMain = session.ResampleSlot(src2048);
+                RgbaImage sNorm = session.ResampleSlot(secNorm512, outputResolution: 256);
+                RgbaImage sMask = session.ResampleSlot(secMask512, outputResolution: 256);
+                Assert.AreEqual(3, session.GpuResampleCalls);
+                Assert.AreEqual(2048, sMain.Width);
+                Assert.AreEqual(256, sNorm.Width);
+                Assert.AreEqual(256, sMask.Width);
+                Assert.AreEqual(gpuAtlas1.Pixels, sMain.Pixels);
+
+                QualityMetrics qNorm = ImageMetrics.Compute(cpuSecNorm256, sNorm);
+                Debug.Log($"[Phase19 Multi-Slot Sec 256] Normal GPU-Downsample vs CPU PSNR={qNorm.PsnrRgbDb:F2}dB SSIM={qNorm.Ssim:F5}");
+                Assert.Greater(qNorm.PsnrRgbDb, 36.0, $"GPU multi-slot normal 256px parity too low: {qNorm.PsnrRgbDb:F2} dB");
+            }
+        }
+
+        [Test]
+        public void Phase19_FullGpuPipeline_UvRepackPlusEncode_BitExact_IdenticalMeshUvs_AndZeroLeaks()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            Texture2D texMain = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(1024), "P19FullMain1024");
+            Texture2D texBump = CreateNormalTexture(256, "P19FullBump");
+            Texture2D texEmi = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(256), "P19FullEmi");
+            Texture2D texShad = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(256), "P19FullShad");
+
+            var leakLogs = new List<string>();
+            Application.LogCallback onLog = (cond, stack, type) =>
+            {
+                if (!string.IsNullOrEmpty(cond) &&
+                    (cond.IndexOf("ComputeBuffer", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     cond.IndexOf("RenderTexture", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     cond.IndexOf("garbage collection", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    leakLogs.Add($"[{type}] {cond}");
+                }
+            };
+
+            Application.logMessageReceived += onLog;
+            try
+            {
+                GameObject BuildRepackAvatar(string name, TexZeroEncodingBackend backend, TexZeroUvRepackChannelMode chMode)
+                {
+                    var go = new GameObject(name);
+                    _createdObjects.Add(go);
+                    Mesh m = CreateMultiIslandSkinnedMeshWithBlendShape(name + "_Mesh");
+                    Material mat = CreateLilMaterial(lilOpaque, name + "_Mat", texMain);
+                    mat.SetFloat("_UseBumpMap", 1f);
+                    mat.SetTexture("_BumpMap", texBump);
+                    mat.SetFloat("_UseEmission", 1f);
+                    mat.SetTexture("_EmissionMap", texEmi);
+                    mat.SetFloat("_UseShadow", 1f);
+                    mat.SetTexture("_ShadowStrengthMask", texShad);
+
+                    var smrGo = new GameObject("Body");
+                    smrGo.transform.SetParent(go.transform, false);
+                    var smr = smrGo.AddComponent<SkinnedMeshRenderer>();
+                    smr.sharedMesh = m;
+                    smr.sharedMaterial = mat;
+
+                    var opt = go.AddComponent<TexZeroAvatarOptimizer>();
+                    opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                    opt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+                    opt.DataTexBudget = TexZeroDataTexBudget.Budget256KB;
+                    opt.DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max1024;
+                    opt.EncodingBackend = backend;
+                    opt.EnableImportanceUvRepack = true;
+                    opt.UvRepackChannelMode = chMode;
+                    return go;
+                }
+
+                // 1. CPU reference build (UV0 overwrite)
+                TexZeroEncodingCache.Clear();
+                GameObject avCpu = BuildRepackAvatar("P19AvCpu", TexZeroEncodingBackend.CpuDeterministic, TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures);
+                AvatarProcessor.ProcessAvatar(avCpu);
+                Mesh cpuMesh = avCpu.GetComponentInChildren<SkinnedMeshRenderer>().sharedMesh;
+
+                // 2. Two consecutive Full GPU builds (GPU UV Repack + GPU Encode) -> 0-byte difference & 100% identical mesh UVs!
+                TexZeroEncodingCache.Clear();
+                GameObject avGpu1 = BuildRepackAvatar("P19AvGpu1", TexZeroEncodingBackend.Auto, TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures);
+                AvatarProcessor.ProcessAvatar(avGpu1);
+                Mesh gpuMesh1 = avGpu1.GetComponentInChildren<SkinnedMeshRenderer>().sharedMesh;
+                var dt1 = avGpu1.GetComponentInChildren<SkinnedMeshRenderer>().sharedMaterial.GetTexture("_TZ_DataTex") as Texture2D;
+
+                TexZeroEncodingCache.Clear();
+                GameObject avGpu2 = BuildRepackAvatar("P19AvGpu2", TexZeroEncodingBackend.Auto, TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures);
+                AvatarProcessor.ProcessAvatar(avGpu2);
+                var dt2 = avGpu2.GetComponentInChildren<SkinnedMeshRenderer>().sharedMaterial.GetTexture("_TZ_DataTex") as Texture2D;
+
+                Assert.IsNotNull(dt1);
+                Assert.IsNotNull(dt2);
+                Assert.AreEqual(dt1.GetRawTextureData(), dt2.GetRawTextureData(),
+                    "Full GPU pipeline (GPU UV Repack + GPU Encode) must produce 100% byte-identical DataTexture across consecutive runs!");
+
+                // Verify mesh UV0 vertices are 100% identical between CPU and GPU builds
+                Assert.AreEqual(cpuMesh.uv.Length, gpuMesh1.uv.Length);
+                for (int i = 0; i < cpuMesh.uv.Length; i++)
+                {
+                    Assert.AreEqual(cpuMesh.uv[i].x, gpuMesh1.uv[i].x, 0f, $"UV0.x mismatch at vertex {i}");
+                    Assert.AreEqual(cpuMesh.uv[i].y, gpuMesh1.uv[i].y, 0f, $"UV0.y mismatch at vertex {i}");
+                }
+
+                // 3. Also verify AlwaysUseUv3 preserves UV0 & matches UV3 (mesh.uv4) 100% between CPU and GPU
+                TexZeroEncodingCache.Clear();
+                GameObject avCpuUv3 = BuildRepackAvatar("P19AvCpuUv3", TexZeroEncodingBackend.CpuDeterministic, TexZeroUvRepackChannelMode.AlwaysUseUv3);
+                AvatarProcessor.ProcessAvatar(avCpuUv3);
+                Mesh cpuUv3Mesh = avCpuUv3.GetComponentInChildren<SkinnedMeshRenderer>().sharedMesh;
+
+                TexZeroEncodingCache.Clear();
+                GameObject avGpuUv3 = BuildRepackAvatar("P19AvGpuUv3", TexZeroEncodingBackend.Auto, TexZeroUvRepackChannelMode.AlwaysUseUv3);
+                AvatarProcessor.ProcessAvatar(avGpuUv3);
+                Mesh gpuUv3Mesh = avGpuUv3.GetComponentInChildren<SkinnedMeshRenderer>().sharedMesh;
+
+                Assert.AreEqual(cpuUv3Mesh.uv4.Length, gpuUv3Mesh.uv4.Length);
+                Assert.Greater(gpuUv3Mesh.uv4.Length, 0);
+                for (int i = 0; i < cpuUv3Mesh.uv4.Length; i++)
+                {
+                    Assert.AreEqual(cpuUv3Mesh.uv4[i].x, gpuUv3Mesh.uv4[i].x, 0f, $"UV3.x mismatch at vertex {i}");
+                    Assert.AreEqual(cpuUv3Mesh.uv4[i].y, gpuUv3Mesh.uv4[i].y, 0f, $"UV3.y mismatch at vertex {i}");
+                }
+
+                // Force GC to verify 0 ComputeBuffer / RenderTexture leaks!
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                Assert.AreEqual(0, leakLogs.Count, "Detected GPU resource leak warnings:\n" + string.Join("\n", leakLogs));
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
+            }
+        }
+
+        [Test]
+        public void Phase19_GpuUvRepack_HeadlessAndForcedUnavailable_FallsBackToCpuCleanly()
+        {
+            Mesh multiMesh = CreateMultiIslandSkinnedMeshWithBlendShape("P19FallbackMesh");
+            var uvs = new Float2[multiMesh.uv.Length];
+            for (int i = 0; i < uvs.Length; i++) uvs[i] = new Float2(multiMesh.uv[i].x, multiMesh.uv[i].y);
+            var submeshes = new List<UvSubmeshInput>
+            {
+                new UvSubmeshInput { MeshIndex = 0, SubmeshIndex = 0, Uv0 = uvs, Triangles = multiMesh.GetTriangles(0) }
+            };
+            RgbaImage src = ProceduralTextureFactory.CreatePlaidPattern(256);
+            UvRepackLayout layout = UvImportanceRepacker.ComputeLayout(submeshes, src, targetResolution: 256, padding: 6);
+            RgbaImage cpuExpected = UvImportanceRepacker.ResampleRepackedImage(layout, submeshes, src);
+
+            UnityComputeGpuAccelerator.DiagnosticForceUnavailable = true;
+            try
+            {
+                Assert.IsFalse(UnityComputeGpuAccelerator.Instance.IsAvailable);
+                using (UvRepackGpuSession session = UvImportanceRepacker.CreateGpuRepackSession(layout, submeshes, UnityComputeGpuAccelerator.Instance))
+                {
+                    Assert.IsFalse(session.UsesGpu);
+                    RgbaImage fbImg = session.ResampleSlot(src);
+                    Assert.AreEqual(cpuExpected.Pixels, fbImg.Pixels);
+                }
+            }
+            finally
+            {
+                UnityComputeGpuAccelerator.DiagnosticForceUnavailable = false;
+            }
+        }
     }
 }

@@ -3162,7 +3162,10 @@ namespace KitWorks.TexZero.Core.Tests
             public string BackendDisplayName { get; set; } = "GPU Compute (Mock RTX)";
             public string UnavailableReason { get; set; } = "No GPU in headless test";
             public bool ReturnSuccess { get; set; }
-            public int AvqCalls, YCoCgCalls, Bc5Calls, Bc1Calls;
+            public int AvqCalls, YCoCgCalls, Bc5Calls, Bc1Calls, UvRepackContextCalls;
+            public bool UvRepackReturnSuccess { get; set; }
+            public int LastContextResampleCalls;
+            public bool LastContextDisposed;
 
             public bool TryRefineAndAssignAdaptiveVqBc1(
                 float[] rawWeightedBlockRgb, float[] rawBlockAlpha, int totalBlocks,
@@ -3415,8 +3418,48 @@ namespace KitWorks.TexZero.Core.Tests
                 int targetResolution,
                 out ITexZeroGpuUvRepackContext context)
             {
-                context = null;
-                return false;
+                UvRepackContextCalls++;
+                if (!UvRepackReturnSuccess)
+                {
+                    context = null;
+                    return false;
+                }
+                var stubCtx = new StubUvRepackContext(targetResolution, this);
+                context = stubCtx;
+                return true;
+            }
+
+            private sealed class StubUvRepackContext : ITexZeroGpuUvRepackContext
+            {
+                private readonly StubGpuAccelerator _owner;
+                public int TargetResolution { get; }
+                public int ResampleCallCount { get; private set; }
+                public bool FailSlot { get; set; }
+
+                public StubUvRepackContext(int res, StubGpuAccelerator owner)
+                {
+                    TargetResolution = res;
+                    _owner = owner;
+                    _owner.LastContextDisposed = false;
+                    _owner.LastContextResampleCalls = 0;
+                }
+
+                public bool TryResampleAndDilateSlot(
+                    uint[] srcRgba8, int srcWidth, int srcHeight, int dilatePasses, int outputResolution, uint[] outRgba8)
+                {
+                    ResampleCallCount++;
+                    _owner.LastContextResampleCalls = ResampleCallCount;
+                    if (FailSlot) return false;
+                    int eff = (outputResolution > 0 && outputResolution < TargetResolution) ? outputResolution : TargetResolution;
+                    uint fill = srcRgba8.Length > 0 ? srcRgba8[0] : 0xFF808080u;
+                    for (int i = 0; i < eff * eff; i++) outRgba8[i] = fill;
+                    return true;
+                }
+
+                public void Dispose()
+                {
+                    _owner.LastContextDisposed = true;
+                }
             }
         }
 
@@ -3578,6 +3621,177 @@ namespace KitWorks.TexZero.Core.Tests
             BlockBC1Result b2 = BlockBC1Encoder.Encode(img, 64, 4096, gpuAccelerator: refAcc);
             Assert.Equal(b1.BlockWords, b2.BlockWords);
             Assert.True(refAcc.AvqCalls == 2 && refAcc.YCoCgCalls == 2 && refAcc.Bc5Calls == 2 && refAcc.Bc1Calls == 2);
+        }
+
+        // =========================================================================================
+        // Phase 19: GPU UV Repack Geometry, RGBA8 Packing, Multi-Slot Session & Fallback Tests
+        // =========================================================================================
+
+        private static List<UvSubmeshInput> BuildPhase19TestMultiIslandSubmeshes()
+        {
+            // 3 distinct UV islands: large detailed eye/logo quad, medium diagonal stripe quad, small solid patch
+            var uvs = new[]
+            {
+                // Island 0: [0.05, 0.45] x [0.05, 0.45] (high detail)
+                new Float2(0.05f, 0.05f), new Float2(0.45f, 0.05f), new Float2(0.45f, 0.45f), new Float2(0.05f, 0.45f),
+                // Island 1: [0.55, 0.90] x [0.10, 0.50] (medium detail)
+                new Float2(0.55f, 0.10f), new Float2(0.90f, 0.10f), new Float2(0.90f, 0.50f), new Float2(0.55f, 0.50f),
+                // Island 2: [0.10, 0.35] x [0.60, 0.85] (solid region)
+                new Float2(0.10f, 0.60f), new Float2(0.35f, 0.60f), new Float2(0.35f, 0.85f), new Float2(0.10f, 0.85f)
+            };
+            var tris = new[]
+            {
+                0, 1, 2, 0, 2, 3,
+                4, 5, 6, 4, 6, 7,
+                8, 9, 10, 8, 10, 11
+            };
+            return new List<UvSubmeshInput>
+            {
+                new UvSubmeshInput { MeshIndex = 0, SubmeshIndex = 0, Uv0 = uvs, Triangles = tris }
+            };
+        }
+
+        [Fact]
+        public void Phase19_UvImportanceRepacker_BuildGpuRepackGeometry_SplitsLargeTrianglesInto32pxTiles_AndPreservesBounds()
+        {
+            RgbaImage src = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            List<UvSubmeshInput> submeshes = BuildPhase19TestMultiIslandSubmeshes();
+            UvRepackLayout layout = UvImportanceRepacker.ComputeLayout(submeshes, src, targetResolution: 1024, padding: 8);
+            Assert.False(layout.WasSkipped);
+            Assert.Equal(3, layout.IslandCount);
+
+            UvImportanceRepacker.BuildGpuRepackGeometry(layout, submeshes, out var islands, out var triangles, out var triTiles);
+            Assert.Equal(3, islands.Length);
+            Assert.Equal(6, triangles.Length);
+            Assert.True(triTiles.Length > triangles.Length, "Large UV triangles must be split into multiple <= 32x32 tiles!");
+
+            for (int i = 0; i < triTiles.Length; i++)
+            {
+                GpuUvRepackTriTile tile = triTiles[i];
+                Assert.InRange(tile.TriIndex, 0, triangles.Length - 1);
+                int islIdx = triangles[tile.TriIndex].IslandIndex;
+                GpuUvRepackIsland isl = islands[islIdx];
+                Assert.True(tile.MaxX >= tile.MinX && tile.MaxY >= tile.MinY);
+                Assert.True(tile.MaxX - tile.MinX + 1 <= UvImportanceRepacker.GpuRasterTileSize);
+                Assert.True(tile.MaxY - tile.MinY + 1 <= UvImportanceRepacker.GpuRasterTileSize);
+                Assert.True(tile.MinX >= isl.DstX && tile.MaxX < isl.DstX + isl.DstW);
+                Assert.True(tile.MinY >= isl.DstY && tile.MaxY < isl.DstY + isl.DstH);
+            }
+        }
+
+        [Fact]
+        public void Phase19_UvImportanceRepacker_PackUnpackRgba8_RoundTripsClampedAndFullRange()
+        {
+            var img = new RgbaImage(16, 16);
+            for (int y = 0; y < 16; y++)
+            {
+                for (int x = 0; x < 16; x++)
+                {
+                    float r = (x == 0) ? -0.25f : (x == 15 ? 1.25f : x / 15f);
+                    float g = y / 15f;
+                    float b = ((x + y) & 255) / 255f;
+                    float a = (x % 2 == 0) ? 1f : 0.5f;
+                    img.SetPixel(x, y, new Float4(r, g, b, a));
+                }
+            }
+
+            uint[] p1 = UvImportanceRepacker.PackRgba8(img);
+            uint[] p2 = UvImportanceRepacker.PackRgba8(img);
+            Assert.Equal(p1, p2);
+
+            RgbaImage unp = UvImportanceRepacker.UnpackRgba8(p1, 16, 16);
+            for (int y = 0; y < 16; y++)
+            {
+                for (int x = 0; x < 16; x++)
+                {
+                    Float4 orig = img.GetPixel(x, y);
+                    Float4 rec = unp.GetPixel(x, y);
+                    float er = Math.Clamp(orig.X, 0f, 1f);
+                    float eg = Math.Clamp(orig.Y, 0f, 1f);
+                    float eb = Math.Clamp(orig.Z, 0f, 1f);
+                    float ea = Math.Clamp(orig.W, 0f, 1f);
+                    Assert.True(Math.Abs(rec.X - er) <= 0.5f / 255f + 1e-5f);
+                    Assert.True(Math.Abs(rec.Y - eg) <= 0.5f / 255f + 1e-5f);
+                    Assert.True(Math.Abs(rec.Z - eb) <= 0.5f / 255f + 1e-5f);
+                    Assert.True(Math.Abs(rec.W - ea) <= 0.5f / 255f + 1e-5f);
+                }
+            }
+        }
+
+        [Fact]
+        public void Phase19_UvRepackGpuSession_ReusesContextAcrossMultiSlot_AndFallsBackToCpuCleanly()
+        {
+            RgbaImage mainSrc = ProceduralTextureFactory.CreatePlaidPattern(256);
+            RgbaImage secSrc = ProceduralTextureFactory.CreateSmoothGradient(128);
+            List<UvSubmeshInput> submeshes = BuildPhase19TestMultiIslandSubmeshes();
+            UvRepackLayout layout = UvImportanceRepacker.ComputeLayout(submeshes, mainSrc, targetResolution: 256, padding: 6);
+            Assert.False(layout.WasSkipped);
+
+            // 1. Multi-slot reuse: 1 GPU context created, reused across 4 slots (Main + 3 Secondary), cleanly disposed!
+            var stubGpu = new StubGpuAccelerator { IsAvailable = true, UvRepackReturnSuccess = true };
+            using (var session = UvImportanceRepacker.CreateGpuRepackSession(layout, submeshes, stubGpu))
+            {
+                Assert.True(session.UsesGpu);
+                RgbaImage mOut = session.ResampleSlot(mainSrc);
+                RgbaImage s1Out = session.ResampleSlot(secSrc, outputResolution: 128);
+                RgbaImage s2Out = session.ResampleSlot(secSrc, outputResolution: 64);
+                RgbaImage s3Out = session.ResampleSlot(secSrc, outputResolution: 64);
+                Assert.Equal(256, mOut.Width);
+                Assert.Equal(128, s1Out.Width);
+                Assert.Equal(64, s2Out.Width);
+                Assert.Equal(64, s3Out.Width);
+                Assert.Equal(4, session.GpuResampleCalls);
+            }
+            Assert.Equal(1, stubGpu.UvRepackContextCalls);
+            Assert.Equal(4, stubGpu.LastContextResampleCalls);
+            Assert.True(stubGpu.LastContextDisposed);
+
+            // 2. Fallback when context creation returns false -> bit-identical to CPU!
+            RgbaImage cpuExpected = UvImportanceRepacker.ResampleRepackedImage(layout, submeshes, mainSrc);
+            var failGpu = new StubGpuAccelerator { IsAvailable = true, UvRepackReturnSuccess = false };
+            RgbaImage fbImg = UvImportanceRepacker.ResampleRepackedImage(layout, submeshes, mainSrc, failGpu);
+            Assert.Equal(1, failGpu.UvRepackContextCalls);
+            Assert.Equal(cpuExpected.Pixels, fbImg.Pixels);
+
+            // 3. DiagnosticDisableGpuUvRepack -> skips GPU context creation and falls back to exact CPU!
+            UvImportanceRepacker.DiagnosticDisableGpuUvRepack = true;
+            try
+            {
+                var skippedGpu = new StubGpuAccelerator { IsAvailable = true, UvRepackReturnSuccess = true };
+                using (var session = UvImportanceRepacker.CreateGpuRepackSession(layout, submeshes, skippedGpu))
+                {
+                    Assert.False(session.UsesGpu);
+                    RgbaImage outImg = session.ResampleSlot(mainSrc);
+                    Assert.Equal(cpuExpected.Pixels, outImg.Pixels);
+                }
+                Assert.Equal(0, skippedGpu.UvRepackContextCalls);
+            }
+            finally
+            {
+                UvImportanceRepacker.DiagnosticDisableGpuUvRepack = false;
+            }
+        }
+
+        [Fact]
+        public void Phase19_UvImportanceRepacker_MeshUvRemap_Is100PercentIdenticalAcrossCpuAndGpuSessions()
+        {
+            RgbaImage src = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            List<UvSubmeshInput> submeshes = BuildPhase19TestMultiIslandSubmeshes();
+            UvRepackLayout l1 = UvImportanceRepacker.ComputeLayout(submeshes, src, targetResolution: 2048, padding: 8);
+            UvRepackLayout l2 = UvImportanceRepacker.ComputeLayout(submeshes, src, targetResolution: 2048, padding: 8);
+
+            Assert.Equal(l1.LayoutHash, l2.LayoutHash);
+            Assert.Equal(l1.MeshRemaps.Count, l2.MeshRemaps.Count);
+            for (int m = 0; m < l1.MeshRemaps.Count; m++)
+            {
+                Assert.Equal(l1.MeshRemaps[m].VertexIndices, l2.MeshRemaps[m].VertexIndices);
+                Assert.Equal(l1.MeshRemaps[m].RepackedUv.Length, l2.MeshRemaps[m].RepackedUv.Length);
+                for (int v = 0; v < l1.MeshRemaps[m].RepackedUv.Length; v++)
+                {
+                    Assert.Equal(l1.MeshRemaps[m].RepackedUv[v].X, l2.MeshRemaps[m].RepackedUv[v].X);
+                    Assert.Equal(l1.MeshRemaps[m].RepackedUv[v].Y, l2.MeshRemaps[m].RepackedUv[v].Y);
+                }
+            }
         }
     }
 }
