@@ -1,0 +1,761 @@
+// TexZero NDMF Phase 18: 100% Deterministic GPU ComputeShader for AdaptiveVqBc1
+// - Full D x 8 exact D4 symmetry nearest-neighbor search (no canonical D4 approximation)
+// - Mathematically exact D4-invariant 3D-mean lower bound pruning
+// - Fixed-point integer InterlockedAdd M-step (100% associative/commutative -> 100% bit-deterministic)
+// - GPU BC1/DXT1 dictionary block encoding (PCA + 2-iter ALS + RGB565 + optimal selectors)
+// - Race-free 2-pass checkerboard boundary-aware assignment over all D x 8 exact BC1 dictionary entries
+
+#pragma kernel AvqComputeCentroidMeans
+#pragma kernel AvqClearAccum
+#pragma kernel AvqAssignD4Exact
+#pragma kernel AvqFinalizeCentroids
+#pragma kernel AvqEncodeDictBc1AndDecode
+#pragma kernel AvqBoundaryRefineCheckerboard
+
+struct GpuBlockBoundaryMeta
+{
+    int TopNeighborIdx;
+    int LeftNeighborIdx;
+    uint ParityAndFlags;
+    uint Reserved;
+};
+
+static const float kSqrtWeightR = 1.095445115f;    // sqrt(1.2)
+static const float kSqrtWeightG = 1.414213562f;    // sqrt(2.0)
+static const float kSqrtWeightB = 0.894427191f;    // sqrt(0.8)
+static const float kInvSqrtWeightR = 0.912870929f; // 1 / sqrt(1.2)
+static const float kInvSqrtWeightG = 0.707106781f; // 1 / sqrt(2.0)
+static const float kInvSqrtWeightB = 1.118033989f; // 1 / sqrt(0.8)
+static const float kFixedScale = 4096.0f;
+static const float kInvFixedScale = 1.0f / 4096.0f;
+
+uint _TotalBlocks;
+uint _DictSize;
+uint _UseD4;
+uint _HasPunchthrough;
+uint _DoAccumulate;
+uint _PassParity;
+float _BoundaryWeight;
+
+StructuredBuffer<float> _RawWeightedBlocks;
+StructuredBuffer<float> _RawBlockAlpha;
+StructuredBuffer<GpuBlockBoundaryMeta> _BoundaryMeta;
+StructuredBuffer<uint> _InBlockKeys;
+
+RWStructuredBuffer<float> _Centroids;
+RWStructuredBuffer<float4> _CentroidMeans;
+RWStructuredBuffer<uint> _BlockKeys;
+RWStructuredBuffer<uint> _OutBlockKeys;
+RWStructuredBuffer<uint> _AccumRgb;
+RWStructuredBuffer<uint> _AccumAlpha;
+RWStructuredBuffer<uint> _ClusterCounts;
+RWStructuredBuffer<uint> _DictWords;
+RWStructuredBuffer<float> _DictDecodedW;
+RWStructuredBuffer<uint> _DictHasHole;
+
+uint D4ForwardIdx(uint sym, uint pk)
+{
+    uint lx = pk & 3u;
+    uint ly = pk >> 2u;
+    uint sx = ((sym & 1u) != 0u) ? (3u - lx) : lx;
+    uint sy = ((sym & 2u) != 0u) ? (3u - ly) : ly;
+    uint rx = ((sym & 4u) != 0u) ? sy : sx;
+    uint ry = ((sym & 4u) != 0u) ? sx : sy;
+    return (ry << 2u) | rx;
+}
+
+float3 LoadFloat3RO(StructuredBuffer<float> buf, uint off)
+{
+    return float3(buf[off], buf[off + 1u], buf[off + 2u]);
+}
+
+float3 LoadFloat3RW(RWStructuredBuffer<float> buf, uint off)
+{
+    return float3(buf[off], buf[off + 1u], buf[off + 2u]);
+}
+
+uint PackRgb565(float3 col)
+{
+    uint r5 = (uint)clamp(floor(saturate(col.x) * 31.0f + 0.5f), 0.0f, 31.0f);
+    uint g6 = (uint)clamp(floor(saturate(col.y) * 63.0f + 0.5f), 0.0f, 63.0f);
+    uint b5 = (uint)clamp(floor(saturate(col.z) * 31.0f + 0.5f), 0.0f, 31.0f);
+    return (r5 << 11u) | (g6 << 5u) | b5;
+}
+
+float3 UnpackRgb565(uint c)
+{
+    float r = (float)((c >> 11u) & 31u) * (1.0f / 31.0f);
+    float g = (float)((c >> 5u) & 63u) * (1.0f / 63.0f);
+    float b = (float)(c & 31u) * (1.0f / 31.0f);
+    return float3(r, g, b);
+}
+
+// =========================================================================================
+// Kernel 1: Precompute 3D weighted means of current centroids for exact D4-invariant pruning
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void AvqComputeCentroidMeans(uint3 tid : SV_DispatchThreadID)
+{
+    uint c = tid.x;
+    if (c >= _DictSize) return;
+
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    uint baseOff = c * 48u;
+    [unroll]
+    for (uint k = 0u; k < 16u; k++)
+    {
+        sum += LoadFloat3RW(_Centroids, baseOff + k * 3u);
+    }
+    _CentroidMeans[c] = float4(sum * (1.0f / 16.0f), 0.0f);
+}
+
+// =========================================================================================
+// Kernel 2: Clear fixed-point integer accumulators and cluster counts
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void AvqClearAccum(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    if (idx < _DictSize * 48u)
+    {
+        _AccumRgb[idx] = 0u;
+    }
+    if (idx < _DictSize * 16u)
+    {
+        _AccumAlpha[idx] = 0u;
+    }
+    if (idx < _DictSize)
+    {
+        _ClusterCounts[idx] = 0u;
+    }
+}
+
+// =========================================================================================
+// Kernel 3: Full D x 8 Exact D4 Nearest-Neighbor Search + Fixed-Point Atomic M-Step
+// =========================================================================================
+groupshared float3 gs_cenPix[16][16];
+groupshared float3 gs_cenMean[16];
+groupshared uint gs_cenHole[16];
+
+[numthreads(64, 1, 1)]
+void AvqAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
+{
+    uint b = tid.x;
+    bool valid = (b < _TotalBlocks);
+
+    float3 blk[16];
+    float3 meanB = float3(0.0f, 0.0f, 0.0f);
+    if (valid)
+    {
+        uint bOff = b * 48u;
+        [unroll]
+        for (uint k = 0u; k < 16u; k++)
+        {
+            float3 p = LoadFloat3RO(_RawWeightedBlocks, bOff + k * 3u);
+            blk[k] = p;
+            meanB += p;
+        }
+        meanB *= (1.0f / 16.0f);
+    }
+
+    float bestErr = 1e30f;
+    uint bestKey = 0xFFFFFFFFu;
+    uint symCount = (_UseD4 != 0u) ? 8u : 1u;
+
+    [loop]
+    for (uint baseC = 0u; baseC < _DictSize; baseC += 16u)
+    {
+        // Uniform coalesced load of up to 16 centroids (256 pixels = 4 pixels/thread)
+        [unroll]
+        for (uint step = 0u; step < 4u; step++)
+        {
+            uint flat = gtid + step * 64u;
+            uint tc = flat >> 4u;
+            uint pk = flat & 15u;
+            uint c = baseC + tc;
+            if (c < _DictSize)
+            {
+                uint cOff = (c * 16u + pk) * 3u;
+                gs_cenPix[tc][pk] = LoadFloat3RW(_Centroids, cOff);
+            }
+        }
+        if (gtid < 16u)
+        {
+            uint c = baseC + gtid;
+            gs_cenMean[gtid] = (c < _DictSize) ? _CentroidMeans[c].xyz : float3(0.0f, 0.0f, 0.0f);
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (valid)
+        {
+            uint tileLen = min(16u, _DictSize - baseC);
+            [loop]
+            for (uint tc = 0u; tc < tileLen; tc++)
+            {
+                // Mathematically exact D4-invariant 3D-mean lower bound (0.00 dB loss!)
+                float3 dm = meanB - gs_cenMean[tc];
+                float lb = 16.0f * dot(dm, dm);
+                if (lb > bestErr * 1.0001f + 1e-6f) continue;
+
+                uint c = baseC + tc;
+                [loop]
+                for (uint sym = 0u; sym < symCount; sym++)
+                {
+                    float err = 0.0f;
+                    [unroll]
+                    for (uint pk = 0u; pk < 8u; pk++)
+                    {
+                        uint ck = (_UseD4 != 0u) ? D4ForwardIdx(sym, pk) : pk;
+                        float3 d = blk[pk] - gs_cenPix[tc][ck];
+                        err += dot(d, d);
+                    }
+                    if (err > bestErr) continue;
+
+                    [unroll]
+                    for (uint pk2 = 8u; pk2 < 16u; pk2++)
+                    {
+                        uint ck = (_UseD4 != 0u) ? D4ForwardIdx(sym, pk2) : pk2;
+                        float3 d = blk[pk2] - gs_cenPix[tc][ck];
+                        err += dot(d, d);
+                    }
+
+                    uint key = (c << 3u) | sym;
+                    if (err < bestErr || (err == bestErr && key < bestKey))
+                    {
+                        bestErr = err;
+                        bestKey = key;
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (valid)
+    {
+        if (bestKey == 0xFFFFFFFFu) bestKey = 0u;
+        _BlockKeys[b] = bestKey;
+
+        if (_DoAccumulate != 0u)
+        {
+            uint bestC = bestKey >> 3u;
+            uint bestSym = bestKey & 7u;
+            InterlockedAdd(_ClusterCounts[bestC], 1u);
+
+            uint cRgbBase = bestC * 48u;
+            uint cAlpBase = bestC * 16u;
+            uint bAlpBase = b * 16u;
+            [unroll]
+            for (uint pk = 0u; pk < 16u; pk++)
+            {
+                uint ck = (_UseD4 != 0u) ? D4ForwardIdx(bestSym, pk) : pk;
+                uint aOff = cRgbBase + ck * 3u;
+                float3 p = blk[pk];
+                uint qr = (uint)floor(clamp(p.x, 0.0f, 1.5f) * kFixedScale + 0.5f);
+                uint qg = (uint)floor(clamp(p.y, 0.0f, 1.5f) * kFixedScale + 0.5f);
+                uint qb = (uint)floor(clamp(p.z, 0.0f, 1.5f) * kFixedScale + 0.5f);
+                InterlockedAdd(_AccumRgb[aOff], qr);
+                InterlockedAdd(_AccumRgb[aOff + 1u], qg);
+                InterlockedAdd(_AccumRgb[aOff + 2u], qb);
+
+                if (_HasPunchthrough != 0u)
+                {
+                    uint qa = (uint)floor(saturate(_RawBlockAlpha[bAlpBase + pk]) * kFixedScale + 0.5f);
+                    InterlockedAdd(_AccumAlpha[cAlpBase + ck], qa);
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================================
+// Kernel 4: Finalize Centroids from Fixed-Point Integer Accumulators
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void AvqFinalizeCentroids(uint3 tid : SV_DispatchThreadID)
+{
+    uint c = tid.x;
+    if (c >= _DictSize) return;
+
+    uint cnt = _ClusterCounts[c];
+    if (cnt == 0u) return;
+
+    float inv = kInvFixedScale / (float)cnt;
+    uint baseOff = c * 48u;
+    [loop]
+    for (uint d = 0u; d < 48u; d++)
+    {
+        _Centroids[baseOff + d] = (float)_AccumRgb[baseOff + d] * inv;
+    }
+}
+
+// =========================================================================================
+// Kernel 5: Encode Dictionary Centroids to 64-bit BC1 & Decode Exact Weighted RGB for Boundary Pass
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void AvqEncodeDictBc1AndDecode(uint3 tid : SV_DispatchThreadID)
+{
+    uint c = tid.x;
+    if (c >= _DictSize) return;
+
+    uint baseOff = c * 48u;
+    uint cnt = _ClusterCounts[c];
+    float invA = (cnt > 0u) ? (kInvFixedScale / (float)cnt) : 0.0f;
+
+    float3 rgb[16];
+    float alp[16];
+
+    bool hasTransparent = false;
+    uint opaqueCount = 0u;
+    float3 meanCol = float3(0.0f, 0.0f, 0.0f);
+    float3 minCol = float3(1.0f, 1.0f, 1.0f);
+    float3 maxCol = float3(0.0f, 0.0f, 0.0f);
+
+    [unroll]
+    for (uint i = 0u; i < 16u; i++)
+    {
+        float3 wp = LoadFloat3RW(_Centroids, baseOff + i * 3u);
+        float3 col = saturate(float3(wp.x * kInvSqrtWeightR, wp.y * kInvSqrtWeightG, wp.z * kInvSqrtWeightB));
+        float a = (_HasPunchthrough != 0u && cnt > 0u) ? saturate((float)_AccumAlpha[c * 16u + i] * invA) : 1.0f;
+        rgb[i] = col;
+        alp[i] = a;
+
+        if (_HasPunchthrough != 0u && a < 0.5f)
+        {
+            hasTransparent = true;
+        }
+        else
+        {
+            meanCol += col;
+            minCol = min(minCol, col);
+            maxCol = max(maxCol, col);
+            opaqueCount++;
+        }
+    }
+
+    uint w0 = 0u;
+    uint w1 = 0u;
+
+    if (opaqueCount == 0u)
+    {
+        w0 = 0u;
+        w1 = 0xFFFFFFFFu;
+    }
+    else
+    {
+        meanCol /= (float)opaqueCount;
+        float3 axis = maxCol - minCol;
+        float aLen = length(axis);
+
+        if (aLen < 1e-6f)
+        {
+            uint cSolid = PackRgb565(meanCol);
+            w0 = cSolid | (cSolid << 16u);
+            w1 = 0u;
+            if (hasTransparent)
+            {
+                [unroll]
+                for (uint k = 0u; k < 16u; k++)
+                {
+                    if (alp[k] < 0.5f) w1 |= (3u << (k * 2u));
+                }
+            }
+        }
+        else
+        {
+            float cxx = 0.0f, cxy = 0.0f, cxz = 0.0f, cyy = 0.0f, cyz = 0.0f, czz = 0.0f;
+            [unroll]
+            for (uint k = 0u; k < 16u; k++)
+            {
+                if (_HasPunchthrough != 0u && alp[k] < 0.5f) continue;
+                float3 d = rgb[k] - meanCol;
+                cxx += d.x * d.x; cxy += d.x * d.y; cxz += d.x * d.z;
+                cyy += d.y * d.y; cyz += d.y * d.z; czz += d.z * d.z;
+            }
+
+            axis /= aLen;
+            [unroll]
+            for (uint it = 0u; it < 4u; it++)
+            {
+                float3 nxt = float3(
+                    cxx * axis.x + cxy * axis.y + cxz * axis.z,
+                    cxy * axis.x + cyy * axis.y + cyz * axis.z,
+                    cxz * axis.x + cyz * axis.y + czz * axis.z);
+                float nl = length(nxt);
+                if (nl < 1e-8f) break;
+                axis = nxt / nl;
+            }
+
+            float minProj = 1e30f;
+            float maxProj = -1e30f;
+            uint minIdx = 0u;
+            uint maxIdx = 0u;
+            [unroll]
+            for (uint k2 = 0u; k2 < 16u; k2++)
+            {
+                if (_HasPunchthrough != 0u && alp[k2] < 0.5f) continue;
+                float proj = dot(rgb[k2] - meanCol, axis);
+                if (proj < minProj) { minProj = proj; minIdx = k2; }
+                if (proj > maxProj) { maxProj = proj; maxIdx = k2; }
+            }
+
+            float3 e0 = rgb[maxIdx];
+            float3 e1 = rgb[minIdx];
+
+            // 2 iterations of alternating least squares endpoint refinement
+            [loop]
+            for (uint refIt = 0u; refIt < 2u; refIt++)
+            {
+                float3 p2 = hasTransparent ? (0.5f * (e0 + e1)) : ((2.0f * e0 + e1) * (1.0f / 3.0f));
+                float3 p3 = (e0 + 2.0f * e1) * (1.0f / 3.0f);
+
+                float a00 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+                float3 b0 = float3(0.0f, 0.0f, 0.0f);
+                float3 b1 = float3(0.0f, 0.0f, 0.0f);
+
+                [unroll]
+                for (uint k3 = 0u; k3 < 16u; k3++)
+                {
+                    if (_HasPunchthrough != 0u && alp[k3] < 0.5f) continue;
+                    float3 col = rgb[k3];
+                    float3 d0v = col - e0; float d0 = dot(d0v, d0v);
+                    float3 d1v = col - e1; float d1 = dot(d1v, d1v);
+                    float3 d2v = col - p2; float d2 = dot(d2v, d2v);
+                    uint bestSel = 0u;
+                    float bestD = d0;
+                    if (d1 < bestD) { bestD = d1; bestSel = 1u; }
+                    if (d2 < bestD) { bestD = d2; bestSel = 2u; }
+                    if (!hasTransparent)
+                    {
+                        float3 d3v = col - p3; float d3 = dot(d3v, d3v);
+                        if (d3 < bestD) bestSel = 3u;
+                    }
+
+                    float wt1 = 0.0f;
+                    if (hasTransparent)
+                    {
+                        wt1 = (bestSel == 0u) ? 0.0f : ((bestSel == 1u) ? 1.0f : 0.5f);
+                    }
+                    else
+                    {
+                        wt1 = (bestSel == 0u) ? 0.0f : ((bestSel == 1u) ? 1.0f : ((bestSel == 2u) ? (1.0f / 3.0f) : (2.0f / 3.0f)));
+                    }
+                    float wt0 = 1.0f - wt1;
+                    a00 += wt0 * wt0;
+                    a01 += wt0 * wt1;
+                    a11 += wt1 * wt1;
+                    b0 += wt0 * col;
+                    b1 += wt1 * col;
+                }
+
+                float det = a00 * a11 - a01 * a01;
+                if (abs(det) >= 1e-6f)
+                {
+                    float invDet = 1.0f / det;
+                    e0 = saturate((a11 * b0 - a01 * b1) * invDet);
+                    e1 = saturate((-a01 * b0 + a00 * b1) * invDet);
+                }
+            }
+
+            uint c0 = PackRgb565(e0);
+            uint c1 = PackRgb565(e1);
+            if (hasTransparent)
+            {
+                if (c0 > c1) { uint tmp = c0; c0 = c1; c1 = tmp; }
+            }
+            else
+            {
+                if (c0 < c1) { uint tmp = c0; c0 = c1; c1 = tmp; }
+            }
+
+            if (!hasTransparent && c0 == c1)
+            {
+                w0 = c0 | (c1 << 16u);
+                w1 = 0u;
+            }
+            else
+            {
+                float3 p0 = UnpackRgb565(c0);
+                float3 p1 = UnpackRgb565(c1);
+                float3 p2 = (c0 > c1) ? ((2.0f * p0 + p1) * (1.0f / 3.0f)) : (0.5f * (p0 + p1));
+                float3 p3 = (c0 > c1) ? ((p0 + 2.0f * p1) * (1.0f / 3.0f)) : float3(0.0f, 0.0f, 0.0f);
+
+                uint mask = 0u;
+                [unroll]
+                for (uint k4 = 0u; k4 < 16u; k4++)
+                {
+                    if (hasTransparent && alp[k4] < 0.5f)
+                    {
+                        mask |= (3u << (k4 * 2u));
+                        continue;
+                    }
+                    float3 col = rgb[k4];
+                    float3 d0v = col - p0; float d0 = dot(d0v, d0v);
+                    float3 d1v = col - p1; float d1 = dot(d1v, d1v);
+                    float3 d2v = col - p2; float d2 = dot(d2v, d2v);
+                    uint bestSel = 0u;
+                    float bestD = d0;
+                    if (d1 < bestD) { bestD = d1; bestSel = 1u; }
+                    if (d2 < bestD) { bestD = d2; bestSel = 2u; }
+                    if (!hasTransparent)
+                    {
+                        float3 d3v = col - p3; float d3 = dot(d3v, d3v);
+                        if (d3 < bestD) bestSel = 3u;
+                    }
+                    mask |= (bestSel << (k4 * 2u));
+                }
+                w0 = c0 | (c1 << 16u);
+                w1 = mask;
+            }
+        }
+    }
+
+    _DictWords[c * 2u] = w0;
+    _DictWords[c * 2u + 1u] = w1;
+
+    // Decode exact quantized BC1 block into weighted RGB + 3D mean + punchthrough hole flag
+    uint dc0 = w0 & 0xFFFFu;
+    uint dc1 = w0 >> 16u;
+    float3 dp0 = UnpackRgb565(dc0);
+    float3 dp1 = UnpackRgb565(dc1);
+    float3 dp2 = (dc0 > dc1) ? ((2.0f * dp0 + dp1) * (1.0f / 3.0f)) : (0.5f * (dp0 + dp1));
+    float3 dp3 = (dc0 > dc1) ? ((dp0 + 2.0f * dp1) * (1.0f / 3.0f)) : float3(0.0f, 0.0f, 0.0f);
+
+    float3 wSum = float3(0.0f, 0.0f, 0.0f);
+    uint holeFlag = 0u;
+    [unroll]
+    for (uint k5 = 0u; k5 < 16u; k5++)
+    {
+        uint sel = (w1 >> (k5 * 2u)) & 3u;
+        float3 dc = (sel == 0u) ? dp0 : ((sel == 1u) ? dp1 : ((sel == 2u) ? dp2 : dp3));
+        if (dc0 <= dc1 && sel == 3u) holeFlag = 1u;
+        float3 wdc = float3(dc.x * kSqrtWeightR, dc.y * kSqrtWeightG, dc.z * kSqrtWeightB);
+        uint o = baseOff + k5 * 3u;
+        _DictDecodedW[o] = wdc.x;
+        _DictDecodedW[o + 1u] = wdc.y;
+        _DictDecodedW[o + 2u] = wdc.z;
+        wSum += wdc;
+    }
+    _CentroidMeans[c] = float4(wSum * (1.0f / 16.0f), 0.0f);
+    _DictHasHole[c] = holeFlag;
+}
+
+// =========================================================================================
+// Kernel 6: Race-Free 2-Pass Checkerboard Boundary-Aware VQ Assignment (Full D x 8 Exact)
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void AvqBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
+{
+    uint b = tid.x;
+    bool valid = (b < _TotalBlocks);
+
+    uint curKey = valid ? _InBlockKeys[b] : 0u;
+    uint curC = curKey >> 3u;
+    uint curSym = curKey & 7u;
+
+    GpuBlockBoundaryMeta meta;
+    meta.TopNeighborIdx = -1;
+    meta.LeftNeighborIdx = -1;
+    meta.ParityAndFlags = 0u;
+    meta.Reserved = 0u;
+    if (valid) meta = _BoundaryMeta[b];
+
+    bool doRefine = valid && ((meta.ParityAndFlags & 1u) == _PassParity);
+    if (doRefine && _HasPunchthrough != 0u && _DictHasHole[curC] != 0u)
+    {
+        doRefine = false;
+    }
+
+    float3 blk[16];
+    float3 meanB = float3(0.0f, 0.0f, 0.0f);
+    float3 targetWTop[4];
+    float3 targetWLeft[4];
+    bool hasTop = false;
+    bool hasLeft = false;
+    float bestCost = 1e30f;
+    uint bestKey = curKey;
+
+    if (doRefine)
+    {
+        uint bOff = b * 48u;
+        [unroll]
+        for (uint k = 0u; k < 16u; k++)
+        {
+            float3 p = LoadFloat3RO(_RawWeightedBlocks, bOff + k * 3u);
+            blk[k] = p;
+            meanB += p;
+        }
+        meanB *= (1.0f / 16.0f);
+
+        if (meta.TopNeighborIdx >= 0)
+        {
+            hasTop = true;
+            uint tIdx = (uint)meta.TopNeighborIdx;
+            uint tKey = _InBlockKeys[tIdx];
+            uint tC = tKey >> 3u;
+            uint tSym = tKey & 7u;
+            [unroll]
+            for (uint lx = 0u; lx < 4u; lx++)
+            {
+                uint pkBot = 12u + lx;
+                uint tCk = (_UseD4 != 0u) ? D4ForwardIdx(tSym, pkBot) : pkBot;
+                float3 neighDec = LoadFloat3RW(_DictDecodedW, (tC * 16u + tCk) * 3u);
+                float3 neighSrc = LoadFloat3RO(_RawWeightedBlocks, (tIdx * 16u + pkBot) * 3u);
+                targetWTop[lx] = neighDec + (blk[lx] - neighSrc);
+            }
+        }
+
+        if (meta.LeftNeighborIdx >= 0)
+        {
+            hasLeft = true;
+            uint lIdx = (uint)meta.LeftNeighborIdx;
+            uint lKey = _InBlockKeys[lIdx];
+            uint lC = lKey >> 3u;
+            uint lSym = lKey & 7u;
+            [unroll]
+            for (uint ly = 0u; ly < 4u; ly++)
+            {
+                uint pkRight = ly * 4u + 3u;
+                uint lCk = (_UseD4 != 0u) ? D4ForwardIdx(lSym, pkRight) : pkRight;
+                float3 neighDec = LoadFloat3RW(_DictDecodedW, (lC * 16u + lCk) * 3u);
+                float3 neighSrc = LoadFloat3RO(_RawWeightedBlocks, (lIdx * 16u + pkRight) * 3u);
+                targetWLeft[ly] = neighDec + (blk[ly * 4u] - neighSrc);
+            }
+        }
+
+        // Seed bestCost with current assignment for immediate tight 3D-mean lower bound!
+        float initSse = 0.0f;
+        [unroll]
+        for (uint pk0 = 0u; pk0 < 16u; pk0++)
+        {
+            uint ck0 = (_UseD4 != 0u) ? D4ForwardIdx(curSym, pk0) : pk0;
+            float3 d = blk[pk0] - LoadFloat3RW(_DictDecodedW, (curC * 16u + ck0) * 3u);
+            initSse += dot(d, d);
+        }
+        float initBErr = 0.0f;
+        if (hasTop)
+        {
+            [unroll]
+            for (uint lx = 0u; lx < 4u; lx++)
+            {
+                uint ck0 = (_UseD4 != 0u) ? D4ForwardIdx(curSym, lx) : lx;
+                float3 d = LoadFloat3RW(_DictDecodedW, (curC * 16u + ck0) * 3u) - targetWTop[lx];
+                initBErr += dot(d, d);
+            }
+        }
+        if (hasLeft)
+        {
+            [unroll]
+            for (uint ly = 0u; ly < 4u; ly++)
+            {
+                uint pkL = ly * 4u;
+                uint ck0 = (_UseD4 != 0u) ? D4ForwardIdx(curSym, pkL) : pkL;
+                float3 d = LoadFloat3RW(_DictDecodedW, (curC * 16u + ck0) * 3u) - targetWLeft[ly];
+                initBErr += dot(d, d);
+            }
+        }
+        bestCost = initSse + _BoundaryWeight * initBErr;
+    }
+
+    uint symCount = (_UseD4 != 0u) ? 8u : 1u;
+
+    [loop]
+    for (uint baseC = 0u; baseC < _DictSize; baseC += 16u)
+    {
+        [unroll]
+        for (uint step = 0u; step < 4u; step++)
+        {
+            uint flat = gtid + step * 64u;
+            uint tc = flat >> 4u;
+            uint pk = flat & 15u;
+            uint c = baseC + tc;
+            if (c < _DictSize)
+            {
+                uint cOff = (c * 16u + pk) * 3u;
+                gs_cenPix[tc][pk] = LoadFloat3RW(_DictDecodedW, cOff);
+            }
+        }
+        if (gtid < 16u)
+        {
+            uint c = baseC + gtid;
+            gs_cenMean[gtid] = (c < _DictSize) ? _CentroidMeans[c].xyz : float3(0.0f, 0.0f, 0.0f);
+            gs_cenHole[gtid] = (c < _DictSize) ? _DictHasHole[c] : 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (doRefine)
+        {
+            uint tileLen = min(16u, _DictSize - baseC);
+            [loop]
+            for (uint tc = 0u; tc < tileLen; tc++)
+            {
+                if (_HasPunchthrough != 0u && gs_cenHole[tc] != 0u) continue;
+
+                // Exact lower bound: interiorSSE <= totalCost, so 16*||meanB - meanC||^2 <= interiorSSE <= totalCost!
+                float3 dm = meanB - gs_cenMean[tc];
+                if (16.0f * dot(dm, dm) > bestCost * 1.0001f + 1e-6f) continue;
+
+                uint c = baseC + tc;
+                [loop]
+                for (uint sym = 0u; sym < symCount; sym++)
+                {
+                    float sse = 0.0f;
+                    [unroll]
+                    for (uint pk = 0u; pk < 8u; pk++)
+                    {
+                        uint ck = (_UseD4 != 0u) ? D4ForwardIdx(sym, pk) : pk;
+                        float3 d = blk[pk] - gs_cenPix[tc][ck];
+                        sse += dot(d, d);
+                    }
+                    if (sse > bestCost) continue;
+
+                    [unroll]
+                    for (uint pk2 = 8u; pk2 < 16u; pk2++)
+                    {
+                        uint ck = (_UseD4 != 0u) ? D4ForwardIdx(sym, pk2) : pk2;
+                        float3 d = blk[pk2] - gs_cenPix[tc][ck];
+                        sse += dot(d, d);
+                    }
+                    if (sse > bestCost) continue;
+
+                    float bErr = 0.0f;
+                    if (hasTop)
+                    {
+                        [unroll]
+                        for (uint lx = 0u; lx < 4u; lx++)
+                        {
+                            uint ck = (_UseD4 != 0u) ? D4ForwardIdx(sym, lx) : lx;
+                            float3 d = gs_cenPix[tc][ck] - targetWTop[lx];
+                            bErr += dot(d, d);
+                        }
+                    }
+                    if (hasLeft)
+                    {
+                        [unroll]
+                        for (uint ly = 0u; ly < 4u; ly++)
+                        {
+                            uint pkL = ly * 4u;
+                            uint ck = (_UseD4 != 0u) ? D4ForwardIdx(sym, pkL) : pkL;
+                            float3 d = gs_cenPix[tc][ck] - targetWLeft[ly];
+                            bErr += dot(d, d);
+                        }
+                    }
+
+                    float cost = sse + _BoundaryWeight * bErr;
+                    uint key = (c << 3u) | sym;
+                    if (cost < bestCost || (cost == bestCost && key < bestKey))
+                    {
+                        bestCost = cost;
+                        bestKey = key;
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (valid)
+    {
+        _OutBlockKeys[b] = bestKey;
+    }
+}
