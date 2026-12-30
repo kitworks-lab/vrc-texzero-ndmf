@@ -49,6 +49,14 @@ namespace KitWorks.TexZero.Editor
 
         private static int _readSessionDepth;
         private static readonly Dictionary<ReadCacheKey, RgbaImage> _sessionReadCache = new Dictionary<ReadCacheKey, RgbaImage>(32);
+        private static readonly float[] Inv255Lut = BuildInv255Lut();
+
+        private static float[] BuildInv255Lut()
+        {
+            var lut = new float[256];
+            for (int i = 0; i < 256; i++) lut[i] = i * (1f / 255f);
+            return lut;
+        }
 
         /// <summary>
         /// Begins a scoped intra-bake GPU Blit read cache session (single-threaded, ref-counted).
@@ -167,17 +175,19 @@ namespace KitWorks.TexZero.Editor
                     try
                     {
                         tmp.ReadPixels(new Rect(0, 0, readW, readH), 0, 0, false);
-                        tmp.Apply(false, false);
-                        Color[] cols = tmp.GetPixels();
+                        var raw32 = tmp.GetRawTextureData<Color32>();
+                        int pixCount = readW * readH;
                         raw = new RgbaImage(readW, readH);
                         float[] dst = raw.Pixels;
-                        for (int i = 0; i < cols.Length; i++)
+                        float[] lut = Inv255Lut;
+                        for (int i = 0; i < pixCount; i++)
                         {
+                            Color32 c = raw32[i];
                             int o = i * 4;
-                            dst[o] = cols[i].r;
-                            dst[o + 1] = cols[i].g;
-                            dst[o + 2] = cols[i].b;
-                            dst[o + 3] = cols[i].a;
+                            dst[o] = lut[c.r];
+                            dst[o + 1] = lut[c.g];
+                            dst[o + 2] = lut[c.b];
+                            dst[o + 3] = lut[c.a];
                         }
                     }
                     finally

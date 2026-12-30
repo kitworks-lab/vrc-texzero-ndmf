@@ -1462,188 +1462,217 @@ namespace KitWorks.TexZero.Editor
             };
 
             int usedU4 = 0;
-            if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
+            bool resampleSecWithRepack = payload.RepackedUvOnUv0 && plan.RepackLayout != null && plan.RepackSubmeshInputs != null;
+            bool needRepackSession = (payload.UseRepackedUv || resampleSecWithRepack) &&
+                                     plan.RepackLayout != null && !plan.RepackLayout.WasSkipped &&
+                                     plan.RepackSubmeshInputs != null;
+
+            UvRepackGpuSession uvSession = null;
+            try
             {
-                int maxNativeRes = (int)plan.DataTexMaxSourceResolution;
-                int readRes = (payload.UseRepackedUv || maxNativeRes >= 2048) ? 2048 : 1024;
-                var swRead = System.Diagnostics.Stopwatch.StartNew();
-                RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
-                swRead.Stop();
-                breakdown.TextureReadMs += swRead.Elapsed.TotalMilliseconds;
-                if (mainImg == null) return null;
-
-                UvCropRect effectiveCrop = plan.MainUvCrop;
-                bool[] activeTileMask = null;
-
-                var swUv = System.Diagnostics.Stopwatch.StartNew();
-                if (payload.UseRepackedUv && plan.RepackLayout != null && plan.RepackSubmeshInputs != null)
+                if (needRepackSession)
                 {
-                    mainImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg);
-                    effectiveCrop = UvCropRect.Full;
-                    activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(
-                        plan.RepackLayout.RepackedTriangleUvs, UvCropRect.Full);
-                }
-                else if (users != null && users.Count > 0)
-                {
-                    List<Float2> triUvs = TexZeroTextureReader.ExtractActiveSubmeshTriangleUvs(users);
-                    activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(triUvs, effectiveCrop);
-                }
-                swUv.Stop();
-                breakdown.UvRepackMs += swUv.Elapsed.TotalMilliseconds;
-
-                if (plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
-                {
-                    RgbaImage detailSource = (!payload.UseRepackedUv && effectiveCrop.IsCropped)
-                        ? mainImg.CropAndResizeBilinear(effectiveCrop, 256, 256)
-                        : mainImg;
-                    ProceduralMicroDetailAnalysis md = ProceduralMicroDetailAnalyzer.Analyze(
-                        detailSource, plan.ProceduralDetailMode, plan.ProceduralDetailReason);
-                    payload.MicroDetailParams = md.ToShaderParamsVector();
+                    var swCtx = System.Diagnostics.Stopwatch.StartNew();
+                    uvSession = UvImportanceRepacker.CreateGpuRepackSession(
+                        plan.RepackLayout, plan.RepackSubmeshInputs, gpuAccelerator);
+                    swCtx.Stop();
+                    breakdown.UvRepackMs += swCtx.Elapsed.TotalMilliseconds;
                 }
 
-                if (plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024)
+                if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
                 {
-                    var swMain = System.Diagnostics.Stopwatch.StartNew();
-                    YCoCgResidualResult res = YCoCgResidualEncoder.Encode(
-                        mainImg,
-                        prof.ResidualBaseResolution,
-                        prof.ResidualShapeDictSize,
-                        prof.ResidualGainDictSize,
-                        mainBudgetU4 * 16,
-                        effectiveCrop,
-                        activeTileMask,
-                        residualSoftShrink: plan.EnableAntiMosaic ? 0.0055f : 0f,
-                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
-                        adaptiveHighContrastPrecision: !TexZeroPackedShaderBaker.DiagnosticDisableAdaptiveYCoCg,
-                        allowExtendedBudget: true,
-                        maxNativeResolution: maxNativeRes,
-                        gpuAccelerator: gpuAccelerator);
-                    swMain.Stop();
-                    breakdown.YCoCgEncodeMs += swMain.Elapsed.TotalMilliseconds;
-                    payload.MainYCoCgResidual = res;
-                    usedU4 += res.TotalUint4s;
+                    int maxNativeRes = (int)plan.DataTexMaxSourceResolution;
+                    int readRes = (payload.UseRepackedUv || maxNativeRes >= 2048) ? 2048 : 1024;
+                    var swRead = System.Diagnostics.Stopwatch.StartNew();
+                    RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
+                    swRead.Stop();
+                    breakdown.TextureReadMs += swRead.Elapsed.TotalMilliseconds;
+                    if (mainImg == null) return null;
+
+                    UvCropRect effectiveCrop = plan.MainUvCrop;
+                    bool[] activeTileMask = null;
+
+                    var swUv = System.Diagnostics.Stopwatch.StartNew();
+                    if (payload.UseRepackedUv && plan.RepackLayout != null && plan.RepackSubmeshInputs != null)
+                    {
+                        mainImg = uvSession != null
+                            ? uvSession.ResampleSlot(mainImg)
+                            : UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg, gpuAccelerator);
+                        effectiveCrop = UvCropRect.Full;
+                        activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(
+                            plan.RepackLayout.RepackedTriangleUvs, UvCropRect.Full);
+                    }
+                    else if (users != null && users.Count > 0)
+                    {
+                        List<Float2> triUvs = TexZeroTextureReader.ExtractActiveSubmeshTriangleUvs(users);
+                        activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(triUvs, effectiveCrop);
+                    }
+                    swUv.Stop();
+                    breakdown.UvRepackMs += swUv.Elapsed.TotalMilliseconds;
+
+                    if (plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
+                    {
+                        RgbaImage detailSource = (!payload.UseRepackedUv && effectiveCrop.IsCropped)
+                            ? mainImg.CropAndResizeBilinear(effectiveCrop, 256, 256)
+                            : mainImg;
+                        ProceduralMicroDetailAnalysis md = ProceduralMicroDetailAnalyzer.Analyze(
+                            detailSource, plan.ProceduralDetailMode, plan.ProceduralDetailReason);
+                        payload.MicroDetailParams = md.ToShaderParamsVector();
+                    }
+
+                    if (plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024)
+                    {
+                        var swMain = System.Diagnostics.Stopwatch.StartNew();
+                        YCoCgResidualResult res = YCoCgResidualEncoder.Encode(
+                            mainImg,
+                            prof.ResidualBaseResolution,
+                            prof.ResidualShapeDictSize,
+                            prof.ResidualGainDictSize,
+                            mainBudgetU4 * 16,
+                            effectiveCrop,
+                            activeTileMask,
+                            residualSoftShrink: plan.EnableAntiMosaic ? 0.0055f : 0f,
+                            boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
+                            adaptiveHighContrastPrecision: !TexZeroPackedShaderBaker.DiagnosticDisableAdaptiveYCoCg,
+                            allowExtendedBudget: true,
+                            maxNativeResolution: maxNativeRes,
+                            gpuAccelerator: gpuAccelerator);
+                        swMain.Stop();
+                        breakdown.YCoCgEncodeMs += swMain.Elapsed.TotalMilliseconds;
+                        payload.MainYCoCgResidual = res;
+                        usedU4 += res.TotalUint4s;
+                    }
+                    else if (plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024)
+                    {
+                        var swMain = System.Diagnostics.Stopwatch.StartNew();
+                        AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(
+                            mainImg,
+                            prof.AdaptiveVqDictSize,
+                            mainBudgetU4 * 16,
+                            effectiveCrop,
+                            activeTileMask,
+                            useD4Symmetry: true,
+                            boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
+                            allowExtendedBudget: true,
+                            maxNativeResolution: maxNativeRes,
+                            gpuAccelerator: gpuAccelerator);
+                        swMain.Stop();
+                        breakdown.AvqEncodeMs += swMain.Elapsed.TotalMilliseconds;
+                        payload.MainAdaptiveVqBc1 = avq;
+                        usedU4 += avq.TotalUint4s;
+                    }
                 }
-                else if (plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024)
+
+                // Encode secondary slots into remaining DataTexture budget (reusing uvSession coverage map on GPU!)
+                int remainingSlots = plan.BakedSecondarySlots.Count;
+                for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
                 {
-                    var swMain = System.Diagnostics.Stopwatch.StartNew();
-                    AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(
-                        mainImg,
-                        prof.AdaptiveVqDictSize,
-                        mainBudgetU4 * 16,
-                        effectiveCrop,
-                        activeTileMask,
-                        useD4Symmetry: true,
-                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
-                        allowExtendedBudget: true,
-                        maxNativeResolution: maxNativeRes,
-                        gpuAccelerator: gpuAccelerator);
-                    swMain.Stop();
-                    breakdown.AvqEncodeMs += swMain.Elapsed.TotalMilliseconds;
-                    payload.MainAdaptiveVqBc1 = avq;
-                    usedU4 += avq.TotalUint4s;
+                    TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
+                    int availU4 = Math.Max(0, hardMaxU4 - usedU4 - 16);
+                    int slotBudgetU4 = Math.Max(64, availU4 / Math.Max(1, remainingSlots));
+                    remainingSlots--;
+                    if (availU4 < 64) break;
+
+                    if (sp.IsNormalMap && sp.PropertyName == "_BumpMap")
+                    {
+                        int nReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
+                        var swR = System.Diagnostics.Stopwatch.StartNew();
+                        RgbaImage nImg = TexZeroTextureReader.ReadNormalImage(sp.Texture, nReadRes);
+                        swR.Stop();
+                        breakdown.TextureReadMs += swR.Elapsed.TotalMilliseconds;
+                        if (nImg != null)
+                        {
+                            if (resampleSecWithRepack)
+                            {
+                                var swU = System.Diagnostics.Stopwatch.StartNew();
+                                nImg = uvSession != null
+                                    ? uvSession.ResampleSlot(nImg, outputResolution: sp.TargetResolution)
+                                    : UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, nImg, gpuAccelerator, sp.TargetResolution);
+                                swU.Stop();
+                                breakdown.UvRepackMs += swU.Elapsed.TotalMilliseconds;
+                            }
+                            var swS = System.Diagnostics.Stopwatch.StartNew();
+                            PackedNormalBc5Result normBc5 = SecondarySlotEncoder.EncodeNormalBc5(
+                                nImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4), gpuAccelerator: gpuAccelerator);
+                            swS.Stop();
+                            breakdown.SecondaryBc5Bc1Ms += swS.Elapsed.TotalMilliseconds;
+                            payload.BumpMapBc5 = normBc5;
+                            usedU4 += normBc5.TotalUint4s + 2;
+                        }
+                    }
+                    else if (sp.IsColorBc1)
+                    {
+                        int cReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
+                        var swR = System.Diagnostics.Stopwatch.StartNew();
+                        RgbaImage cImg = TexZeroTextureReader.ReadRgbaImage(sp.Texture, cReadRes);
+                        swR.Stop();
+                        breakdown.TextureReadMs += swR.Elapsed.TotalMilliseconds;
+                        if (cImg != null)
+                        {
+                            if (resampleSecWithRepack)
+                            {
+                                var swU = System.Diagnostics.Stopwatch.StartNew();
+                                cImg = uvSession != null
+                                    ? uvSession.ResampleSlot(cImg, outputResolution: sp.TargetResolution)
+                                    : UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, cImg, gpuAccelerator, sp.TargetResolution);
+                                swU.Stop();
+                                breakdown.UvRepackMs += swU.Elapsed.TotalMilliseconds;
+                            }
+                            var swS = System.Diagnostics.Stopwatch.StartNew();
+                            BlockBC1Result bc1Col = BlockBC1Encoder.Encode(
+                                cImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16, gpuAccelerator: gpuAccelerator);
+                            swS.Stop();
+                            breakdown.SecondaryBc5Bc1Ms += swS.Elapsed.TotalMilliseconds;
+                            switch (sp.PropertyName)
+                            {
+                                case "_EmissionMap": payload.EmissionMap = bc1Col; break;
+                                case "_ShadowColorTex": payload.ShadowColorTex = bc1Col; break;
+                                case "_RimColorTex": payload.RimColorTex = bc1Col; break;
+                                case "_BacklightColorTex": payload.BacklightColorTex = bc1Col; break;
+                            }
+                            usedU4 += bc1Col.TotalUint4s + 1;
+                        }
+                    }
+                    else if (sp.IsMask4Bit)
+                    {
+                        int mReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
+                        var swR = System.Diagnostics.Stopwatch.StartNew();
+                        RgbaImage mImg = TexZeroTextureReader.ReadLinearMaskImage(sp.Texture, mReadRes);
+                        swR.Stop();
+                        breakdown.TextureReadMs += swR.Elapsed.TotalMilliseconds;
+                        if (mImg != null)
+                        {
+                            if (resampleSecWithRepack)
+                            {
+                                var swU = System.Diagnostics.Stopwatch.StartNew();
+                                mImg = uvSession != null
+                                    ? uvSession.ResampleSlot(mImg, outputResolution: sp.TargetResolution)
+                                    : UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mImg, gpuAccelerator, sp.TargetResolution);
+                                swU.Stop();
+                                breakdown.UvRepackMs += swU.Elapsed.TotalMilliseconds;
+                            }
+                            var swS = System.Diagnostics.Stopwatch.StartNew();
+                            PackedMask4BitResult mask = SecondarySlotEncoder.EncodeMask4Bit(sp.PropertyName, mImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4));
+                            swS.Stop();
+                            breakdown.SecondaryBc5Bc1Ms += swS.Elapsed.TotalMilliseconds;
+                            switch (sp.PropertyName)
+                            {
+                                case "_AlphaMask": payload.AlphaMask = mask; break;
+                                case "_EmissionBlendMask": payload.EmissionBlendMask = mask; break;
+                                case "_ShadowStrengthMask": payload.ShadowStrengthMask = mask; break;
+                                case "_OutlineWidthMask": payload.OutlineWidthMask = mask; break;
+                                case "_RimColorTex": payload.RimColorMask = mask; break;
+                                case "_MatCapBlendMask": payload.MatCapBlendMask = mask; break;
+                                case "_BacklightColorTex": payload.BacklightColorMask = mask; break;
+                            }
+                            usedU4 += mask.TotalUint4s + 1;
+                        }
+                    }
                 }
             }
-
-            // Encode secondary slots into remaining DataTexture budget
-            bool resampleSecWithRepack = payload.RepackedUvOnUv0 && plan.RepackLayout != null && plan.RepackSubmeshInputs != null;
-            int remainingSlots = plan.BakedSecondarySlots.Count;
-            for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
+            finally
             {
-                TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
-                int availU4 = Math.Max(0, hardMaxU4 - usedU4 - 16);
-                int slotBudgetU4 = Math.Max(64, availU4 / Math.Max(1, remainingSlots));
-                remainingSlots--;
-                if (availU4 < 64) break;
-
-                if (sp.IsNormalMap && sp.PropertyName == "_BumpMap")
-                {
-                    int nReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
-                    var swR = System.Diagnostics.Stopwatch.StartNew();
-                    RgbaImage nImg = TexZeroTextureReader.ReadNormalImage(sp.Texture, nReadRes);
-                    swR.Stop();
-                    breakdown.TextureReadMs += swR.Elapsed.TotalMilliseconds;
-                    if (nImg != null)
-                    {
-                        if (resampleSecWithRepack)
-                        {
-                            var swU = System.Diagnostics.Stopwatch.StartNew();
-                            nImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, nImg);
-                            swU.Stop();
-                            breakdown.UvRepackMs += swU.Elapsed.TotalMilliseconds;
-                        }
-                        var swS = System.Diagnostics.Stopwatch.StartNew();
-                        PackedNormalBc5Result normBc5 = SecondarySlotEncoder.EncodeNormalBc5(
-                            nImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4), gpuAccelerator: gpuAccelerator);
-                        swS.Stop();
-                        breakdown.SecondaryBc5Bc1Ms += swS.Elapsed.TotalMilliseconds;
-                        payload.BumpMapBc5 = normBc5;
-                        usedU4 += normBc5.TotalUint4s + 2;
-                    }
-                }
-                else if (sp.IsColorBc1)
-                {
-                    int cReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
-                    var swR = System.Diagnostics.Stopwatch.StartNew();
-                    RgbaImage cImg = TexZeroTextureReader.ReadRgbaImage(sp.Texture, cReadRes);
-                    swR.Stop();
-                    breakdown.TextureReadMs += swR.Elapsed.TotalMilliseconds;
-                    if (cImg != null)
-                    {
-                        if (resampleSecWithRepack)
-                        {
-                            var swU = System.Diagnostics.Stopwatch.StartNew();
-                            cImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, cImg);
-                            swU.Stop();
-                            breakdown.UvRepackMs += swU.Elapsed.TotalMilliseconds;
-                        }
-                        var swS = System.Diagnostics.Stopwatch.StartNew();
-                        BlockBC1Result bc1Col = BlockBC1Encoder.Encode(
-                            cImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16, gpuAccelerator: gpuAccelerator);
-                        swS.Stop();
-                        breakdown.SecondaryBc5Bc1Ms += swS.Elapsed.TotalMilliseconds;
-                        switch (sp.PropertyName)
-                        {
-                            case "_EmissionMap": payload.EmissionMap = bc1Col; break;
-                            case "_ShadowColorTex": payload.ShadowColorTex = bc1Col; break;
-                            case "_RimColorTex": payload.RimColorTex = bc1Col; break;
-                            case "_BacklightColorTex": payload.BacklightColorTex = bc1Col; break;
-                        }
-                        usedU4 += bc1Col.TotalUint4s + 1;
-                    }
-                }
-                else if (sp.IsMask4Bit)
-                {
-                    int mReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
-                    var swR = System.Diagnostics.Stopwatch.StartNew();
-                    RgbaImage mImg = TexZeroTextureReader.ReadLinearMaskImage(sp.Texture, mReadRes);
-                    swR.Stop();
-                    breakdown.TextureReadMs += swR.Elapsed.TotalMilliseconds;
-                    if (mImg != null)
-                    {
-                        if (resampleSecWithRepack)
-                        {
-                            var swU = System.Diagnostics.Stopwatch.StartNew();
-                            mImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mImg);
-                            swU.Stop();
-                            breakdown.UvRepackMs += swU.Elapsed.TotalMilliseconds;
-                        }
-                        var swS = System.Diagnostics.Stopwatch.StartNew();
-                        PackedMask4BitResult mask = SecondarySlotEncoder.EncodeMask4Bit(sp.PropertyName, mImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4));
-                        swS.Stop();
-                        breakdown.SecondaryBc5Bc1Ms += swS.Elapsed.TotalMilliseconds;
-                        switch (sp.PropertyName)
-                        {
-                            case "_AlphaMask": payload.AlphaMask = mask; break;
-                            case "_EmissionBlendMask": payload.EmissionBlendMask = mask; break;
-                            case "_ShadowStrengthMask": payload.ShadowStrengthMask = mask; break;
-                            case "_OutlineWidthMask": payload.OutlineWidthMask = mask; break;
-                            case "_RimColorTex": payload.RimColorMask = mask; break;
-                            case "_MatCapBlendMask": payload.MatCapBlendMask = mask; break;
-                            case "_BacklightColorTex": payload.BacklightColorMask = mask; break;
-                        }
-                        usedU4 += mask.TotalUint4s + 1;
-                    }
-                }
+                if (uvSession != null) uvSession.Dispose();
             }
 
             var swPack = System.Diagnostics.Stopwatch.StartNew();

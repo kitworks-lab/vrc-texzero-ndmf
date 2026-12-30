@@ -257,8 +257,16 @@ namespace KitWorks.TexZero.Core
                                || (!metrics.HasVaryingAlpha && metrics.HasNonOpaqueAlpha);
             bool hasPunchthrough = metrics.HasVaryingAlpha && metrics.IsBinaryAlpha;
 
-            RgbaImage img2048 = enableL3 ? image.CropAndResizeBilinear(crop, MaxNativeResolution, MaxNativeResolution) : null;
-            RgbaImage img1024 = enableL3 ? img2048.ResizeBilinear(NativeResolution, NativeResolution) : image.CropAndResizeBilinear(crop, NativeResolution, NativeResolution);
+            RgbaImage img2048 = enableL3
+                ? (!crop.IsCropped && image.Width == MaxNativeResolution && image.Height == MaxNativeResolution
+                    ? image
+                    : image.CropAndResizeBilinear(crop, MaxNativeResolution, MaxNativeResolution))
+                : null;
+            RgbaImage img1024 = enableL3
+                ? img2048.ResizeBilinear(NativeResolution, NativeResolution)
+                : (!crop.IsCropped && image.Width == NativeResolution && image.Height == NativeResolution
+                    ? image
+                    : image.CropAndResizeBilinear(crop, NativeResolution, NativeResolution));
             RgbaImage img512 = img1024.ResizeBilinear(512, 512);
             float[] pix2048 = img2048 != null ? img2048.Pixels : null;
             float[] pix1024 = img1024.Pixels;

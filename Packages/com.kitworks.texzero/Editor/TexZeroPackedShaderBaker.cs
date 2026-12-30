@@ -180,8 +180,21 @@ namespace KitWorks.TexZero.Editor
             double srCnnGainDb = 0.0;
             var p9Parts = new List<string>();
 
-            // 1. Encode MainTex at full working resolution
-            if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
+            // 1. Encode MainTex at full working resolution (reusing a single GPU UV repack coverage session across MainTex + secondary slots!)
+            bool resampleSecWithRepack = payload.RepackedUvOnUv0 && plan.RepackLayout != null && plan.RepackSubmeshInputs != null;
+            bool needRepackSession = (payload.UseRepackedUv || resampleSecWithRepack) &&
+                                     plan.RepackLayout != null && !plan.RepackLayout.WasSkipped &&
+                                     plan.RepackSubmeshInputs != null;
+            UvRepackGpuSession uvSession = null;
+            try
+            {
+                if (needRepackSession)
+                {
+                    uvSession = UvImportanceRepacker.CreateGpuRepackSession(
+                        plan.RepackLayout, plan.RepackSubmeshInputs, gpuAcc);
+                }
+
+                if (plan.BakedMainKind != BakedMainEncodingKind.KeepTexture && plan.MainTex != null)
             {
                 bool need2048Source = payload.UseRepackedUv || plan.SuperResMode == TexZeroSuperResMode.TinySrCnn;
                 int readRes = need2048Source
@@ -207,12 +220,16 @@ namespace KitWorks.TexZero.Editor
                     if (plan.SuperResMode == TexZeroSuperResMode.TinySrCnn)
                     {
                         // Resample teacher at up to 2048px when source is 2048px, or 1024px otherwise
-                        srTeacherImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg);
+                        srTeacherImg = uvSession != null
+                            ? uvSession.ResampleSlot(mainImg)
+                            : UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg, gpuAcc);
                         mainImg = srTeacherImg;
                     }
                     else
                     {
-                        mainImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg);
+                        mainImg = uvSession != null
+                            ? uvSession.ResampleSlot(mainImg)
+                            : UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg, gpuAcc);
                     }
                     effectiveCrop = UvCropRect.Full;
                     activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(
@@ -497,7 +514,6 @@ namespace KitWorks.TexZero.Editor
             // 2. Encode Secondary Slots into remaining uint4 budget (strictly <= hardMaxU4)
             //    When RepackedUvOnUv0 is true, also resample baked secondary textures through RepackLayout so they
             //    stay 100% aligned with overwritten UV0 and gain importance-weighted resolution!
-            bool resampleSecWithRepack = payload.RepackedUvOnUv0 && plan.RepackLayout != null && plan.RepackSubmeshInputs != null;
             int remainingSlots = plan.BakedSecondarySlots.Count;
             for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
             {
@@ -514,7 +530,9 @@ namespace KitWorks.TexZero.Editor
                     if (nImg != null)
                     {
                         if (resampleSecWithRepack)
-                            nImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, nImg);
+                            nImg = uvSession != null
+                                ? uvSession.ResampleSlot(nImg, outputResolution: sp.TargetResolution)
+                                : UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, nImg, gpuAcc, sp.TargetResolution);
                         PackedNormalBc5Result normBc5 = SecondarySlotEncoder.EncodeNormalBc5(
                             nImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4), gpuAccelerator: gpuAcc);
                         payload.BumpMapBc5 = normBc5;
@@ -528,7 +546,9 @@ namespace KitWorks.TexZero.Editor
                     if (cImg != null)
                     {
                         if (resampleSecWithRepack)
-                            cImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, cImg);
+                            cImg = uvSession != null
+                                ? uvSession.ResampleSlot(cImg, outputResolution: sp.TargetResolution)
+                                : UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, cImg, gpuAcc, sp.TargetResolution);
                         BlockBC1Result bc1Col = BlockBC1Encoder.Encode(cImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16, gpuAccelerator: gpuAcc);
                         AssignColorBc1ToPayload(payload, sp.PropertyName, bc1Col);
                         usedU4 += bc1Col.TotalUint4s + 1;
@@ -541,12 +561,19 @@ namespace KitWorks.TexZero.Editor
                     if (mImg != null)
                     {
                         if (resampleSecWithRepack)
-                            mImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mImg);
+                            mImg = uvSession != null
+                                ? uvSession.ResampleSlot(mImg, outputResolution: sp.TargetResolution)
+                                : UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mImg, gpuAcc, sp.TargetResolution);
                         PackedMask4BitResult mask = SecondarySlotEncoder.EncodeMask4Bit(sp.PropertyName, mImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4));
                         AssignMaskToPayload(payload, sp.PropertyName, mask);
                         usedU4 += mask.TotalUint4s + 1;
                     }
                 }
+            }
+            }
+            finally
+            {
+                if (uvSession != null) uvSession.Dispose();
             }
 
             GeneratedBlobShaderInfo generated = TexZeroBakedShaderGenerator.Generate(payload);

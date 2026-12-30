@@ -772,6 +772,9 @@ namespace KitWorks.TexZero.Core
 
         public const int GpuRasterTileSize = 32;
 
+        /// <summary>Diagnostics/benchmarking only: forces CPU UV repack even when a GPU accelerator is available (for Phase 18 vs Phase 19 A/B).</summary>
+        public static bool DiagnosticDisableGpuUvRepack = false;
+
         private static readonly float[] Inv255Lut = BuildInv255Lut();
 
         private static float[] BuildInv255Lut()
@@ -931,7 +934,8 @@ namespace KitWorks.TexZero.Core
             ITexZeroGpuAccelerator gpuAccelerator)
         {
             ITexZeroGpuUvRepackContext ctx = null;
-            if (gpuAccelerator != null && gpuAccelerator.IsAvailable &&
+            if (!DiagnosticDisableGpuUvRepack &&
+                gpuAccelerator != null && gpuAccelerator.IsAvailable &&
                 layout != null && !layout.WasSkipped && layout.Islands.Count > 0 && submeshes != null)
             {
                 BuildGpuRepackGeometry(layout, submeshes, out var islands, out var triangles, out var triTiles);

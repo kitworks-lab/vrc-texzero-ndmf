@@ -186,8 +186,16 @@ namespace KitWorks.TexZero.Core
             ImageAnalysisMetrics metrics = ImageAnalyzer.Analyze(image);
             bool hasAlpha = metrics.HasVaryingAlpha || metrics.HasNonOpaqueAlpha;
 
-            RgbaImage img2048 = enableL3 ? image.CropAndResizeBilinear(crop, MaxNativeResolution, MaxNativeResolution) : null;
-            RgbaImage img1024 = enableL3 ? img2048.ResizeBilinear(NativeResolution, NativeResolution) : image.CropAndResizeBilinear(crop, NativeResolution, NativeResolution);
+            RgbaImage img2048 = enableL3
+                ? (!crop.IsCropped && image.Width == MaxNativeResolution && image.Height == MaxNativeResolution
+                    ? image
+                    : image.CropAndResizeBilinear(crop, MaxNativeResolution, MaxNativeResolution))
+                : null;
+            RgbaImage img1024 = enableL3
+                ? img2048.ResizeBilinear(NativeResolution, NativeResolution)
+                : (!crop.IsCropped && image.Width == NativeResolution && image.Height == NativeResolution
+                    ? image
+                    : image.CropAndResizeBilinear(crop, NativeResolution, NativeResolution));
 
             // Check if near-solid across all active pixels -> tiny 4x4 RGB888 base, 0 residual tiles -> 54+ dB in ~2.2 KB!
             bool allSolid = CheckAllActiveSolid(img1024, activeTileMask, out Float4 globalMean);
@@ -1919,6 +1927,7 @@ namespace KitWorks.TexZero.Core
             }
 
             int rowStride = baseRes * 3;
+            var rowLerp = new float[rowStride];
             for (int y = 0; y < outRes; y++)
             {
                 float fy = ((y + 0.5f) * invOut) * baseRes - 0.5f;
@@ -1927,25 +1936,23 @@ namespace KitWorks.TexZero.Core
                 float ity = 1f - ty;
                 int row0 = ClampInt(y0, 0, maxB) * rowStride;
                 int row1 = ClampInt(y0 + 1, 0, maxB) * rowStride;
-                int dstRow = y * outRes * 3;
 
+                // Separable vertical interpolation into L1-resident row buffer (cuts inner-loop FLOPs & loads by 2x!)
+                for (int i = 0; i < rowStride; i++)
+                {
+                    rowLerp[i] = baseFloats[row0 + i] * ity + baseFloats[row1 + i] * ty;
+                }
+
+                int dstRow = y * outRes * 3;
                 for (int x = 0; x < outRes; x++)
                 {
                     float tx = txArr[x];
                     float itx = 1f - tx;
-                    float w00 = itx * ity;
-                    float w10 = tx * ity;
-                    float w01 = itx * ty;
-                    float w11 = tx * ty;
-
                     int x0Off = ix0Arr[x], x1Off = ix1Arr[x];
-                    int o00 = row0 + x0Off, o10 = row0 + x1Off;
-                    int o01 = row1 + x0Off, o11 = row1 + x1Off;
                     int d = dstRow + x * 3;
-
-                    outRgb[d]     = baseFloats[o00]     * w00 + baseFloats[o10]     * w10 + baseFloats[o01]     * w01 + baseFloats[o11]     * w11;
-                    outRgb[d + 1] = baseFloats[o00 + 1] * w00 + baseFloats[o10 + 1] * w10 + baseFloats[o01 + 1] * w01 + baseFloats[o11 + 1] * w11;
-                    outRgb[d + 2] = baseFloats[o00 + 2] * w00 + baseFloats[o10 + 2] * w10 + baseFloats[o01 + 2] * w01 + baseFloats[o11 + 2] * w11;
+                    outRgb[d]     = rowLerp[x0Off]     * itx + rowLerp[x1Off]     * tx;
+                    outRgb[d + 1] = rowLerp[x0Off + 1] * itx + rowLerp[x1Off + 1] * tx;
+                    outRgb[d + 2] = rowLerp[x0Off + 2] * itx + rowLerp[x1Off + 2] * tx;
                 }
             }
         }
