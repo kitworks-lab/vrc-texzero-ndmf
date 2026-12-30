@@ -127,6 +127,7 @@ namespace KitWorks.TexZero.Editor
             var materialClones = new Dictionary<Material, Material>();
             var meshReplacements = new Dictionary<Mesh, Mesh>();
             var rendererMeshClones = new Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)>();
+            var downscaledTexCache = new Dictionary<(Texture2D tex, int dim, bool isNormal, bool isSrgb), Texture2D>();
 
             TexZeroTextureReader.BeginReadSession();
             try
@@ -177,7 +178,8 @@ namespace KitWorks.TexZero.Editor
                         resolvedFocalFaceMat: resolvedFocalFaceMat,
                         sourceMaterialIdentity: srcMat,
                         precomputedPlan: plans[i],
-                        rendererMeshClones: rendererMeshClones);
+                        rendererMeshClones: rendererMeshClones,
+                        downscaledTexCache: downscaledTexCache);
 
                     bool changed = entry.AppliedMode != TexZeroMode.KeepTexture
                                 || entry.FoldedSecondarySlots > 0
@@ -287,6 +289,7 @@ namespace KitWorks.TexZero.Editor
               .Append(Mathf.RoundToInt(opt.CrispEdgeStrength * 100f)).Append('|')
               .Append(Mathf.RoundToInt(opt.CrispEdgeThreshold * 100f)).Append('|')
               .Append((int)opt.DefaultTex2DCrispTargetRes).Append('|')
+              .Append(opt.DownscaleSecondarySlotsInTex2DCrispEdge).Append('|')
               .Append(opt.HybridFocalTex2DMaterial != null ? opt.HybridFocalTex2DMaterial.GetInstanceID() : 0).Append('|')
               .Append((int)opt.HybridFocalTex2DResolution).Append('|')
               .Append((int)opt.MobileBuildPolicy).Append('|')
@@ -332,6 +335,7 @@ namespace KitWorks.TexZero.Editor
                       .Append(':').Append(r.OverrideProceduralDetailFastApprox).Append(':').Append(r.ProceduralDetailFastApprox)
                       .Append(':').Append(r.OverrideCrispColorBoundary).Append(':').Append(r.EnableCrispColorBoundary).Append(':').Append((int)r.CrispBoundaryVersion).Append(':').Append(Mathf.RoundToInt(r.CrispEdgeStrength * 100f)).Append(':').Append(Mathf.RoundToInt(r.CrispEdgeThreshold * 100f))
                       .Append(':').Append(r.OverrideTex2DTargetResolution).Append(':').Append((int)r.Tex2DTargetResolution)
+                      .Append(':').Append(r.OverrideTex2DDownscaleSecondaries).Append(':').Append(r.DownscaleSecondarySlotsInTex2DCrispEdge)
                       .Append(':').Append(r.OverrideDataTexBudget).Append(':').Append((int)r.DataTexBudget)
                       .Append(':').Append(r.OverrideDataTexMaxSourceResolution).Append(':').Append((int)r.DataTexMaxSourceResolution)
                       .Append(':').Append(r.IgnoreAnimatorGuard)

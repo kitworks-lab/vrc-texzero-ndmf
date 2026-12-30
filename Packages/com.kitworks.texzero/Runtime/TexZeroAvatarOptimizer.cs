@@ -62,12 +62,14 @@ namespace KitWorks.TexZero
         [Range(0.02f, 0.50f)] public float CrispEdgeThreshold = 0.12f;
         public bool OverrideTex2DTargetResolution = false;
         public TexZeroTex2DTargetResolution Tex2DTargetResolution = TexZeroTex2DTargetResolution.Max512;
+        public bool OverrideTex2DDownscaleSecondaries = false;
+        public bool DownscaleSecondarySlotsInTex2DCrispEdge = true;
 
         // Phase 14/17: Per-material DataTexture budget (60/128/256/512KB) & native max source resolution (1024/2048) override
         public bool OverrideDataTexBudget = false;
-        public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+        public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget512KB;
         public bool OverrideDataTexMaxSourceResolution = false;
-        public TexZeroMaxSourceResolution DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max1024;
+        public TexZeroMaxSourceResolution DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max2048;
 
         // Phase 15: Optional per-material override to force conversion even when unsupported special lilToon features are active
         public bool IgnoreUnsupportedFeatureGuard = false;
@@ -84,14 +86,14 @@ namespace KitWorks.TexZero
     public sealed class TexZeroAvatarOptimizer : MonoBehaviour, INDMFEditorOnly
     {
         [Header("Optimization Profile & Global Defaults")]
-        public TexZeroOptimizationProfile OptimizationProfile = TexZeroOptimizationProfile.PracticalAuto;
-        public TexZeroMode DefaultMainTexMode = TexZeroMode.Auto;
+        public TexZeroOptimizationProfile OptimizationProfile = TexZeroOptimizationProfile.ExtremeZeroTex;
+        public TexZeroMode DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
         public TexZeroQualityPreset QualityPreset = TexZeroQualityPreset.Balanced;
-        public TexZeroBlockFilter DefaultBlockFilter = TexZeroBlockFilter.Rgss4x;
+        public TexZeroBlockFilter DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
         public TexZeroPaletteFilterMode DefaultPaletteFilter = TexZeroPaletteFilterMode.Auto;
         public TexZeroDctPreset DefaultDctPreset = TexZeroDctPreset.Dct256_2bpp;
         [Tooltip("Non-destructively repack UV islands by detail importance (zero extra GPU cost, +0 triangles, 100% BlendShapes preserved).")]
-        public bool EnableImportanceUvRepack = false;
+        public bool EnableImportanceUvRepack = true;
         [Tooltip("AutoOverwriteUv0WhenNoTextures overwrites UV0 on cloned meshes (+0 bytes mesh overhead) when no UV0 textures or shared-vertex collisions exist; otherwise falls back to UV3.")]
         public TexZeroUvRepackChannelMode UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
         [Tooltip("Strip unused VRChat-avatar shader variants (lightmaps, fog, instancing, meta) via IPreprocessShaders on build.")]
@@ -123,13 +125,13 @@ namespace KitWorks.TexZero
 
         [Header("Phase 10/11: GPU Speedup Tiers, CrispColorBoundary (v1/v2) & Standalone Tex2D CrispEdge")]
         [Tooltip("QualityFull (12-16 tap full quality), BalancedFast5 (12-tap 5-tap cross Anime4K & 1-layer 96B SR-CNN), or UltraFastQuad (4-tap quad-only ultra-fast path).")]
-        public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.QualityFull;
+        public TexZeroGpuPerfTier GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
         [Tooltip("Use zero-trig parabolic wave approximation for Procedural Micro-Detail (0 sin/cos calls vs 8 ExactTrig calls).")]
         public bool ProceduralDetailFastApprox = true;
         [Tooltip("Phase 10/11 #6: Color-diff gated continuous edge snap (0 extra fetches; keeps skin/cheeks smooth while making sharp color boundaries razor-crisp).")]
-        public bool EnableCrispColorBoundary = false;
+        public bool EnableCrispColorBoundary = true;
         [Tooltip("Phase 11: CrispColorBoundary algorithm version (V1_AxisDiag = Phase 10 H/V+45deg, V2_DualDiagLineart = arbitrary-angle continuous contour + thin dark lineart guard).")]
-        public TexZeroCrispBoundaryVersion CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V1_AxisDiag;
+        public TexZeroCrispBoundaryVersion CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
         [Range(0f, 1f)]
         [Tooltip("CrispColorBoundary snap strength (0.0 - 1.0).")]
         public float CrispEdgeStrength = 0.85f;
@@ -138,6 +140,8 @@ namespace KitWorks.TexZero
         public float CrispEdgeThreshold = 0.12f;
         [Tooltip("Phase 11/12: Target resolution when using zero-bake standalone Tex2DCrispEdge mode (KeepOriginal / Max1024 / Max512 / Max256).")]
         public TexZeroTex2DTargetResolution DefaultTex2DCrispTargetRes = TexZeroTex2DTargetResolution.Max512;
+        [Tooltip("Phase 22: Also non-destructively downscale secondary Texture2D slots (_BumpMap, _EmissionMap, masks, etc.) in Tex2DCrispEdge mode to match the target resolution (with Streaming Mipmaps enabled).")]
+        public bool DownscaleSecondarySlotsInTex2DCrispEdge = true;
 
         [Header("Phase 12: Part-Optimal Hybrid ZeroTex")]
         [Tooltip("Optional manual override for the single focal Face/Eye material kept as zero-bake Tex2D CrispEdge in HybridFaceTex2D_ZeroRest mode. Leave null for automatic image-statistics + BlendShape selection.")]
@@ -152,10 +156,10 @@ namespace KitWorks.TexZero
         public TexZeroMobileTextureMaxSize MobileDownscaleMaxSize = TexZeroMobileTextureMaxSize.Max512;
 
         [Header("Phase 14/17: Ultra-Compact DataTexture Mode (0-Bake, Shared Fixed Shaders)")]
-        [Tooltip("Per-material RGBA32 DataTexture budget: 60KB (~0.25 MB, bit-exact 0-Diff parity with Baked 60KB), 128KB (~0.50 MB), 256KB (~1.00 MB), or 512KB (~2.00 MB, Native 2048px L3 ultra-high quality).")]
-        public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+        [Tooltip("Per-material RGFloat DataTexture budget: 60KB (~0.29 MB, bit-exact 0-Diff parity with Baked 60KB), 128KB (~0.61 MB), 256KB (~0.98-1.20 MB), or 512KB (~2.20 MB, Native 2048px L3 ultra-high quality default).")]
+        public TexZeroDataTexBudget DataTexBudget = TexZeroDataTexBudget.Budget512KB;
         [Tooltip("Phase 17: Maximum native source resolution for DataTexture encoding (Max1024 = L1/L2 up to 1024px, Max2048 = unlocks L3 64x64px/tile native 2048px for 2048px+ source textures).")]
-        public TexZeroMaxSourceResolution DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max1024;
+        public TexZeroMaxSourceResolution DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max2048;
 
         [Header("Phase 18: GPU Compute Encoder Backend")]
         [Tooltip("Auto (default): uses Pure Unity HLSL ComputeShader GPU encoding when supported, transparently falling back to single-threaded CPU otherwise. GpuCompute: prefers GPU with fallback warning if unavailable. CpuDeterministic: forces single-threaded CPU encoder.")]
@@ -166,9 +170,9 @@ namespace KitWorks.TexZero
         public bool RuntimeLodOptimization = true;
 
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
-        public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
-        public TexZeroEmissionPolicy DefaultEmissionPolicy = TexZeroEmissionPolicy.KeepTexture;
-        public TexZeroNormalPolicy DefaultNormalPolicy = TexZeroNormalPolicy.KeepTexture;
+        public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.BakeToShader;
+        public TexZeroEmissionPolicy DefaultEmissionPolicy = TexZeroEmissionPolicy.BakeToShader;
+        public TexZeroNormalPolicy DefaultNormalPolicy = TexZeroNormalPolicy.BakeToPackedNormal;
         public bool FoldConstantSecondarySlots = true;
 
         [Header("Protection & High-Fidelity Options")]
@@ -177,7 +181,7 @@ namespace KitWorks.TexZero
         [Tooltip("Phase 15/16: Automatically skip materials with active unsupported special lilToon features (Parallax, Anisotropy, EmissionGradation, ShadowLUT, Dither, DistanceFade, IDMask, UDIMDiscard, MatCapCustomNormal) to prevent gimmick breakage. AudioLink, Dissolve, and Glitter are natively supported.")]
         public bool ProtectUnsupportedLilToonFeatures = true;
         [Tooltip("In PracticalAuto / HighCompression profiles, automatically keep _MainTex on delicate face/eye materials.")]
-        public bool ProtectDelicatePartsInAuto = true;
+        public bool ProtectDelicatePartsInAuto = false;
         public string[] DelicatePartKeywords = { "face", "eye", "iris", "lash", "brow", "mouth", "cheek", "option" };
         [Tooltip("Tightly crop unused UV atlas margins to boost effective BlockBC1/VQ-BC1/Adaptive1024 resolution.")]
         public bool EnableActiveUvCrop = true;
@@ -281,6 +285,13 @@ namespace KitWorks.TexZero
             if (rule != null && rule.OverrideTex2DTargetResolution)
                 return rule.Tex2DTargetResolution;
             return DefaultTex2DCrispTargetRes;
+        }
+
+        public bool ResolveTex2DCrispDownscaleSecondaries(TexZeroMaterialRule rule)
+        {
+            if (rule != null && rule.OverrideTex2DDownscaleSecondaries)
+                return rule.DownscaleSecondarySlotsInTex2DCrispEdge;
+            return DownscaleSecondarySlotsInTex2DCrispEdge;
         }
 
         public TexZeroTex2DTargetResolution ResolveHybridFocalTex2DResolution(TexZeroMaterialRule rule)
@@ -449,6 +460,8 @@ namespace KitWorks.TexZero
                 CrispEdgeThreshold = CrispEdgeThreshold,
                 OverrideTex2DTargetResolution = false,
                 Tex2DTargetResolution = DefaultTex2DCrispTargetRes,
+                OverrideTex2DDownscaleSecondaries = false,
+                DownscaleSecondarySlotsInTex2DCrispEdge = DownscaleSecondarySlotsInTex2DCrispEdge,
                 OverrideDataTexBudget = false,
                 DataTexBudget = DataTexBudget,
                 OverrideDataTexMaxSourceResolution = false,
@@ -456,6 +469,146 @@ namespace KitWorks.TexZero
             };
             MaterialRules.Add(created);
             return created;
+        }
+
+        /// <summary>
+        /// Phase 22: Detects which of the 4 curated quick presets matches the current global optimizer configuration.
+        /// </summary>
+        public TexZeroQuickPreset DetectActiveQuickPreset()
+        {
+            if (DefaultMainTexMode == TexZeroMode.AutoHybridDataTex &&
+                OptimizationProfile == TexZeroOptimizationProfile.ExtremeZeroTex &&
+                DataTexBudget == TexZeroDataTexBudget.Budget512KB &&
+                DataTexMaxSourceResolution == TexZeroMaxSourceResolution.Max2048 &&
+                RuntimeLodOptimization &&
+                EnableImportanceUvRepack)
+            {
+                return TexZeroQuickPreset.RecommendedHighQuality;
+            }
+            if (DefaultMainTexMode == TexZeroMode.AutoHybridDataTex &&
+                OptimizationProfile == TexZeroOptimizationProfile.ExtremeZeroTex &&
+                DataTexBudget == TexZeroDataTexBudget.Budget128KB &&
+                DataTexMaxSourceResolution == TexZeroMaxSourceResolution.Max1024 &&
+                RuntimeLodOptimization)
+            {
+                return TexZeroQuickPreset.BalancedUltraLight;
+            }
+            if (DefaultMainTexMode == TexZeroMode.AutoHybridZeroTex &&
+                OptimizationProfile == TexZeroOptimizationProfile.ExtremeZeroTex)
+            {
+                return TexZeroQuickPreset.ExtremeZeroTexBaked;
+            }
+            if (DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge &&
+                DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max512 &&
+                EnableCrispColorBoundary &&
+                CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V2_DualDiagLineart &&
+                DownscaleSecondarySlotsInTex2DCrispEdge)
+            {
+                return TexZeroQuickPreset.Tex2DCrispEdge512;
+            }
+            return TexZeroQuickPreset.Custom;
+        }
+
+        /// <summary>
+        /// Phase 22: Applies one of the 4 curated quick presets cleanly and resets per-material preset overrides
+        /// while preserving user guard/protection flags.
+        /// </summary>
+        public void ApplyQuickPreset(TexZeroQuickPreset preset)
+        {
+            if (preset == TexZeroQuickPreset.Custom) return;
+
+            switch (preset)
+            {
+                case TexZeroQuickPreset.RecommendedHighQuality:
+                    ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                    DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+                    DataTexBudget = TexZeroDataTexBudget.Budget512KB;
+                    DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max2048;
+                    EncodingBackend = TexZeroEncodingBackend.Auto;
+                    RuntimeLodOptimization = true;
+                    DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
+                    EnableImportanceUvRepack = true;
+                    UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+                    GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
+                    EnableCrispColorBoundary = true;
+                    CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+                    CrispEdgeStrength = 0.85f;
+                    CrispEdgeThreshold = 0.12f;
+                    SuperResMode = TexZeroSuperResMode.Off;
+                    MicroNormalStrength = 0f;
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.Off;
+                    ProceduralDetailFastApprox = true;
+                    break;
+
+                case TexZeroQuickPreset.BalancedUltraLight:
+                    ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                    DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+                    DataTexBudget = TexZeroDataTexBudget.Budget128KB;
+                    DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max1024;
+                    EncodingBackend = TexZeroEncodingBackend.Auto;
+                    RuntimeLodOptimization = true;
+                    DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
+                    EnableImportanceUvRepack = true;
+                    UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+                    GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
+                    EnableCrispColorBoundary = true;
+                    CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+                    CrispEdgeStrength = 0.85f;
+                    CrispEdgeThreshold = 0.12f;
+                    SuperResMode = TexZeroSuperResMode.Off;
+                    MicroNormalStrength = 0f;
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.Off;
+                    ProceduralDetailFastApprox = true;
+                    break;
+
+                case TexZeroQuickPreset.ExtremeZeroTexBaked:
+                    ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                    DefaultMainTexMode = TexZeroMode.AutoHybridZeroTex;
+                    DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
+                    EnableImportanceUvRepack = true;
+                    UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
+                    GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
+                    EnableCrispColorBoundary = true;
+                    CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+                    CrispEdgeStrength = 0.85f;
+                    CrispEdgeThreshold = 0.12f;
+                    ProceduralDetailFastApprox = true;
+                    break;
+
+                case TexZeroQuickPreset.Tex2DCrispEdge512:
+                    ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.PracticalAuto);
+                    DefaultMainTexMode = TexZeroMode.Tex2DCrispEdge;
+                    DefaultTex2DCrispTargetRes = TexZeroTex2DTargetResolution.Max512;
+                    DownscaleSecondarySlotsInTex2DCrispEdge = true;
+                    EnableCrispColorBoundary = true;
+                    CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+                    CrispEdgeStrength = 0.85f;
+                    CrispEdgeThreshold = 0.12f;
+                    SuperResMode = TexZeroSuperResMode.Off;
+                    MicroNormalStrength = 0f;
+                    ProceduralDetailMode = TexZeroProceduralDetailMode.Off;
+                    break;
+            }
+
+            if (MaterialRules != null)
+            {
+                for (int i = 0; i < MaterialRules.Count; i++)
+                {
+                    TexZeroMaterialRule r = MaterialRules[i];
+                    if (r == null) continue;
+                    r.MainTexMode = DefaultMainTexMode;
+                    r.OverrideDataTexBudget = false;
+                    r.DataTexBudget = DataTexBudget;
+                    r.OverrideDataTexMaxSourceResolution = false;
+                    r.DataTexMaxSourceResolution = DataTexMaxSourceResolution;
+                    r.OverrideTex2DTargetResolution = false;
+                    r.Tex2DTargetResolution = DefaultTex2DCrispTargetRes;
+                    r.OverrideTex2DDownscaleSecondaries = false;
+                    r.DownscaleSecondarySlotsInTex2DCrispEdge = DownscaleSecondarySlotsInTex2DCrispEdge;
+                    r.OverrideGpuPerfTier = false;
+                    r.OverrideCrispColorBoundary = false;
+                }
+            }
         }
 
         public void ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile profile)

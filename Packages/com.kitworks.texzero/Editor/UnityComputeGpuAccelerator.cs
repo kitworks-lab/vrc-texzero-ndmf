@@ -126,6 +126,26 @@ namespace KitWorks.TexZero.Editor
             _unavailableReason = string.Empty;
         }
 
+        private static ComputeShader LoadComputeShaderWithFallback(string packagePath, string fallbackAssetPath, string shaderFileStem)
+        {
+            ComputeShader cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(packagePath);
+            if (cs != null) return cs;
+            cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(fallbackAssetPath);
+            if (cs != null) return cs;
+            string[] guids = AssetDatabase.FindAssets(shaderFileStem + " t:ComputeShader");
+            for (int i = 0; i < guids.Length; i++)
+            {
+                string path = AssetDatabase.GUIDToAssetPath(guids[i]);
+                if (!string.IsNullOrEmpty(path) &&
+                    path.EndsWith("/" + shaderFileStem + ".compute", StringComparison.OrdinalIgnoreCase))
+                {
+                    cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
+                    if (cs != null) return cs;
+                }
+            }
+            return null;
+        }
+
         private void EnsureInitialized()
         {
             if (_initialized) return;
@@ -139,7 +159,10 @@ namespace KitWorks.TexZero.Editor
                 return;
             }
 
-            _avqShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(AvqComputeShaderPath);
+            _avqShader = LoadComputeShaderWithFallback(
+                AvqComputeShaderPath,
+                "Assets/KitWorks/TexZero/Shaders/Compute/TexZeroVqBc1Encode.compute",
+                "TexZeroVqBc1Encode");
             if (_avqShader == null)
             {
                 _unavailableReason = $"ComputeShader not found at '{AvqComputeShaderPath}'";
@@ -181,7 +204,10 @@ namespace KitWorks.TexZero.Editor
                 return;
             }
 
-            _ycocgShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(YCoCgComputeShaderPath);
+            _ycocgShader = LoadComputeShaderWithFallback(
+                YCoCgComputeShaderPath,
+                "Assets/KitWorks/TexZero/Shaders/Compute/TexZeroYCoCgResidualEncode.compute",
+                "TexZeroYCoCgResidualEncode");
             if (_ycocgShader == null)
             {
                 _unavailableReason = $"ComputeShader not found at '{YCoCgComputeShaderPath}'";
@@ -237,7 +263,10 @@ namespace KitWorks.TexZero.Editor
                 return;
             }
 
-            _secondaryShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(SecondaryComputeShaderPath);
+            _secondaryShader = LoadComputeShaderWithFallback(
+                SecondaryComputeShaderPath,
+                "Assets/KitWorks/TexZero/Shaders/Compute/TexZeroSecondaryEncode.compute",
+                "TexZeroSecondaryEncode");
             if (_secondaryShader == null)
             {
                 _unavailableReason = $"ComputeShader not found at '{SecondaryComputeShaderPath}'";
@@ -275,7 +304,10 @@ namespace KitWorks.TexZero.Editor
                 return;
             }
 
-            _uvRepackShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(UvRepackComputeShaderPath);
+            _uvRepackShader = LoadComputeShaderWithFallback(
+                UvRepackComputeShaderPath,
+                "Assets/KitWorks/TexZero/Shaders/Compute/TexZeroUvRepack.compute",
+                "TexZeroUvRepack");
             if (_uvRepackShader == null)
             {
                 _unavailableReason = $"ComputeShader not found at '{UvRepackComputeShaderPath}'";

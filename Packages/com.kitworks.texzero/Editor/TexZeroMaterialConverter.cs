@@ -114,6 +114,7 @@ namespace KitWorks.TexZero.Editor
         public float CrispEdgeStrength = 0.85f;
         public float CrispEdgeThreshold = 0.12f;
         public TexZeroTex2DTargetResolution Tex2DTargetResolution = TexZeroTex2DTargetResolution.Max512;
+        public bool DownscaleSecondarySlotsInTex2DCrispEdge = true;
         public TexZeroDctPreset DctPreset;
         public bool OutlineSharesMain;
         public UvCropRect MainUvCrop;
@@ -535,6 +536,7 @@ namespace KitWorks.TexZero.Editor
             plan.EnableCrispColorBoundary = optimizer.ResolveCrispColorBoundary(rule, out plan.CrispEdgeStrength, out plan.CrispEdgeThreshold);
             plan.CrispBoundaryVersion = optimizer.ResolveCrispBoundaryVersion(rule);
             plan.Tex2DTargetResolution = optimizer.ResolveTex2DTargetResolution(rule);
+            plan.DownscaleSecondarySlotsInTex2DCrispEdge = optimizer.ResolveTex2DCrispDownscaleSecondaries(rule);
             plan.DataTexBudget = optimizer.ResolveDataTexBudget(rule);
             plan.DataTexMaxSourceResolution = optimizer.ResolveDataTexMaxSourceResolution(rule);
             plan.RuntimeLodOptimization = optimizer.RuntimeLodOptimization;
@@ -1047,7 +1049,8 @@ namespace KitWorks.TexZero.Editor
             Material resolvedFocalFaceMat = null,
             Material sourceMaterialIdentity = null,
             TexZeroMaterialBakePlan precomputedPlan = null,
-            Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)> rendererMeshClones = null)
+            Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)> rendererMeshClones = null,
+            Dictionary<(Texture2D tex, int dim, bool isNormal, bool isSrgb), Texture2D> downscaledTexCache = null)
         {
             var entry = new TexZeroMaterialReportEntry
             {
@@ -1340,18 +1343,22 @@ namespace KitWorks.TexZero.Editor
                 }
             }
 
-                    // Step 2: Process remaining (non-blob-baked) Secondary Slots
-                    // For HybridFaceTex2D focal face, preserve active secondary textures (eye emission/shadow masks)
-                    // by downscaling them compactly in ApplyFixedShaderMainMode instead of flattening to scalars!
-                    if (!plan.IsHybridFocalFace)
-                    {
-                        ProcessRemainingSecondarySlots(clonedMat, plan, bakedSecondaryProps, thresholds.SolidMaxAbsError, entry, notes);
-                    }
+            // Step 2: Process remaining (non-blob-baked) Secondary Slots
+            // For HybridFaceTex2D focal face or Tex2DCrispEdge with secondary downscale enabled,
+            // preserve active secondary textures (_BumpMap, _EmissionMap, masks, etc.) by downscaling them
+            // compactly in ApplyFixedShaderMainMode instead of flattening/stripping them!
+            bool preserveSecondariesForTex2DDownscale =
+                plan.IsHybridFocalFace ||
+                (plan.EffectiveMainMode == TexZeroMode.Tex2DCrispEdge && plan.DownscaleSecondarySlotsInTex2DCrispEdge);
+            if (!preserveSecondariesForTex2DDownscale)
+            {
+                ProcessRemainingSecondarySlots(clonedMat, plan, bakedSecondaryProps, thresholds.SolidMaxAbsError, entry, notes);
+            }
 
             // Step 3: If not already converted via pre-baked blob shader, apply fixed-shader MainTex mode
             if (!usedBakedBlobShader)
             {
-                ApplyFixedShaderMainMode(clonedMat, optimizer, plan, preset, thresholds, users, meshReplacements, rendererMeshClones, onAssetReplaced, entry, notes);
+                ApplyFixedShaderMainMode(clonedMat, optimizer, plan, preset, thresholds, users, meshReplacements, rendererMeshClones, onAssetReplaced, entry, notes, downscaledTexCache);
             }
 
             // Step 4: In ExtremeZeroTex, also detach any inactive/orphaned texture slots (e.g. _MatCapTex when _UseMatCap==0)
@@ -1739,7 +1746,8 @@ namespace KitWorks.TexZero.Editor
             Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)> rendererMeshClones,
             Action<UnityEngine.Object, UnityEngine.Object> onAssetReplaced,
             TexZeroMaterialReportEntry entry,
-            List<string> notes)
+            List<string> notes,
+            Dictionary<(Texture2D tex, int dim, bool isNormal, bool isSrgb), Texture2D> downscaledTexCache = null)
         {
             TexZeroMode effectiveMode = plan.EffectiveMainMode;
             Texture2D mainTex = plan.MainTex;
@@ -1782,13 +1790,20 @@ namespace KitWorks.TexZero.Editor
                                   : (plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max512 ? 512
                                   : (plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max1024 ? 1024 : 0));
 
+                    var sharedDownMap = downscaledTexCache ?? new Dictionary<(Texture2D, int, bool, bool), Texture2D>();
+
                     Texture2D finalTex = mainTex;
                     if (targetDim > 0 && (mainTex.width > targetDim || mainTex.height > targetDim))
                     {
-                        finalTex = TexZeroTextureReader.CreateDownscaledTexture2D(mainTex, targetDim, compress: true);
-                        if (finalTex != null && finalTex != mainTex)
+                        var mainKey = (mainTex, targetDim, false, true);
+                        if (!sharedDownMap.TryGetValue(mainKey, out finalTex))
                         {
-                            onAssetReplaced?.Invoke(mainTex, finalTex);
+                            finalTex = TexZeroTextureReader.CreateDownscaledTexture2D(mainTex, targetDim, compress: true, isNormalMap: false, isSrgb: true);
+                            if (finalTex != null && finalTex != mainTex)
+                            {
+                                onAssetReplaced?.Invoke(mainTex, finalTex);
+                            }
+                            sharedDownMap[mainKey] = finalTex;
                         }
                     }
 
@@ -1806,14 +1821,17 @@ namespace KitWorks.TexZero.Editor
                         PurgeSavedTextureReference(clonedMat, "_MainTex", mainTex);
                     }
 
-                    // For HybridFaceTex2D focal face, also downscale active secondary masks/emission (e.g. eye catchlight,
-                    // face shadow/outline masks) to compact <= 256px (~0.08 MB each) and strip inactive slots so focal face
-                    // achieves ~0.5-1.5 MB total VRAM while preserving 100% of eye highlights & facial shading!
-                    if (plan.IsHybridFocalFace)
+                    // Phase 12/22: Downscale secondary slots (_BumpMap, _EmissionMap, masks, etc.) for HybridFaceTex2D
+                    // (capped <= 256px) and standalone Tex2DCrispEdge when DownscaleSecondarySlotsInTex2DCrispEdge is ON
+                    // (linked to targetDim: 512/256/1024px, with Streaming Mipmaps enabled and normal/linear preservation).
+                    int secDim = plan.IsHybridFocalFace
+                        ? (targetDim > 0 ? Math.Min(256, targetDim) : 256)
+                        : (plan.DownscaleSecondarySlotsInTex2DCrispEdge ? targetDim : 0);
+
+                    if (secDim > 0)
                     {
-                        int secDim = targetDim > 0 ? Math.Min(256, targetDim) : 256;
+                        bool stripInactiveSlots = plan.IsHybridFocalFace || optimizer.OptimizationProfile == TexZeroOptimizationProfile.ExtremeZeroTex;
                         string[] secProps = clonedMat.GetTexturePropertyNames();
-                        var secDownMap = new Dictionary<Texture2D, Texture2D>();
                         for (int tp = 0; tp < secProps.Length; tp++)
                         {
                             string prop = secProps[tp];
@@ -1822,25 +1840,39 @@ namespace KitWorks.TexZero.Editor
                                 continue;
                             Texture2D secTex = clonedMat.GetTexture(prop) as Texture2D;
                             if (secTex == null || secTex == finalTex) continue;
-
-                            string toggle = InferFeatureToggleForSlot(prop);
-                            if (!string.IsNullOrEmpty(toggle) && !IsFeatureActive(clonedMat, toggle) &&
-                                TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, toggle, null))
-                            {
-                                clonedMat.SetTexture(prop, null);
-                                PurgeSavedTextureReference(clonedMat, prop, secTex);
-                                entry.ReducedOrStrippedSecondarySlots++;
+                            if (plan.RespectGuard && plan.Guard != null && plan.Guard.IsTextureSwapped(prop))
                                 continue;
+
+                            if (stripInactiveSlots)
+                            {
+                                string toggle = InferFeatureToggleForSlot(prop);
+                                if (!string.IsNullOrEmpty(toggle) && !IsFeatureActive(clonedMat, toggle) &&
+                                    TexZeroGuardPolicy.CanStripFeatureToggle(plan.Guard, plan.RespectGuard, toggle, null))
+                                {
+                                    clonedMat.SetTexture(prop, null);
+                                    PurgeSavedTextureReference(clonedMat, prop, secTex);
+                                    entry.ReducedOrStrippedSecondarySlots++;
+                                    continue;
+                                }
                             }
 
                             if (secTex.width > secDim || secTex.height > secDim)
                             {
-                                if (!secDownMap.TryGetValue(secTex, out Texture2D downSec))
+                                bool isNormal = prop.IndexOf("Bump", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                prop.IndexOf("Normal", StringComparison.OrdinalIgnoreCase) >= 0;
+                                bool isLinear = isNormal ||
+                                                prop.IndexOf("Mask", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                prop.IndexOf("Gloss", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                prop.IndexOf("Metallic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                prop.IndexOf("Smoothness", StringComparison.OrdinalIgnoreCase) >= 0;
+                                var secKey = (secTex, secDim, isNormal, !isLinear);
+                                if (!sharedDownMap.TryGetValue(secKey, out Texture2D downSec))
                                 {
-                                    downSec = TexZeroTextureReader.CreateDownscaledTexture2D(secTex, secDim, compress: true);
+                                    downSec = TexZeroTextureReader.CreateDownscaledTexture2D(
+                                        secTex, secDim, compress: true, isNormalMap: isNormal, isSrgb: !isLinear);
                                     if (downSec != null && downSec != secTex)
                                         onAssetReplaced?.Invoke(secTex, downSec);
-                                    secDownMap[secTex] = downSec;
+                                    sharedDownMap[secKey] = downSec;
                                 }
                                 if (downSec != null && downSec != secTex)
                                 {

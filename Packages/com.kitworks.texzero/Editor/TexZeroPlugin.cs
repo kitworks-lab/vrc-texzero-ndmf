@@ -148,6 +148,7 @@ namespace KitWorks.TexZero.Editor
                 var materialClones = new Dictionary<Material, Material>();
                 var meshReplacements = new Dictionary<Mesh, Mesh>();
                 var rendererMeshClones = new Dictionary<Renderer, (Mesh originalMesh, Mesh clonedMesh)>();
+                var downscaledTexCache = new Dictionary<(Texture2D tex, int dim, bool isNormal, bool isSrgb), Texture2D>();
                 Material resolvedFocalFaceMat = TexZeroMaterialConverter.ResolveAvatarFocalFaceMaterial(
                     optimizer, orderedMaterials, materialUsers);
 
@@ -198,7 +199,8 @@ namespace KitWorks.TexZero.Editor
                         resolvedFocalFaceMat: resolvedFocalFaceMat,
                         sourceMaterialIdentity: srcMat,
                         precomputedPlan: plans[i],
-                        rendererMeshClones: rendererMeshClones);
+                        rendererMeshClones: rendererMeshClones,
+                        downscaledTexCache: downscaledTexCache);
 
                     report.Entries.Add(entry);
                     report.TotalOriginalBytes += entry.OriginalTextureBytes;

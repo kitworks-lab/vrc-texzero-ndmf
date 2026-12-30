@@ -61,6 +61,18 @@ namespace KitWorks.TexZero.Core
     }
 
     /// <summary>
+    /// Phase 22: User-facing quick presets for the compact ComboBox-first Inspector UI.
+    /// </summary>
+    public enum TexZeroQuickPreset
+    {
+        RecommendedHighQuality = 0,
+        BalancedUltraLight = 1,
+        ExtremeZeroTexBaked = 2,
+        Tex2DCrispEdge512 = 3,
+        Custom = 4
+    }
+
+    /// <summary>
     /// Phase 18: Encoding execution backend selection.
     /// Auto uses Unity HLSL ComputeShader GPU encoding when available and transparently falls back to deterministic single-threaded CPU.
     /// </summary>

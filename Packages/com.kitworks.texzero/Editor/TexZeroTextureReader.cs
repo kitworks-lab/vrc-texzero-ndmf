@@ -413,15 +413,40 @@ namespace KitWorks.TexZero.Editor
         }
 
         /// <summary>
-        /// Phase 11: Non-destructively creates an aspect-preserving, mipmapped, GPU-compressed downscaled Texture2D
-        /// for zero-bake Tex2DCrispEdge mode (512px / 256px). Never mutates the source Texture2D asset.
+        /// Phase 11/22: Non-destructively creates an aspect-preserving, mipmapped, GPU-compressed downscaled Texture2D
+        /// for zero-bake Tex2DCrispEdge mode (1024px / 512px / 256px). Never mutates the source Texture2D asset.
         /// </summary>
         public static Texture2D CreateDownscaledTexture2D(Texture2D source, int maxDimension, bool compress = true)
+        {
+            return CreateDownscaledTexture2D(source, maxDimension, compress, isNormalMap: false, isSrgb: true);
+        }
+
+        /// <summary>
+        /// Phase 22: Non-destructively downscales any main or secondary Texture2D slot (sRGB color, linear mask,
+        /// or tangent-space normal map with PC DXT5nm swizzle preservation), compresses to BC7/DXT5, and enables Streaming Mipmaps.
+        /// </summary>
+        public static Texture2D CreateDownscaledTexture2D(
+            Texture2D source,
+            int maxDimension,
+            bool compress,
+            bool isNormalMap,
+            bool isSrgb)
         {
             if (source == null || maxDimension <= 0) return source;
             int srcW = source.width;
             int srcH = source.height;
             if (srcW <= maxDimension && srcH <= maxDimension) return source;
+
+            string assetPath = AssetDatabase.GetAssetPath(source);
+            if (!string.IsNullOrEmpty(assetPath))
+            {
+                var importer = AssetImporter.GetAtPath(assetPath) as TextureImporter;
+                if (importer != null)
+                {
+                    if (importer.textureType == TextureImporterType.NormalMap) isNormalMap = true;
+                    isSrgb = !isNormalMap && importer.sRGBTexture;
+                }
+            }
 
             float scale = (float)maxDimension / Math.Max(srcW, srcH);
             int dstW = Math.Max(4, (int)Math.Round(srcW * scale));
@@ -432,12 +457,14 @@ namespace KitWorks.TexZero.Editor
                 dstH = Math.Max(4, (dstH + 2) & ~3);
             }
 
-            RgbaImage img = ReadRgbaImage(source, maxDimension);
+            RgbaImage img = isNormalMap
+                ? ReadNormalImage(source, maxDimension)
+                : (isSrgb ? ReadRgbaImage(source, maxDimension) : ReadLinearMaskImage(source, maxDimension));
             if (img == null) return source;
             if (img.Width != dstW || img.Height != dstH)
                 img = img.ResizeBilinear(dstW, dstH);
 
-            var downTex = new Texture2D(dstW, dstH, TextureFormat.RGBA32, mipChain: true, linear: false);
+            var downTex = new Texture2D(dstW, dstH, TextureFormat.RGBA32, mipChain: true, linear: !isSrgb || isNormalMap);
             downTex.name = source.name + "_TZ" + maxDimension;
             downTex.filterMode = FilterMode.Bilinear;
             downTex.wrapMode = source.wrapMode;
@@ -446,10 +473,22 @@ namespace KitWorks.TexZero.Editor
             int n = dstW * dstH;
             var cols = new Color[n];
             float[] src = img.Pixels;
-            for (int i = 0; i < n; i++)
+            if (isNormalMap)
             {
-                int o = i * 4;
-                cols[i] = new Color(src[o], src[o + 1], src[o + 2], src[o + 3]);
+                // PC Unity UnpackNormalmapRGorAG expects DXT5nm (R=1, G=ny, B=1, A=nx)
+                for (int i = 0; i < n; i++)
+                {
+                    int o = i * 4;
+                    cols[i] = new Color(1f, src[o + 1], 1f, src[o]);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    int o = i * 4;
+                    cols[i] = new Color(src[o], src[o + 1], src[o + 2], src[o + 3]);
+                }
             }
             downTex.SetPixels(cols);
             downTex.Apply(updateMipmaps: true, makeNoLongerReadable: false);

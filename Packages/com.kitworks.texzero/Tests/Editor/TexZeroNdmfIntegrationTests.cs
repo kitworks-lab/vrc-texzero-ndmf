@@ -6328,5 +6328,158 @@ namespace KitWorks.TexZero.Tests
                 AssetDatabase.DeleteAsset(texPath);
             }
         }
+
+        [Test]
+        public void Phase22_OutOfBoxDefaults_AndQuickPresets_MatchPhase21BestConfig()
+        {
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Assert.IsNotNull(lilOutline);
+
+            Texture2D texAnime = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(512), "P22DefaultAnime");
+            Texture2D texBump = CreateNormalTexture(512, "P22DefaultBump");
+            Material mat = CreateLilMaterial(lilOutline, "P22DefaultMat", texAnime);
+            mat.SetFloat("_UseBumpMap", 1f);
+            mat.SetTexture("_BumpMap", texBump);
+
+            var avatar = new GameObject("Phase22DefaultAvatar");
+            _createdObjects.Add(avatar);
+            Mesh quad = CreateUnityQuadMesh(4, "P22DefaultQuad");
+            MeshRenderer r = AddQuadChild(avatar, "PartDefault", quad, mat);
+
+            // Freshly attached component with ZERO manual configuration
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            Assert.AreEqual(TexZeroMode.AutoHybridDataTex, opt.DefaultMainTexMode);
+            Assert.AreEqual(TexZeroDataTexBudget.Budget512KB, opt.DataTexBudget);
+            Assert.AreEqual(TexZeroMaxSourceResolution.Max2048, opt.DataTexMaxSourceResolution);
+            Assert.AreEqual(TexZeroEncodingBackend.Auto, opt.EncodingBackend);
+            Assert.IsTrue(opt.RuntimeLodOptimization);
+            Assert.AreEqual(TexZeroMobileBuildPolicy.SkipOnMobile, opt.MobileBuildPolicy);
+            Assert.IsTrue(opt.DownscaleSecondarySlotsInTex2DCrispEdge);
+            Assert.AreEqual(TexZeroQuickPreset.RecommendedHighQuality, opt.DetectActiveQuickPreset());
+
+            // Verify all 4 curated presets apply & round-trip cleanly
+            opt.ApplyQuickPreset(TexZeroQuickPreset.BalancedUltraLight);
+            Assert.AreEqual(TexZeroQuickPreset.BalancedUltraLight, opt.DetectActiveQuickPreset());
+            Assert.AreEqual(TexZeroDataTexBudget.Budget128KB, opt.DataTexBudget);
+            Assert.AreEqual(TexZeroMaxSourceResolution.Max1024, opt.DataTexMaxSourceResolution);
+
+            opt.ApplyQuickPreset(TexZeroQuickPreset.ExtremeZeroTexBaked);
+            Assert.AreEqual(TexZeroQuickPreset.ExtremeZeroTexBaked, opt.DetectActiveQuickPreset());
+            Assert.AreEqual(TexZeroMode.AutoHybridZeroTex, opt.DefaultMainTexMode);
+
+            opt.ApplyQuickPreset(TexZeroQuickPreset.Tex2DCrispEdge512);
+            Assert.AreEqual(TexZeroQuickPreset.Tex2DCrispEdge512, opt.DetectActiveQuickPreset());
+            Assert.AreEqual(TexZeroMode.Tex2DCrispEdge, opt.DefaultMainTexMode);
+            Assert.AreEqual(TexZeroTex2DTargetResolution.Max512, opt.DefaultTex2DCrispTargetRes);
+            Assert.IsTrue(opt.DownscaleSecondarySlotsInTex2DCrispEdge);
+
+            opt.ApplyQuickPreset(TexZeroQuickPreset.RecommendedHighQuality);
+            Assert.AreEqual(TexZeroQuickPreset.RecommendedHighQuality, opt.DetectActiveQuickPreset());
+
+            // Zero-config NDMF build must succeed with 0 fallbacks and massive VRAM drop
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avatar);
+            Assert.IsNotNull(TexZeroPlugin.LastBuildReport);
+            Assert.AreEqual(1, TexZeroPlugin.LastBuildReport.ConvertedMaterials);
+            Assert.AreEqual(0, TexZeroPlugin.LastBuildReport.FallbackMaterials);
+            Assert.IsNotNull(r.sharedMaterial.GetTexture("_TZ_DataTex"));
+            Assert.IsNull(r.sharedMaterial.GetTexture("_MainTex"));
+            Assert.IsNull(r.sharedMaterial.GetTexture("_BumpMap"));
+            Assert.Less(TexZeroPlugin.LastBuildReport.UniqueAvatarFinalBytes, TexZeroPlugin.LastBuildReport.UniqueAvatarOriginalBytes);
+        }
+
+        [Test]
+        public void Phase22_Tex2DCrispEdge_DownscalesSecondarySlots_WithStreamingMipmaps_AndSharedDeduplication()
+        {
+            Shader lilOutline = Shader.Find("Hidden/lilToonOutline");
+            Assert.IsNotNull(lilOutline);
+
+            Texture2D texMain = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(1024), "P22T2DMain1024");
+            Texture2D texBump = CreateNormalTexture(1024, "P22T2DBump1024");
+            Texture2D texEmi = CreateTexture(ProceduralTextureFactory.CreateSharpLogoAndStripes(1024), "P22T2DEmi1024");
+            Texture2D texMask = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(1024), "P22T2DMask1024");
+
+            Material matA = CreateLilMaterial(lilOutline, "P22T2DMatA", texMain);
+            matA.SetFloat("_UseBumpMap", 1f);
+            matA.SetTexture("_BumpMap", texBump);
+            matA.SetFloat("_UseEmission", 1f);
+            matA.SetTexture("_EmissionMap", texEmi);
+            matA.SetFloat("_UseShadow", 1f);
+            matA.SetTexture("_ShadowStrengthMask", texMask);
+            matA.SetTexture("_OutlineWidthMask", texMask);
+
+            // Second material sharing texMain & texBump -> must share the exact same downscaled Texture2D instances!
+            Material matB = CreateLilMaterial(lilOutline, "P22T2DMatB", texMain);
+            matB.SetFloat("_UseBumpMap", 1f);
+            matB.SetTexture("_BumpMap", texBump);
+
+            Mesh quad = CreateUnityQuadMesh(4, "P22T2DQuad");
+            var avatar = new GameObject("Phase22Tex2DSecondaryAvatar");
+            _createdObjects.Add(avatar);
+            MeshRenderer rA = AddQuadChild(avatar, "PartA", quad, matA);
+            MeshRenderer rB = AddQuadChild(avatar, "PartB", quad, matB);
+
+            var opt = avatar.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyQuickPreset(TexZeroQuickPreset.Tex2DCrispEdge512);
+            Assert.AreEqual(TexZeroMode.Tex2DCrispEdge, opt.DefaultMainTexMode);
+            Assert.AreEqual(TexZeroTex2DTargetResolution.Max512, opt.DefaultTex2DCrispTargetRes);
+            Assert.IsTrue(opt.DownscaleSecondarySlotsInTex2DCrispEdge);
+
+            // Zero pre-bake required
+            Assert.AreEqual(0, TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(opt));
+
+            AvatarProcessor.ProcessAvatar(avatar);
+            TexZeroBuildReport rep = TexZeroPlugin.LastBuildReport;
+            Assert.IsNotNull(rep);
+            Assert.AreEqual(2, rep.ConvertedMaterials);
+            Assert.AreEqual(0, rep.FallbackMaterials);
+
+            // Verify every main & secondary texture is <= 512px and has m_StreamingMipmaps == true
+            Texture2D outMainA = rA.sharedMaterial.GetTexture("_MainTex") as Texture2D;
+            Texture2D outBumpA = rA.sharedMaterial.GetTexture("_BumpMap") as Texture2D;
+            Texture2D outEmiA = rA.sharedMaterial.GetTexture("_EmissionMap") as Texture2D;
+            Texture2D outShadA = rA.sharedMaterial.GetTexture("_ShadowStrengthMask") as Texture2D;
+            Texture2D outOlwA = rA.sharedMaterial.GetTexture("_OutlineWidthMask") as Texture2D;
+            Texture2D outMainB = rB.sharedMaterial.GetTexture("_MainTex") as Texture2D;
+            Texture2D outBumpB = rB.sharedMaterial.GetTexture("_BumpMap") as Texture2D;
+
+            Assert.IsNotNull(outMainA); Assert.AreEqual(512, outMainA.width);
+            Assert.IsNotNull(outBumpA); Assert.AreEqual(512, outBumpA.width);
+            Assert.IsNotNull(outEmiA); Assert.AreEqual(512, outEmiA.width);
+            Assert.IsNotNull(outShadA); Assert.AreEqual(512, outShadA.width);
+            Assert.IsNotNull(outOlwA); Assert.AreEqual(512, outOlwA.width);
+
+            // Shared deduplication across materials
+            Assert.AreSame(outMainA, outMainB, "Shared _MainTex must reuse a single downscaled Texture2D across materials!");
+            Assert.AreSame(outBumpA, outBumpB, "Shared _BumpMap must reuse a single downscaled Texture2D across materials!");
+
+            // Streaming mipmaps enabled on every generated downscaled texture
+            foreach (Texture2D dt in new[] { outMainA, outBumpA, outEmiA, outShadA, outOlwA })
+            {
+                using (var so = new SerializedObject(dt))
+                {
+                    SerializedProperty sp = so.FindProperty("m_StreamingMipmaps");
+                    Assert.IsNotNull(sp);
+                    Assert.IsTrue(sp.boolValue, $"m_StreamingMipmaps must be true on {dt.name}");
+                }
+            }
+
+            // Dramatic VRAM drop (> 70% vs original 1024px set) while keeping original assets untouched
+            Assert.Less(rep.UniqueAvatarFinalBytes, rep.UniqueAvatarOriginalBytes / 3,
+                $"Expected > 66% VRAM drop in Tex2DCrispEdge 512 with secondary downscale, got {rep.UniqueAvatarOriginalBytes} -> {rep.UniqueAvatarFinalBytes}");
+            Assert.AreEqual(1024, texMain.width);
+            Assert.AreEqual(1024, texBump.width);
+
+            // Verify opting OUT of secondary downscale keeps secondary textures at original 1024px
+            var avatarOff = new GameObject("Phase22Tex2DSecOffAvatar");
+            _createdObjects.Add(avatarOff);
+            MeshRenderer rOff = AddQuadChild(avatarOff, "PartOff", quad, matA);
+            var optOff = avatarOff.AddComponent<TexZeroAvatarOptimizer>();
+            optOff.ApplyQuickPreset(TexZeroQuickPreset.Tex2DCrispEdge512);
+            optOff.DownscaleSecondarySlotsInTex2DCrispEdge = false;
+            AvatarProcessor.ProcessAvatar(avatarOff);
+            Assert.AreEqual(512, rOff.sharedMaterial.GetTexture("_MainTex").width);
+            Assert.AreEqual(1024, rOff.sharedMaterial.GetTexture("_BumpMap").width);
+        }
     }
 }
