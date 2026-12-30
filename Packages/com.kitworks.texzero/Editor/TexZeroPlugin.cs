@@ -88,6 +88,11 @@ namespace KitWorks.TexZero.Editor
             TexZeroShaderVariantStripper.StripLowPriorityAddVariants = optimizer.StripLowPriorityAddVariants;
 
             var report = new TexZeroBuildReport();
+            TexZeroResolvedBackend resolvedBackend = TexZeroMaterialConverter.ResolveEncodingBackend(optimizer, logWarning: true);
+            report.EncodingBackendName = resolvedBackend.DisplayName;
+            report.UsedGpuCompute = resolvedBackend.UseGpu;
+            report.TotalEncodeBreakdown.BackendName = resolvedBackend.DisplayName;
+            report.TotalEncodeBreakdown.UsedGpuCompute = resolvedBackend.UseGpu;
             report.UniqueAvatarOriginalBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(avatarRoot, out int origTexCount);
             BuildTarget effectiveTarget = ResolveEffectiveBuildTarget();
             report.EffectiveBuildTargetName = effectiveTarget.ToString();
@@ -199,6 +204,8 @@ namespace KitWorks.TexZero.Editor
                     report.TotalOriginalBytes += entry.OriginalTextureBytes;
                     report.TotalFinalBytes += entry.FinalTextureBytes;
                     report.TotalAddedTriangles += entry.AddedTriangles;
+                    if (entry.EncodeBreakdown != null)
+                        report.TotalEncodeBreakdown.AddFrom(entry.EncodeBreakdown);
                     if (entry.GuardTriggered) report.GuardedMaterials++;
                     if (entry.UsedFallback) report.FallbackMaterials++;
                     if (plans[i].UnsupportedFeatureBlocked && plans[i].FeatureCompatibility != null)
@@ -258,6 +265,7 @@ namespace KitWorks.TexZero.Editor
                 LastBuildReport = report;
                 Debug.Log(
                     $"[TexZero] Processed {orderedMaterials.Count} lilToon material(s) ({report.ConvertedMaterials} converted, {report.GuardedMaterials} guarded, {report.FallbackMaterials} fallback, {report.SkippedNonLilToonMaterials.Count} non-lilToon skipped across {report.ScannedAnimationClips} clips). " +
+                    $"Backend: {report.EncodingBackendName} ({report.TotalEncodeBreakdown.TotalEncodeMs:F0} ms: {report.TotalEncodeBreakdown.BuildCompactSummary()}). " +
                     $"Avatar Unique Texture Memory: {VramEstimator.BytesToMegabytes(report.UniqueAvatarOriginalBytes):F2} MB -> {VramEstimator.BytesToMegabytes(report.UniqueAvatarFinalBytes):F2} MB " +
                     $"({finalTexCount} unique tex, Saved {VramEstimator.BytesToMegabytes(report.UniqueAvatarSavedBytes):F2} MB, +{report.TotalAddedTriangles} tris).");
             }

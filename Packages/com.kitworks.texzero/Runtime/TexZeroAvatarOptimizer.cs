@@ -157,6 +157,10 @@ namespace KitWorks.TexZero
         [Tooltip("Phase 17: Maximum native source resolution for DataTexture encoding (Max1024 = L1/L2 up to 1024px, Max2048 = unlocks L3 64x64px/tile native 2048px for 2048px+ source textures).")]
         public TexZeroMaxSourceResolution DataTexMaxSourceResolution = TexZeroMaxSourceResolution.Max1024;
 
+        [Header("Phase 18: GPU Compute Encoder Backend")]
+        [Tooltip("Auto (default): uses Pure Unity HLSL ComputeShader GPU encoding when supported, transparently falling back to single-threaded CPU otherwise. GpuCompute: prefers GPU with fallback warning if unavailable. CpuDeterministic: forces single-threaded CPU encoder.")]
+        public TexZeroEncodingBackend EncodingBackend = TexZeroEncodingBackend.Auto;
+
         [Header("Secondary Texture Policies (Custom Profile / Fallback)")]
         public TexZeroSecondaryMaskPolicy DefaultSecondaryMaskPolicy = TexZeroSecondaryMaskPolicy.FoldConstantOnly;
         public TexZeroEmissionPolicy DefaultEmissionPolicy = TexZeroEmissionPolicy.KeepTexture;

@@ -118,6 +118,8 @@ namespace KitWorks.TexZero.Editor
             List<(Renderer renderer, int submeshIndex)> users)
         {
             TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(optimizer.QualityPreset);
+            TexZeroResolvedBackend resolvedBackend = TexZeroMaterialConverter.ResolveEncodingBackend(optimizer, logWarning: false);
+            ITexZeroGpuAccelerator gpuAcc = resolvedBackend.Accelerator;
             int hardMaxU4 = Math.Min(TexZeroBakedShaderGenerator.HardMaxUint4s, preset.ShaderMaxConstantBytes / 16);
 
             // Estimate conservative secondary budget reservation so Main + Secondary always fit <= 3840 uint4 (60 KB)
@@ -261,7 +263,8 @@ namespace KitWorks.TexZero.Editor
                         activeTileMask,
                         residualSoftShrink: plan.EnableAntiMosaic ? 0.0055f : 0f,
                         boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
-                        adaptiveHighContrastPrecision: !DiagnosticDisableAdaptiveYCoCg);
+                        adaptiveHighContrastPrecision: !DiagnosticDisableAdaptiveYCoCg,
+                        gpuAccelerator: gpuAcc);
                     payload.MainYCoCgResidual = res;
                     usedU4 += res.TotalUint4s;
                     gridW = res.Width;
@@ -283,7 +286,8 @@ namespace KitWorks.TexZero.Editor
                         effectiveCrop,
                         activeTileMask,
                         useD4Symmetry: true,
-                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f);
+                        boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
+                        gpuAccelerator: gpuAcc);
                     payload.MainAdaptiveVqBc1 = avq;
                     usedU4 += avq.TotalUint4s;
                     gridW = avq.Width;
@@ -336,7 +340,8 @@ namespace KitWorks.TexZero.Editor
                         mainImg,
                         preset.BlockBc1Resolution,
                         mainBudgetU4 * 16,
-                        effectiveCrop);
+                        effectiveCrop,
+                        gpuAccelerator: gpuAcc);
                     payload.MainBlockBc1 = bc1;
                     usedU4 += bc1.TotalUint4s;
                     gridW = bc1.Width;
@@ -511,7 +516,7 @@ namespace KitWorks.TexZero.Editor
                         if (resampleSecWithRepack)
                             nImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, nImg);
                         PackedNormalBc5Result normBc5 = SecondarySlotEncoder.EncodeNormalBc5(
-                            nImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4));
+                            nImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4), gpuAccelerator: gpuAcc);
                         payload.BumpMapBc5 = normBc5;
                         usedU4 += normBc5.TotalUint4s + 2;
                     }
@@ -524,7 +529,7 @@ namespace KitWorks.TexZero.Editor
                     {
                         if (resampleSecWithRepack)
                             cImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, cImg);
-                        BlockBC1Result bc1Col = BlockBC1Encoder.Encode(cImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16);
+                        BlockBC1Result bc1Col = BlockBC1Encoder.Encode(cImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16, gpuAccelerator: gpuAcc);
                         AssignColorBc1ToPayload(payload, sp.PropertyName, bc1Col);
                         usedU4 += bc1Col.TotalUint4s + 1;
                     }

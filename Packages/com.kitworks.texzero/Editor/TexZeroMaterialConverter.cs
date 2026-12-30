@@ -31,6 +31,8 @@ namespace KitWorks.TexZero.Editor
         public double MeasuredPsnrDb;
         public double MeasuredSsim;
         public double EncodeTimeMs;
+        public string EncodingBackendName;
+        public TexZeroEncodeBreakdown EncodeBreakdown;
         public int AddedTriangles;
         public bool UsedFallback;
         public string Note;
@@ -65,6 +67,9 @@ namespace KitWorks.TexZero.Editor
         public bool MobileDownscaledOnly;
         public int MobileDownscaledTextureCount;
         public string EffectiveBuildTargetName;
+        public string EncodingBackendName = TexZeroGpuAcceleratorRegistry.CpuBackendDisplayName;
+        public bool UsedGpuCompute;
+        public TexZeroEncodeBreakdown TotalEncodeBreakdown = new TexZeroEncodeBreakdown();
 
         public long SavedBytes => Math.Max(0L, TotalOriginalBytes - TotalFinalBytes);
         public long UniqueAvatarSavedBytes => Math.Max(0L, UniqueAvatarOriginalBytes - UniqueAvatarFinalBytes);
@@ -1198,15 +1203,29 @@ namespace KitWorks.TexZero.Editor
             }
             else if (plan.UsesDataTexture)
             {
-                // Phase 14: Zero-Bake DataTexture path (on-the-fly RGBA32 DataTexture + shared fixed shader!)
+                // Phase 14/18: Zero-Bake DataTexture path (GPU ComputeShader or CPU Single-Threaded fallback + shared fixed shader!)
                 Shader dataTexShader = TexZeroShaderResolver.FindDataTexShader(plan.RenderVariant);
                 if (dataTexShader != null)
                 {
+                    TexZeroResolvedBackend resolvedBackend = ResolveEncodingBackend(optimizer, logWarning: false);
+                    TexZeroEncodeBreakdown localBreakdown = null;
+                    string dtCacheKey = string.IsNullOrEmpty(plan.CompositeBakeHash)
+                        ? null
+                        : $"{plan.CompositeBakeHash}_{resolvedBackend.CacheTag}";
+
                     var sw = System.Diagnostics.Stopwatch.StartNew();
                     TexZeroDataTextureBlob blob = TexZeroEncodingCache.GetOrEncodeDataTex(
-                        plan.CompositeBakeHash,
-                        () => EncodeDataTextureBlob(plan, optimizer, users));
+                        dtCacheKey,
+                        () => EncodeDataTextureBlob(plan, optimizer, users, resolvedBackend.Accelerator, out localBreakdown, resolvedBackend.DisplayName));
                     sw.Stop();
+
+                    entry.EncodingBackendName = resolvedBackend.DisplayName;
+                    entry.EncodeBreakdown = localBreakdown ?? new TexZeroEncodeBreakdown
+                    {
+                        BackendName = resolvedBackend.DisplayName,
+                        UsedGpuCompute = resolvedBackend.UseGpu,
+                        TotalEncodeMs = sw.Elapsed.TotalMilliseconds
+                    };
 
                     if (blob != null)
                     {
@@ -1352,17 +1371,48 @@ namespace KitWorks.TexZero.Editor
             }
         }
 
-        /// <summary>
-        /// Phase 14 zero-bake on-the-fly DataTexture encoder (100% single-threaded &amp; deterministic).
-        /// For Budget60KB, uses the EXACT same budget arithmetic and encoding parameters as TexZeroPackedShaderBaker
-        /// so DataTex-60KB achieves bit-exact 0-Diff parity with Baked-60KB.
-        /// For Budget128KB / Budget256KB, unlocks extended RGB888 Base, dictionaries, L2 1024px tiles, and high-res secondaries!
-        /// </summary>
+        public static TexZeroResolvedBackend ResolveEncodingBackend(TexZeroAvatarOptimizer optimizer, bool logWarning = true)
+        {
+            TexZeroEncodingBackend req = optimizer != null ? optimizer.EncodingBackend : TexZeroEncodingBackend.Auto;
+            TexZeroResolvedBackend resolved = TexZeroGpuAcceleratorRegistry.Resolve(req);
+            if (logWarning && !string.IsNullOrEmpty(resolved.WarningMessage))
+            {
+                Debug.LogWarning(resolved.WarningMessage);
+            }
+            return resolved;
+        }
+
         public static TexZeroDataTextureBlob EncodeDataTextureBlob(
             TexZeroMaterialBakePlan plan,
             TexZeroAvatarOptimizer optimizer,
             List<(Renderer renderer, int submeshIndex)> users)
         {
+            TexZeroResolvedBackend resolved = ResolveEncodingBackend(optimizer, logWarning: false);
+            return EncodeDataTextureBlob(plan, optimizer, users, resolved.Accelerator, out _, resolved.DisplayName);
+        }
+
+        /// <summary>
+        /// Phase 14/18 zero-bake on-the-fly DataTexture encoder (GPU ComputeShader or single-threaded deterministic CPU).
+        /// Records exact per-stage timing breakdown (TextureRead / UvRepack / AVQ / YCoCg / Secondary BC5-BC1 / Pack).
+        /// </summary>
+        public static TexZeroDataTextureBlob EncodeDataTextureBlob(
+            TexZeroMaterialBakePlan plan,
+            TexZeroAvatarOptimizer optimizer,
+            List<(Renderer renderer, int submeshIndex)> users,
+            ITexZeroGpuAccelerator gpuAccelerator,
+            out TexZeroEncodeBreakdown breakdown,
+            string backendDisplayName = null)
+        {
+            var totalSw = System.Diagnostics.Stopwatch.StartNew();
+            bool useGpu = gpuAccelerator != null && gpuAccelerator.IsAvailable;
+            breakdown = new TexZeroEncodeBreakdown
+            {
+                BackendName = !string.IsNullOrEmpty(backendDisplayName)
+                    ? backendDisplayName
+                    : (useGpu ? gpuAccelerator.BackendDisplayName : TexZeroGpuAcceleratorRegistry.CpuBackendDisplayName),
+                UsedGpuCompute = useGpu
+            };
+
             TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(optimizer.QualityPreset);
             TexZeroDataTexBudgetProfile prof = TexZeroDataTexBudgetProfile.Resolve(plan.DataTexBudget, preset);
             int hardMaxU4 = prof.TotalBudgetUint4s;
@@ -1416,12 +1466,16 @@ namespace KitWorks.TexZero.Editor
             {
                 int maxNativeRes = (int)plan.DataTexMaxSourceResolution;
                 int readRes = (payload.UseRepackedUv || maxNativeRes >= 2048) ? 2048 : 1024;
+                var swRead = System.Diagnostics.Stopwatch.StartNew();
                 RgbaImage mainImg = TexZeroTextureReader.ReadRgbaImage(plan.MainTex, readRes);
+                swRead.Stop();
+                breakdown.TextureReadMs += swRead.Elapsed.TotalMilliseconds;
                 if (mainImg == null) return null;
 
                 UvCropRect effectiveCrop = plan.MainUvCrop;
                 bool[] activeTileMask = null;
 
+                var swUv = System.Diagnostics.Stopwatch.StartNew();
                 if (payload.UseRepackedUv && plan.RepackLayout != null && plan.RepackSubmeshInputs != null)
                 {
                     mainImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mainImg);
@@ -1434,6 +1488,8 @@ namespace KitWorks.TexZero.Editor
                     List<Float2> triUvs = TexZeroTextureReader.ExtractActiveSubmeshTriangleUvs(users);
                     activeTileMask = AdaptiveVqBc1Encoder.BuildActiveTileMaskFromUvTriangles(triUvs, effectiveCrop);
                 }
+                swUv.Stop();
+                breakdown.UvRepackMs += swUv.Elapsed.TotalMilliseconds;
 
                 if (plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
                 {
@@ -1447,6 +1503,7 @@ namespace KitWorks.TexZero.Editor
 
                 if (plan.BakedMainKind == BakedMainEncodingKind.YCoCgResidual1024)
                 {
+                    var swMain = System.Diagnostics.Stopwatch.StartNew();
                     YCoCgResidualResult res = YCoCgResidualEncoder.Encode(
                         mainImg,
                         prof.ResidualBaseResolution,
@@ -1459,12 +1516,16 @@ namespace KitWorks.TexZero.Editor
                         boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
                         adaptiveHighContrastPrecision: !TexZeroPackedShaderBaker.DiagnosticDisableAdaptiveYCoCg,
                         allowExtendedBudget: true,
-                        maxNativeResolution: maxNativeRes);
+                        maxNativeResolution: maxNativeRes,
+                        gpuAccelerator: gpuAccelerator);
+                    swMain.Stop();
+                    breakdown.YCoCgEncodeMs += swMain.Elapsed.TotalMilliseconds;
                     payload.MainYCoCgResidual = res;
                     usedU4 += res.TotalUint4s;
                 }
                 else if (plan.BakedMainKind == BakedMainEncodingKind.AdaptiveVqBc1_1024)
                 {
+                    var swMain = System.Diagnostics.Stopwatch.StartNew();
                     AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(
                         mainImg,
                         prof.AdaptiveVqDictSize,
@@ -1474,7 +1535,10 @@ namespace KitWorks.TexZero.Editor
                         useD4Symmetry: true,
                         boundaryContinuityWeight: plan.EnableAntiMosaic ? 0.45f : 0f,
                         allowExtendedBudget: true,
-                        maxNativeResolution: maxNativeRes);
+                        maxNativeResolution: maxNativeRes,
+                        gpuAccelerator: gpuAccelerator);
+                    swMain.Stop();
+                    breakdown.AvqEncodeMs += swMain.Elapsed.TotalMilliseconds;
                     payload.MainAdaptiveVqBc1 = avq;
                     usedU4 += avq.TotalUint4s;
                 }
@@ -1494,13 +1558,24 @@ namespace KitWorks.TexZero.Editor
                 if (sp.IsNormalMap && sp.PropertyName == "_BumpMap")
                 {
                     int nReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
+                    var swR = System.Diagnostics.Stopwatch.StartNew();
                     RgbaImage nImg = TexZeroTextureReader.ReadNormalImage(sp.Texture, nReadRes);
+                    swR.Stop();
+                    breakdown.TextureReadMs += swR.Elapsed.TotalMilliseconds;
                     if (nImg != null)
                     {
                         if (resampleSecWithRepack)
+                        {
+                            var swU = System.Diagnostics.Stopwatch.StartNew();
                             nImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, nImg);
+                            swU.Stop();
+                            breakdown.UvRepackMs += swU.Elapsed.TotalMilliseconds;
+                        }
+                        var swS = System.Diagnostics.Stopwatch.StartNew();
                         PackedNormalBc5Result normBc5 = SecondarySlotEncoder.EncodeNormalBc5(
-                            nImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4));
+                            nImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4), gpuAccelerator: gpuAccelerator);
+                        swS.Stop();
+                        breakdown.SecondaryBc5Bc1Ms += swS.Elapsed.TotalMilliseconds;
                         payload.BumpMapBc5 = normBc5;
                         usedU4 += normBc5.TotalUint4s + 2;
                     }
@@ -1508,12 +1583,24 @@ namespace KitWorks.TexZero.Editor
                 else if (sp.IsColorBc1)
                 {
                     int cReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
+                    var swR = System.Diagnostics.Stopwatch.StartNew();
                     RgbaImage cImg = TexZeroTextureReader.ReadRgbaImage(sp.Texture, cReadRes);
+                    swR.Stop();
+                    breakdown.TextureReadMs += swR.Elapsed.TotalMilliseconds;
                     if (cImg != null)
                     {
                         if (resampleSecWithRepack)
+                        {
+                            var swU = System.Diagnostics.Stopwatch.StartNew();
                             cImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, cImg);
-                        BlockBC1Result bc1Col = BlockBC1Encoder.Encode(cImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16);
+                            swU.Stop();
+                            breakdown.UvRepackMs += swU.Elapsed.TotalMilliseconds;
+                        }
+                        var swS = System.Diagnostics.Stopwatch.StartNew();
+                        BlockBC1Result bc1Col = BlockBC1Encoder.Encode(
+                            cImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4) * 16, gpuAccelerator: gpuAccelerator);
+                        swS.Stop();
+                        breakdown.SecondaryBc5Bc1Ms += swS.Elapsed.TotalMilliseconds;
                         switch (sp.PropertyName)
                         {
                             case "_EmissionMap": payload.EmissionMap = bc1Col; break;
@@ -1527,12 +1614,23 @@ namespace KitWorks.TexZero.Editor
                 else if (sp.IsMask4Bit)
                 {
                     int mReadRes = resampleSecWithRepack ? 512 : Math.Max(256, sp.TargetResolution);
+                    var swR = System.Diagnostics.Stopwatch.StartNew();
                     RgbaImage mImg = TexZeroTextureReader.ReadLinearMaskImage(sp.Texture, mReadRes);
+                    swR.Stop();
+                    breakdown.TextureReadMs += swR.Elapsed.TotalMilliseconds;
                     if (mImg != null)
                     {
                         if (resampleSecWithRepack)
+                        {
+                            var swU = System.Diagnostics.Stopwatch.StartNew();
                             mImg = UvImportanceRepacker.ResampleRepackedImage(plan.RepackLayout, plan.RepackSubmeshInputs, mImg);
+                            swU.Stop();
+                            breakdown.UvRepackMs += swU.Elapsed.TotalMilliseconds;
+                        }
+                        var swS = System.Diagnostics.Stopwatch.StartNew();
                         PackedMask4BitResult mask = SecondarySlotEncoder.EncodeMask4Bit(sp.PropertyName, mImg, sp.TargetResolution, Math.Min(slotBudgetU4, availU4));
+                        swS.Stop();
+                        breakdown.SecondaryBc5Bc1Ms += swS.Elapsed.TotalMilliseconds;
                         switch (sp.PropertyName)
                         {
                             case "_AlphaMask": payload.AlphaMask = mask; break;
@@ -1548,7 +1646,13 @@ namespace KitWorks.TexZero.Editor
                 }
             }
 
-            return TexZeroDataTexturePacker.Pack(payload);
+            var swPack = System.Diagnostics.Stopwatch.StartNew();
+            TexZeroDataTextureBlob packed = TexZeroDataTexturePacker.Pack(payload);
+            swPack.Stop();
+            breakdown.PackMs += swPack.Elapsed.TotalMilliseconds;
+            totalSw.Stop();
+            breakdown.TotalEncodeMs = totalSw.Elapsed.TotalMilliseconds;
+            return packed;
         }
 
         private static Shader FindPreBakedShader(TexZeroAvatarOptimizer optimizer, TexZeroMaterialBakePlan plan)

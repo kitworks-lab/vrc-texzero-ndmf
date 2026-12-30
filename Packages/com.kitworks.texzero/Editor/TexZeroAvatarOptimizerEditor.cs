@@ -104,7 +104,7 @@ namespace KitWorks.TexZero.Editor
 
             serializedObject.Update();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 17 — 極小 DataTexture (0-Bake・60/128/256/512KB・Native 2048px L3) + 0.00MB ZeroTex", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("TexZero NDMF Phase 18 — GPU Compute エンコーダ + 極小 DataTexture (0-Bake・Native 2048px L3) + 0.00MB ZeroTex", EditorStyles.boldLabel);
 
             DrawQuickPresetBar(optimizer);
             EditorGUILayout.Space(4);
@@ -170,6 +170,7 @@ namespace KitWorks.TexZero.Editor
             EditorGUILayout.LabelField("Phase 14/17: 極小 DataTexture モード (事前ベイク不要・共有固定シェーダー・Native 2048px L3)", EditorStyles.boldLabel);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DataTexBudget)), new GUIContent("DataTexture Budget (60 / 128 / 256 / 512KB)"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DataTexMaxSourceResolution)), new GUIContent("Max Source Resolution (1024px / Native 2048px L3)"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EncodingBackend)), new GUIContent("Encoding Backend (Auto / GPU Compute / CPU)"));
 
             EditorGUILayout.Space(4);
             EditorGUILayout.LabelField("Phase 13: Quest / Android & iOS モバイル安全ポリシー", EditorStyles.boldLabel);
@@ -685,14 +686,22 @@ namespace KitWorks.TexZero.Editor
 
             bool previewOn = TexZeroPreviewFilter.PreviewToggleNode.IsEnabled.Value;
             int scannedClips = _lastGuardScan != null ? _lastGuardScan.ScannedClips : 0;
+            TexZeroResolvedBackend activeBackend = TexZeroMaterialConverter.ResolveEncodingBackend(optimizer, logWarning: false);
 
             EditorGUILayout.BeginVertical("helpbox");
             EditorGUILayout.LabelField(
                 $"Materials: {_rows.Count} eligible, {_skippedRows.Count} auto-skipped  |  Unique Textures: {uniqueTexCount} ({VramEstimator.BytesToMegabytes(totalOrig):F2} MB)  |  Est. Shader Blob: {estTotalBlobKb:F1} KB",
                 EditorStyles.boldLabel);
             EditorGUILayout.LabelField(
-                $"NDMF Live Preview: {(previewOn ? "ACTIVE" : "OFF")}  |  Filter: {optimizer.DefaultBlockFilter}  |  UV Repack: {(optimizer.EnableImportanceUvRepack ? "ON" : "OFF")}  |  Guard: {(optimizer.RespectAnimatorGuards ? "ON" : "OFF")} ({guardedCount}/{scannedClips} clips)",
+                $"Backend: {activeBackend.DisplayName}  |  NDMF Live Preview: {(previewOn ? "ACTIVE" : "OFF")}  |  Filter: {optimizer.DefaultBlockFilter}  |  UV Repack: {(optimizer.EnableImportanceUvRepack ? "ON" : "OFF")}  |  Guard: {(optimizer.RespectAnimatorGuards ? "ON" : "OFF")} ({guardedCount}/{scannedClips} clips)",
                 EditorStyles.miniLabel);
+            TexZeroBuildReport lastRep = TexZeroPlugin.LastBuildReport;
+            if (lastRep != null && lastRep.TotalEncodeBreakdown != null && lastRep.TotalEncodeBreakdown.TotalEncodeMs > 0.01)
+            {
+                EditorGUILayout.LabelField(
+                    $"Last Build ({lastRep.EncodingBackendName}): {lastRep.TotalEncodeBreakdown.TotalEncodeMs:F0} ms — {lastRep.TotalEncodeBreakdown.BuildCompactSummary()}",
+                    EditorStyles.miniLabel);
+            }
             if (missingPreBakes > 0)
             {
                 EditorGUILayout.HelpBox(
@@ -1197,9 +1206,11 @@ namespace KitWorks.TexZero.Editor
             if (img == null) return;
 
             TexZeroPresetSettings preset = TexZeroPresetSettings.ForPreset(optimizer.QualityPreset);
+            TexZeroResolvedBackend previewBackend = TexZeroMaterialConverter.ResolveEncodingBackend(optimizer, logWarning: false);
+            ITexZeroGpuAccelerator gpuAcc = previewBackend.Accelerator;
             RgbaImage decoded;
             double encodeMs = 0;
-            string extra = "";
+            string extra = $" | {previewBackend.DisplayName}";
 
             switch (mode)
             {
@@ -1275,7 +1286,7 @@ namespace KitWorks.TexZero.Editor
                 }
                 case TexZeroMode.BlockBC1Shader:
                 {
-                    BlockBC1Result b = BlockBC1Encoder.Encode(img, preset.BlockBc1Resolution, preset.ShaderMaxConstantBytes);
+                    BlockBC1Result b = BlockBC1Encoder.Encode(img, preset.BlockBc1Resolution, preset.ShaderMaxConstantBytes, gpuAccelerator: gpuAcc);
                     decoded = BlockBC1Encoder.Decode(b, img.Width, img.Height, plan == null || plan.BlockFilter != TexZeroBlockFilter.Point1Sample);
                     encodeMs = b.EncodeTimeMs;
                     break;
@@ -1296,10 +1307,10 @@ namespace KitWorks.TexZero.Editor
                     int dictSz = prof != null ? prof.AdaptiveVqDictSize : preset.AdaptiveVqDictSize;
                     int budgetB = prof != null ? prof.TotalBudgetBytes : preset.ShaderMaxConstantBytes;
                     int maxNative = (plan != null && plan.UsesDataTexture) ? (int)plan.DataTexMaxSourceResolution : 1024;
-                    AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(img, dictSz, budgetB, allowExtendedBudget: prof != null, maxNativeResolution: maxNative);
+                    AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(img, dictSz, budgetB, allowExtendedBudget: prof != null, maxNativeResolution: maxNative, gpuAccelerator: gpuAcc);
                     decoded = AdaptiveVqBc1Encoder.Decode(avq, img.Width, img.Height, plan == null || plan.BlockFilter != TexZeroBlockFilter.Point1Sample);
                     encodeMs = avq.EncodeTimeMs;
-                    extra = " | " + avq.BuildLevelSummary();
+                    extra += " | " + avq.BuildLevelSummary();
                     break;
                 }
                 case TexZeroMode.YCoCgResidual1024:
@@ -1313,10 +1324,10 @@ namespace KitWorks.TexZero.Editor
                     int gDict = prof != null ? prof.ResidualGainDictSize : preset.ResidualGainDictSize;
                     int budgetB = prof != null ? prof.TotalBudgetBytes : preset.ShaderMaxConstantBytes;
                     int maxNative = (plan != null && plan.UsesDataTexture) ? (int)plan.DataTexMaxSourceResolution : 1024;
-                    YCoCgResidualResult res = YCoCgResidualEncoder.Encode(img, bRes, sDict, gDict, budgetB, allowExtendedBudget: prof != null, maxNativeResolution: maxNative);
+                    YCoCgResidualResult res = YCoCgResidualEncoder.Encode(img, bRes, sDict, gDict, budgetB, allowExtendedBudget: prof != null, maxNativeResolution: maxNative, gpuAccelerator: gpuAcc);
                     decoded = YCoCgResidualEncoder.Decode(res, img.Width, img.Height, plan == null || plan.BlockFilter != TexZeroBlockFilter.Point1Sample);
                     encodeMs = res.EncodeTimeMs;
-                    extra = " | " + res.BuildLevelSummary();
+                    extra += " | " + res.BuildLevelSummary();
                     break;
                 }
                 case TexZeroMode.AdaptiveDct_1024:

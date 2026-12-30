@@ -293,6 +293,7 @@ namespace KitWorks.TexZero.Editor
               .Append((int)opt.MobileDownscaleMaxSize).Append('|')
               .Append((int)opt.DataTexBudget).Append('|')
               .Append((int)opt.DataTexMaxSourceResolution).Append('|')
+              .Append((int)opt.EncodingBackend).Append('|')
               .Append((int)opt.DefaultSecondaryMaskPolicy).Append('|')
               .Append((int)opt.DefaultEmissionPolicy).Append('|')
               .Append((int)opt.DefaultNormalPolicy).Append('|')
