@@ -35,8 +35,21 @@ namespace KitWorks.TexZero.Editor
         private int _kAvqEncodeBc1 = -1;
         private int _kAvqBoundary = -1;
 
+        private int _kYCoCgDecompose = -1;
+        private int _kYCoCgClearShape = -1;
+        private int _kYCoCgAssignShape = -1;
+        private int _kYCoCgFinalizeShape = -1;
+        private int _kYCoCgQuantShape = -1;
+        private int _kYCoCgOptGains = -1;
+        private int _kYCoCgClearGain = -1;
+        private int _kYCoCgAssignGain = -1;
+        private int _kYCoCgFinalizeGain = -1;
+        private int _kYCoCgJointAssign = -1;
+        private int _kYCoCgBoundary = -1;
+
         private bool _initialized;
         private bool _avqReady;
+        private bool _ycocgReady;
         private string _unavailableReason = string.Empty;
 
         static UnityComputeGpuAccelerator()
@@ -54,7 +67,7 @@ namespace KitWorks.TexZero.Editor
             {
                 if (DiagnosticForceUnavailable) return false;
                 EnsureInitialized();
-                return _avqReady;
+                return _avqReady && _ycocgReady;
             }
         }
 
@@ -77,6 +90,7 @@ namespace KitWorks.TexZero.Editor
         {
             _initialized = false;
             _avqReady = false;
+            _ycocgReady = false;
             _avqShader = null;
             _ycocgShader = null;
             _secondaryShader = null;
@@ -92,6 +106,7 @@ namespace KitWorks.TexZero.Editor
             {
                 _unavailableReason = $"SystemInfo.supportsComputeShaders={SystemInfo.supportsComputeShaders}, deviceType={SystemInfo.graphicsDeviceType}";
                 _avqReady = false;
+                _ycocgReady = false;
                 return;
             }
 
@@ -112,25 +127,73 @@ namespace KitWorks.TexZero.Editor
                 _kAvqEncodeBc1 = _avqShader.FindKernel("AvqEncodeDictBc1AndDecode");
                 _kAvqBoundary = _avqShader.FindKernel("AvqBoundaryRefineCheckerboard");
 
-                bool allSupported = _avqShader.IsSupported(_kAvqMeans)
-                                 && _avqShader.IsSupported(_kAvqClear)
-                                 && _avqShader.IsSupported(_kAvqAssign)
-                                 && _avqShader.IsSupported(_kAvqFinalize)
-                                 && _avqShader.IsSupported(_kAvqEncodeBc1)
-                                 && _avqShader.IsSupported(_kAvqBoundary);
-                if (!allSupported)
+                bool allAvqSupported = _avqShader.IsSupported(_kAvqMeans)
+                                    && _avqShader.IsSupported(_kAvqClear)
+                                    && _avqShader.IsSupported(_kAvqAssign)
+                                    && _avqShader.IsSupported(_kAvqFinalize)
+                                    && _avqShader.IsSupported(_kAvqEncodeBc1)
+                                    && _avqShader.IsSupported(_kAvqBoundary);
+                if (!allAvqSupported)
                 {
                     _unavailableReason = "One or more AVQ ComputeShader kernels are not supported on current GPU.";
                     _avqReady = false;
                     return;
                 }
                 _avqReady = true;
-                _unavailableReason = string.Empty;
             }
             catch (Exception ex)
             {
                 _unavailableReason = $"Failed to initialize AVQ ComputeShader: {ex.Message}";
                 _avqReady = false;
+                return;
+            }
+
+            _ycocgShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(YCoCgComputeShaderPath);
+            if (_ycocgShader == null)
+            {
+                _unavailableReason = $"ComputeShader not found at '{YCoCgComputeShaderPath}'";
+                _ycocgReady = false;
+                return;
+            }
+
+            try
+            {
+                _kYCoCgDecompose = _ycocgShader.FindKernel("YCoCgDecomposeRank1");
+                _kYCoCgClearShape = _ycocgShader.FindKernel("YCoCgClearShapeAccum");
+                _kYCoCgAssignShape = _ycocgShader.FindKernel("YCoCgShapeAssignD4Exact");
+                _kYCoCgFinalizeShape = _ycocgShader.FindKernel("YCoCgFinalizeShapes");
+                _kYCoCgQuantShape = _ycocgShader.FindKernel("YCoCgQuantizeShapes");
+                _kYCoCgOptGains = _ycocgShader.FindKernel("YCoCgComputeOptimalGains");
+                _kYCoCgClearGain = _ycocgShader.FindKernel("YCoCgClearGainAccum");
+                _kYCoCgAssignGain = _ycocgShader.FindKernel("YCoCgGainAssign");
+                _kYCoCgFinalizeGain = _ycocgShader.FindKernel("YCoCgFinalizeGains");
+                _kYCoCgJointAssign = _ycocgShader.FindKernel("YCoCgJointAssignD4Exact");
+                _kYCoCgBoundary = _ycocgShader.FindKernel("YCoCgBoundaryRefineCheckerboard");
+
+                bool allYCoCgSupported = _ycocgShader.IsSupported(_kYCoCgDecompose)
+                                      && _ycocgShader.IsSupported(_kYCoCgClearShape)
+                                      && _ycocgShader.IsSupported(_kYCoCgAssignShape)
+                                      && _ycocgShader.IsSupported(_kYCoCgFinalizeShape)
+                                      && _ycocgShader.IsSupported(_kYCoCgQuantShape)
+                                      && _ycocgShader.IsSupported(_kYCoCgOptGains)
+                                      && _ycocgShader.IsSupported(_kYCoCgClearGain)
+                                      && _ycocgShader.IsSupported(_kYCoCgAssignGain)
+                                      && _ycocgShader.IsSupported(_kYCoCgFinalizeGain)
+                                      && _ycocgShader.IsSupported(_kYCoCgJointAssign)
+                                      && _ycocgShader.IsSupported(_kYCoCgBoundary);
+                if (!allYCoCgSupported)
+                {
+                    _unavailableReason = "One or more YCoCgResidual ComputeShader kernels are not supported on current GPU.";
+                    _ycocgReady = false;
+                    return;
+                }
+                _ycocgReady = true;
+                _unavailableReason = string.Empty;
+            }
+            catch (Exception ex)
+            {
+                _unavailableReason = $"Failed to initialize YCoCgResidual ComputeShader: {ex.Message}";
+                _ycocgReady = false;
             }
         }
 
@@ -359,7 +422,318 @@ namespace KitWorks.TexZero.Editor
             outBlockSym = null;
             outBlockSign = null;
             outBlockGainIdx = null;
-            return false;
+
+            if (!IsAvailable || !_ycocgReady || _ycocgShader == null) return false;
+            if (blockResidRgb == null || initShapeCentroids == null || totalBlocks <= 0 || shapeDictSize <= 0 || maxGainDict <= 0)
+                return false;
+
+            ComputeBuffer residRgbBuf = null;
+            ComputeBuffer rawShapeBuf = null;
+            ComputeBuffer shapeWeightBuf = null;
+            ComputeBuffer shapeCentroidsBuf = null;
+            ComputeBuffer blockShapeKeyBuf = null;
+            ComputeBuffer shapeAccumBuf = null;
+            ComputeBuffer shapeAccumWBuf = null;
+            ComputeBuffer shapeDictWordsBuf = null;
+            ComputeBuffer qShapesBuf = null;
+            ComputeBuffer qShapeNormSqBuf = null;
+            ComputeBuffer qShapeTopSqBuf = null;
+            ComputeBuffer qShapeLeftSqBuf = null;
+            ComputeBuffer blockGainsBuf = null;
+            ComputeBuffer blockGainWeightsBuf = null;
+            ComputeBuffer blockSoftShrunkBuf = null;
+            ComputeBuffer anySoftShrunkBuf = null;
+            ComputeBuffer gainCentroidsBuf = null;
+            ComputeBuffer gainAccumBuf = null;
+            ComputeBuffer gainAccumWBuf = null;
+            ComputeBuffer qGainsW2Buf = null;
+            ComputeBuffer codesBufA = null;
+            ComputeBuffer codesBufB = null;
+            ComputeBuffer boundaryMetaBuf = null;
+
+            try
+            {
+                int groupsBlocks = DivCeil(totalBlocks, 64);
+                int groupsShapes = DivCeil(shapeDictSize, 64);
+                int groupsClearShape = DivCeil(shapeDictSize * 16, 64);
+
+                residRgbBuf = new ComputeBuffer(totalBlocks * 48, sizeof(float));
+                residRgbBuf.SetData(blockResidRgb, 0, 0, totalBlocks * 48);
+
+                rawShapeBuf = new ComputeBuffer(totalBlocks * 16, sizeof(float));
+                shapeWeightBuf = new ComputeBuffer(totalBlocks, sizeof(float));
+                shapeCentroidsBuf = new ComputeBuffer(shapeDictSize * 16, sizeof(float));
+                shapeCentroidsBuf.SetData(initShapeCentroids, 0, 0, shapeDictSize * 16);
+
+                blockShapeKeyBuf = new ComputeBuffer(totalBlocks, sizeof(uint));
+                shapeAccumBuf = new ComputeBuffer(shapeDictSize * 16, sizeof(int));
+                shapeAccumWBuf = new ComputeBuffer(shapeDictSize, sizeof(uint));
+                shapeDictWordsBuf = new ComputeBuffer(shapeDictSize * 2, sizeof(uint));
+                qShapesBuf = new ComputeBuffer(shapeDictSize * 16, sizeof(float));
+                qShapeNormSqBuf = new ComputeBuffer(shapeDictSize, sizeof(float));
+                qShapeTopSqBuf = new ComputeBuffer(shapeDictSize * 8, sizeof(float));
+                qShapeLeftSqBuf = new ComputeBuffer(shapeDictSize * 8, sizeof(float));
+
+                blockGainsBuf = new ComputeBuffer(totalBlocks * 3, sizeof(float));
+                blockGainWeightsBuf = new ComputeBuffer(totalBlocks, sizeof(float));
+                blockSoftShrunkBuf = new ComputeBuffer(totalBlocks, sizeof(uint));
+                anySoftShrunkBuf = new ComputeBuffer(1, sizeof(uint));
+                anySoftShrunkBuf.SetData(new uint[] { 0u });
+
+                _ycocgShader.SetInt("_TotalBlocks", totalBlocks);
+                _ycocgShader.SetInt("_ShapeDictSize", shapeDictSize);
+                _ycocgShader.SetInt("_AdaptiveHighContrast", adaptiveHighContrastPrecision ? 1 : 0);
+                _ycocgShader.SetFloat("_ResidualSoftShrink", residualSoftShrink);
+                _ycocgShader.SetFloat("_BoundaryWeight", boundaryContinuityWeight);
+
+                // 1. GPU Rank-1 SVD decomposition
+                _ycocgShader.SetBuffer(_kYCoCgDecompose, "_BlockResidRgb", residRgbBuf);
+                _ycocgShader.SetBuffer(_kYCoCgDecompose, "_BlockRawShape", rawShapeBuf);
+                _ycocgShader.SetBuffer(_kYCoCgDecompose, "_BlockShapeWeight", shapeWeightBuf);
+                _ycocgShader.Dispatch(_kYCoCgDecompose, groupsBlocks, 1, 1);
+
+                // 2. Full S x 8 x 2 exact D4 shape LBG refinement (4 GPU-resident iterations)
+                _ycocgShader.SetBuffer(_kYCoCgClearShape, "_ShapeAccum", shapeAccumBuf);
+                _ycocgShader.SetBuffer(_kYCoCgClearShape, "_ShapeAccumW", shapeAccumWBuf);
+
+                _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_BlockRawShape", rawShapeBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_BlockShapeWeight", shapeWeightBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_ShapeCentroids", shapeCentroidsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_BlockShapeKey", blockShapeKeyBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_ShapeAccum", shapeAccumBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignShape, "_ShapeAccumW", shapeAccumWBuf);
+
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeShape, "_ShapeAccum", shapeAccumBuf);
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeShape, "_ShapeAccumW", shapeAccumWBuf);
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeShape, "_ShapeCentroids", shapeCentroidsBuf);
+
+                _ycocgShader.SetInt("_DoAccumulate", 1);
+                for (int it = 0; it < 4; it++)
+                {
+                    _ycocgShader.Dispatch(_kYCoCgClearShape, groupsClearShape, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgAssignShape, groupsBlocks, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgFinalizeShape, groupsShapes, 1, 1);
+                }
+                _ycocgShader.SetInt("_DoAccumulate", 0);
+                _ycocgShader.Dispatch(_kYCoCgAssignShape, groupsBlocks, 1, 1);
+
+                // 3. Quantize ShapeDict to 4-bit [-7..+7] & precompute norms + top/left edge norms
+                _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_ShapeCentroids", shapeCentroidsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_ShapeDictWords", shapeDictWordsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_QShapes", qShapesBuf);
+                _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_QShapeNormSq", qShapeNormSqBuf);
+                _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_QShapeTopSq", qShapeTopSqBuf);
+                _ycocgShader.SetBuffer(_kYCoCgQuantShape, "_QShapeLeftSq", qShapeLeftSqBuf);
+                _ycocgShader.Dispatch(_kYCoCgQuantShape, groupsShapes, 1, 1);
+
+                // 4. Compute L2-optimal 3D RGB gains + Phase 7 C1 soft-shrinkage
+                _ycocgShader.SetBuffer(_kYCoCgOptGains, "_BlockResidRgb", residRgbBuf);
+                _ycocgShader.SetBuffer(_kYCoCgOptGains, "_BlockShapeKey", blockShapeKeyBuf);
+                _ycocgShader.SetBuffer(_kYCoCgOptGains, "_QShapes", qShapesBuf);
+                _ycocgShader.SetBuffer(_kYCoCgOptGains, "_QShapeNormSq", qShapeNormSqBuf);
+                _ycocgShader.SetBuffer(_kYCoCgOptGains, "_BlockGains", blockGainsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgOptGains, "_BlockGainWeights", blockGainWeightsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgOptGains, "_BlockSoftShrunk", blockSoftShrunkBuf);
+                _ycocgShader.SetBuffer(_kYCoCgOptGains, "_AnySoftShrunk", anySoftShrunkBuf);
+                _ycocgShader.Dispatch(_kYCoCgOptGains, groupsBlocks, 1, 1);
+
+                // 5. Fast deterministic strided TSVQ seeding for 3D RGB GainDict (< 1 ms on <= 8192 3D vectors)
+                var allGains = new float[totalBlocks * 3];
+                var allGainW = new float[totalBlocks];
+                var anyShrunkArr = new uint[1];
+                blockGainsBuf.GetData(allGains);
+                blockGainWeightsBuf.GetData(allGainW);
+                anySoftShrunkBuf.GetData(anyShrunkArr);
+                bool anySoftShrunk = anyShrunkArr[0] != 0u;
+
+                int maxSeedG = Math.Max(maxGainDict * 32, 8192);
+                int gStep = totalBlocks > maxSeedG ? Math.Max(1, totalBlocks / maxSeedG) : 1;
+                int gSeedCount = (totalBlocks + gStep - 1) / gStep;
+                var seedGains = new float[gSeedCount * 3];
+                var seedGainW = new float[gSeedCount];
+                for (int si = 0; si < gSeedCount; si++)
+                {
+                    int srcB = si * gStep;
+                    seedGains[si * 3] = allGains[srcB * 3];
+                    seedGains[si * 3 + 1] = allGains[srcB * 3 + 1];
+                    seedGains[si * 3 + 2] = allGains[srcB * 3 + 2];
+                    seedGainW[si] = allGainW[srcB];
+                }
+
+                float[] initGainCentroids = YCoCgResidualEncoder.BuildInitialWeightedCodebookFlat(
+                    seedGains, seedGainW, gSeedCount, 3, maxGainDict, out int actualGainDict);
+
+                gainCentroidsBuf = new ComputeBuffer(actualGainDict * 3, sizeof(float));
+                gainCentroidsBuf.SetData(initGainCentroids, 0, 0, actualGainDict * 3);
+                gainAccumBuf = new ComputeBuffer(actualGainDict * 3, sizeof(int));
+                gainAccumWBuf = new ComputeBuffer(actualGainDict, sizeof(uint));
+
+                int groupsGains = DivCeil(actualGainDict, 64);
+                int groupsClearGain = DivCeil(actualGainDict * 3, 64);
+                _ycocgShader.SetInt("_GainDictSize", actualGainDict);
+
+                _ycocgShader.SetBuffer(_kYCoCgClearGain, "_GainAccum", gainAccumBuf);
+                _ycocgShader.SetBuffer(_kYCoCgClearGain, "_GainAccumW", gainAccumWBuf);
+
+                _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_BlockGains", blockGainsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_BlockGainWeights", blockGainWeightsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_GainCentroids", gainCentroidsBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_GainAccum", gainAccumBuf);
+                _ycocgShader.SetBuffer(_kYCoCgAssignGain, "_GainAccumW", gainAccumWBuf);
+
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeGain, "_GainAccum", gainAccumBuf);
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeGain, "_GainAccumW", gainAccumWBuf);
+                _ycocgShader.SetBuffer(_kYCoCgFinalizeGain, "_GainCentroids", gainCentroidsBuf);
+
+                // 6 GPU-resident Gain LBG iterations
+                for (int it = 0; it < 6; it++)
+                {
+                    _ycocgShader.Dispatch(_kYCoCgClearGain, groupsClearGain, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgAssignGain, groupsBlocks, 1, 1);
+                    _ycocgShader.Dispatch(_kYCoCgFinalizeGain, groupsGains, 1, 1);
+                }
+
+                // Read back small GainDict (<= 3 KB), enforce exact zero-gain entry, quantize to 10-10-10
+                var refinedGains = new float[actualGainDict * 3];
+                gainCentroidsBuf.GetData(refinedGains);
+
+                int zeroGainIdx = 0;
+                if (anySoftShrunk && actualGainDict >= 2)
+                {
+                    float minNorm = float.MaxValue;
+                    for (int g = 0; g < actualGainDict; g++)
+                    {
+                        float r = refinedGains[g * 3], gr = refinedGains[g * 3 + 1], b = refinedGains[g * 3 + 2];
+                        float n2 = r * r + gr * gr + b * b;
+                        if (n2 < minNorm) { minNorm = n2; zeroGainIdx = g; }
+                    }
+                    refinedGains[zeroGainIdx * 3] = 0f;
+                    refinedGains[zeroGainIdx * 3 + 1] = 0f;
+                    refinedGains[zeroGainIdx * 3 + 2] = 0f;
+                }
+
+                var gainDictWords = new uint[actualGainDict];
+                var qGainsW2 = new Vector4[actualGainDict];
+                for (int g = 0; g < actualGainDict; g++)
+                {
+                    uint word = YCoCgResidualEncoder.PackGain101010(refinedGains[g * 3], refinedGains[g * 3 + 1], refinedGains[g * 3 + 2]);
+                    gainDictWords[g] = word;
+                    YCoCgResidualEncoder.UnpackGain101010(word, out float qr, out float qg, out float qb);
+                    float w2 = 1.2f * qr * qr + 2.0f * qg * qg + 0.8f * qb * qb;
+                    qGainsW2[g] = new Vector4(qr, qg, qb, w2);
+                }
+
+                qGainsW2Buf = new ComputeBuffer(actualGainDict, sizeof(float) * 4);
+                qGainsW2Buf.SetData(qGainsW2);
+                codesBufA = new ComputeBuffer(totalBlocks, sizeof(uint));
+                codesBufB = new ComputeBuffer(totalBlocks, sizeof(uint));
+
+                // 6. Full S x 8 x 2 x G Exact Joint Assignment
+                _ycocgShader.SetInt("_ZeroGainIdx", zeroGainIdx);
+                _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_BlockResidRgb", residRgbBuf);
+                _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_BlockSoftShrunk", blockSoftShrunkBuf);
+                _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_QShapes", qShapesBuf);
+                _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_QShapeNormSq", qShapeNormSqBuf);
+                _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_QGainsW2", qGainsW2Buf);
+                _ycocgShader.SetBuffer(_kYCoCgJointAssign, "_OutBlockCodes", codesBufA);
+                _ycocgShader.Dispatch(_kYCoCgJointAssign, groupsBlocks, 1, 1);
+
+                ComputeBuffer finalCodesBuf = codesBufA;
+
+                // 7. Race-Free 2-Pass Checkerboard Algebraic Boundary Continuity Refinement
+                if (boundaryContinuityWeight > 1e-5f && shapeDictSize > 1 && boundaryMeta != null && boundaryMeta.Length == totalBlocks)
+                {
+                    boundaryMetaBuf = new ComputeBuffer(totalBlocks, Marshal.SizeOf<GpuBlockBoundaryMeta>());
+                    boundaryMetaBuf.SetData(boundaryMeta);
+
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_BlockResidRgb", residRgbBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_QShapes", qShapesBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_QShapeNormSq", qShapeNormSqBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_QShapeTopSq", qShapeTopSqBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_QShapeLeftSq", qShapeLeftSqBuf);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_QGainsW2", qGainsW2Buf);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_BoundaryMeta", boundaryMetaBuf);
+
+                    // Pass 0: even parity (A -> B)
+                    _ycocgShader.SetInt("_PassParity", 0);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_InBlockCodes", codesBufA);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_OutBlockCodes", codesBufB);
+                    _ycocgShader.Dispatch(_kYCoCgBoundary, groupsBlocks, 1, 1);
+
+                    // Pass 1: odd parity (B -> A)
+                    _ycocgShader.SetInt("_PassParity", 1);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_InBlockCodes", codesBufB);
+                    _ycocgShader.SetBuffer(_kYCoCgBoundary, "_OutBlockCodes", codesBufA);
+                    _ycocgShader.Dispatch(_kYCoCgBoundary, groupsBlocks, 1, 1);
+
+                    finalCodesBuf = codesBufA;
+                }
+
+                // 8. Final readback
+                var shapeWords = new uint[shapeDictSize * 2];
+                shapeDictWordsBuf.GetData(shapeWords);
+                var packedCodes = new uint[totalBlocks];
+                finalCodesBuf.GetData(packedCodes);
+
+                var sIdxArr = new int[totalBlocks];
+                var symArr = new byte[totalBlocks];
+                var signArr = new byte[totalBlocks];
+                var gIdxArr = new int[totalBlocks];
+
+                for (int b = 0; b < totalBlocks; b++)
+                {
+                    uint code = packedCodes[b];
+                    int s = (int)(code & 0x3FFu);
+                    if (s >= shapeDictSize) s = 0;
+                    int g = (int)((code >> 14) & 0x3FFu);
+                    if (g >= actualGainDict) g = 0;
+                    sIdxArr[b] = s;
+                    symArr[b] = (byte)((code >> 10) & 7u);
+                    signArr[b] = (byte)((code >> 13) & 1u);
+                    gIdxArr[b] = g;
+                }
+
+                outShapeDictWords = shapeWords;
+                outActualShapeDict = shapeDictSize;
+                outGainDictWords = gainDictWords;
+                outActualGainDict = actualGainDict;
+                outBlockShapeIdx = sIdxArr;
+                outBlockSym = symArr;
+                outBlockSign = signArr;
+                outBlockGainIdx = gIdxArr;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[TexZero GPU] YCoCgResidual ComputeShader failed ({ex.Message}); falling back to CPU Single-Threaded.");
+                return false;
+            }
+            finally
+            {
+                SafeRelease(ref residRgbBuf);
+                SafeRelease(ref rawShapeBuf);
+                SafeRelease(ref shapeWeightBuf);
+                SafeRelease(ref shapeCentroidsBuf);
+                SafeRelease(ref blockShapeKeyBuf);
+                SafeRelease(ref shapeAccumBuf);
+                SafeRelease(ref shapeAccumWBuf);
+                SafeRelease(ref shapeDictWordsBuf);
+                SafeRelease(ref qShapesBuf);
+                SafeRelease(ref qShapeNormSqBuf);
+                SafeRelease(ref qShapeTopSqBuf);
+                SafeRelease(ref qShapeLeftSqBuf);
+                SafeRelease(ref blockGainsBuf);
+                SafeRelease(ref blockGainWeightsBuf);
+                SafeRelease(ref blockSoftShrunkBuf);
+                SafeRelease(ref anySoftShrunkBuf);
+                SafeRelease(ref gainCentroidsBuf);
+                SafeRelease(ref gainAccumBuf);
+                SafeRelease(ref gainAccumWBuf);
+                SafeRelease(ref qGainsW2Buf);
+                SafeRelease(ref codesBufA);
+                SafeRelease(ref codesBufB);
+                SafeRelease(ref boundaryMetaBuf);
+            }
         }
 
         public bool TryRefineAndEncodeNormalBc5(

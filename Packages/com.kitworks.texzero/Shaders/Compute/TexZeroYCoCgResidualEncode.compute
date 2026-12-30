@@ -1,0 +1,1015 @@
+// TexZero NDMF Phase 18: 100% Deterministic GPU ComputeShader for YCoCgResidual
+// - GPU Rank-1 SVD residual shape decomposition
+// - Full S x 8 x 2 exact D4 shape LBG E-step + fixed-point signed int atomic M-step (100% bit-deterministic)
+// - GPU optimal RGB gain fitting + C1 soft-shrinkage + Gain LBG
+// - Full S x 8 x 2 x G mathematically exact joint (shape, D4, sign, gain) assignment
+// - Race-free 2-pass checkerboard algebraic boundary continuity refinement over all S x 8 x 2 shapes + exact gain re-opt
+
+#pragma kernel YCoCgDecomposeRank1
+#pragma kernel YCoCgClearShapeAccum
+#pragma kernel YCoCgShapeAssignD4Exact
+#pragma kernel YCoCgFinalizeShapes
+#pragma kernel YCoCgQuantizeShapes
+#pragma kernel YCoCgComputeOptimalGains
+#pragma kernel YCoCgClearGainAccum
+#pragma kernel YCoCgGainAssign
+#pragma kernel YCoCgFinalizeGains
+#pragma kernel YCoCgJointAssignD4Exact
+#pragma kernel YCoCgBoundaryRefineCheckerboard
+
+struct GpuBlockBoundaryMeta
+{
+    int TopNeighborIdx;
+    int LeftNeighborIdx;
+    uint ParityAndFlags;
+    uint Reserved;
+};
+
+static const float kShapeFixedScale = 512.0f;
+static const float kGainFixedScale = 256.0f;
+
+uint _TotalBlocks;
+uint _ShapeDictSize;
+uint _GainDictSize;
+uint _DoAccumulate;
+uint _AdaptiveHighContrast;
+uint _ZeroGainIdx;
+uint _PassParity;
+float _ResidualSoftShrink;
+float _BoundaryWeight;
+
+StructuredBuffer<float> _BlockResidRgb;
+StructuredBuffer<GpuBlockBoundaryMeta> _BoundaryMeta;
+StructuredBuffer<uint> _InBlockCodes;
+
+RWStructuredBuffer<float> _BlockRawShape;
+RWStructuredBuffer<float> _BlockShapeWeight;
+RWStructuredBuffer<float> _ShapeCentroids;
+RWStructuredBuffer<uint> _BlockShapeKey;
+RWStructuredBuffer<int> _ShapeAccum;
+RWStructuredBuffer<uint> _ShapeAccumW;
+
+RWStructuredBuffer<uint> _ShapeDictWords;
+RWStructuredBuffer<float> _QShapes;
+RWStructuredBuffer<float> _QShapeNormSq;
+RWStructuredBuffer<float> _QShapeTopSq;
+RWStructuredBuffer<float> _QShapeLeftSq;
+
+RWStructuredBuffer<float> _BlockGains;
+RWStructuredBuffer<float> _BlockGainWeights;
+RWStructuredBuffer<uint> _BlockSoftShrunk;
+RWStructuredBuffer<uint> _AnySoftShrunk;
+
+RWStructuredBuffer<float> _GainCentroids;
+RWStructuredBuffer<int> _GainAccum;
+RWStructuredBuffer<uint> _GainAccumW;
+RWStructuredBuffer<float4> _QGainsW2; // xyz = qGain RGB, w = 1.2*r^2 + 2.0*g^2 + 0.8*b^2
+
+RWStructuredBuffer<uint> _OutBlockCodes;
+
+uint D4ForwardIdx(uint sym, uint pk)
+{
+    uint lx = pk & 3u;
+    uint ly = pk >> 2u;
+    uint sx = ((sym & 1u) != 0u) ? (3u - lx) : lx;
+    uint sy = ((sym & 2u) != 0u) ? (3u - ly) : ly;
+    uint rx = ((sym & 4u) != 0u) ? sy : sx;
+    uint ry = ((sym & 4u) != 0u) ? sx : sy;
+    return (ry << 2u) | rx;
+}
+
+int DeterministicRoundSigned(float v)
+{
+    if (v >= 0.0f) return (int)floor(v + 0.5f);
+    return -(int)floor(-v + 0.5f);
+}
+
+uint PackBlockCode(uint s, uint sym, uint sgn, uint g, uint shrunk)
+{
+    return (s & 0x3FFu) | ((sym & 7u) << 10u) | ((sgn & 1u) << 13u) | ((g & 0x3FFu) << 14u) | ((shrunk & 1u) << 24u);
+}
+
+// =========================================================================================
+// Kernel 1: GPU Rank-1 SVD Decomposition (exact match to YCoCgResidualEncoder.DecomposeRank1)
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgDecomposeRank1(uint3 tid : SV_DispatchThreadID)
+{
+    uint b = tid.x;
+    if (b >= _TotalBlocks) return;
+
+    uint rOff = b * 48u;
+    float3 e[16];
+    float g00 = 0.0f, g01 = 0.0f, g02 = 0.0f, g11 = 0.0f, g12 = 0.0f, g22 = 0.0f;
+    float maxE = 0.0f;
+    uint maxK = 0u;
+
+    [unroll]
+    for (uint k = 0u; k < 16u; k++)
+    {
+        uint o = rOff + k * 3u;
+        float3 v = float3(_BlockResidRgb[o], _BlockResidRgb[o + 1u], _BlockResidRgb[o + 2u]);
+        e[k] = v;
+        g00 += v.x * v.x; g01 += v.x * v.y; g02 += v.x * v.z;
+        g11 += v.y * v.y; g12 += v.y * v.z; g22 += v.z * v.z;
+        float sq = dot(v, v);
+        if (sq > maxE) { maxE = sq; maxK = k; }
+    }
+
+    uint sOff = b * 16u;
+    float trace = g00 + g11 + g22;
+    if (trace < 1e-8f)
+    {
+        [unroll]
+        for (uint k0 = 0u; k0 < 16u; k0++) _BlockRawShape[sOff + k0] = 0.0f;
+        _BlockShapeWeight[b] = 0.01f;
+        return;
+    }
+
+    float3 axis = e[maxK];
+    float vLen = length(axis);
+    axis = (vLen < 1e-8f) ? float3(0.57735f, 0.57735f, 0.57735f) : (axis / vLen);
+
+    [unroll]
+    for (uint it = 0u; it < 4u; it++)
+    {
+        float3 nxt = float3(
+            g00 * axis.x + g01 * axis.y + g02 * axis.z,
+            g01 * axis.x + g11 * axis.y + g12 * axis.z,
+            g02 * axis.x + g12 * axis.y + g22 * axis.z);
+        float nl = length(nxt);
+        if (nl < 1e-8f) break;
+        axis = nxt / nl;
+    }
+
+    float shape[16];
+    float maxAbsS = 0.0f;
+    [unroll]
+    for (uint k2 = 0u; k2 < 16u; k2++)
+    {
+        float s = dot(e[k2], axis);
+        shape[k2] = s;
+        maxAbsS = max(maxAbsS, abs(s));
+    }
+
+    if (maxAbsS < 1e-6f)
+    {
+        [unroll]
+        for (uint k3 = 0u; k3 < 16u; k3++) _BlockRawShape[sOff + k3] = 0.0f;
+        _BlockShapeWeight[b] = 0.01f;
+        return;
+    }
+
+    float invMax = 1.0f / maxAbsS;
+    [unroll]
+    for (uint k4 = 0u; k4 < 16u; k4++)
+    {
+        _BlockRawShape[sOff + k4] = clamp(shape[k4] * invMax, -1.0f, 1.0f);
+    }
+    _BlockShapeWeight[b] = clamp(max(0.01f, sqrt(trace)), 0.01f, 7.0f);
+}
+
+// =========================================================================================
+// Kernel 2: Clear Shape Fixed-Point Accumulators
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgClearShapeAccum(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    if (idx < _ShapeDictSize * 16u) _ShapeAccum[idx] = 0;
+    if (idx < _ShapeDictSize) _ShapeAccumW[idx] = 0u;
+}
+
+// =========================================================================================
+// Kernel 3: Full S x 8 x 2 Exact D4 Shape Assignment + Fixed-Point Atomic M-Step
+// =========================================================================================
+groupshared float gs_shapeTile[32][16];
+groupshared float gs_shapeNorm[32];
+
+[numthreads(64, 1, 1)]
+void YCoCgShapeAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
+{
+    uint b = tid.x;
+    bool valid = (b < _TotalBlocks);
+
+    float x[16];
+    float normSqX = 0.0f;
+    float w = 0.01f;
+    if (valid)
+    {
+        uint sOff = b * 16u;
+        [unroll]
+        for (uint k = 0u; k < 16u; k++)
+        {
+            float v = _BlockRawShape[sOff + k];
+            x[k] = v;
+            normSqX += v * v;
+        }
+        w = _BlockShapeWeight[b];
+    }
+
+    float bestErr = 1e30f;
+    uint bestKey = 0xFFFFFFFFu;
+
+    [loop]
+    for (uint baseS = 0u; baseS < _ShapeDictSize; baseS += 32u)
+    {
+        // Load 32 shapes (512 floats = 8 floats/thread) into groupshared
+        [unroll]
+        for (uint step = 0u; step < 8u; step++)
+        {
+            uint flat = gtid + step * 64u;
+            uint ts = flat >> 4u;
+            uint pk = flat & 15u;
+            uint s = baseS + ts;
+            gs_shapeTile[ts][pk] = (s < _ShapeDictSize) ? _ShapeCentroids[s * 16u + pk] : 0.0f;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (gtid < 32u)
+        {
+            uint s = baseS + gtid;
+            float ns = 0.0f;
+            if (s < _ShapeDictSize)
+            {
+                [unroll]
+                for (uint k = 0u; k < 16u; k++)
+                {
+                    float sv = gs_shapeTile[gtid][k];
+                    ns += sv * sv;
+                }
+            }
+            gs_shapeNorm[gtid] = ns;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (valid)
+        {
+            uint tileLen = min(32u, _ShapeDictSize - baseS);
+            [loop]
+            for (uint ts = 0u; ts < tileLen; ts++)
+            {
+                uint s = baseS + ts;
+                float baseSum = normSqX + gs_shapeNorm[ts];
+                [loop]
+                for (uint sym = 0u; sym < 8u; sym++)
+                {
+                    float d = 0.0f;
+                    [unroll]
+                    for (uint pk = 0u; pk < 16u; pk++)
+                    {
+                        d += x[pk] * gs_shapeTile[ts][D4ForwardIdx(sym, pk)];
+                    }
+                    uint sgn = (d < 0.0f) ? 1u : 0u;
+                    float err = max(0.0f, baseSum - 2.0f * abs(d));
+                    uint key = (s << 4u) | (sym << 1u) | sgn;
+                    if (err < bestErr || (err == bestErr && key < bestKey))
+                    {
+                        bestErr = err;
+                        bestKey = key;
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (valid)
+    {
+        if (bestKey == 0xFFFFFFFFu) bestKey = 0u;
+        _BlockShapeKey[b] = bestKey;
+
+        if (_DoAccumulate != 0u)
+        {
+            uint bestS = bestKey >> 4u;
+            uint bestSym = (bestKey >> 1u) & 7u;
+            uint bestSgn = bestKey & 1u;
+            float sgnF = (bestSgn != 0u) ? -1.0f : 1.0f;
+
+            uint qW = (uint)floor(clamp(w, 0.01f, 7.0f) * kShapeFixedScale + 0.5f);
+            InterlockedAdd(_ShapeAccumW[bestS], qW);
+
+            uint cBase = bestS * 16u;
+            [unroll]
+            for (uint pk = 0u; pk < 16u; pk++)
+            {
+                uint ck = D4ForwardIdx(bestSym, pk);
+                float vw = clamp(x[pk] * sgnF * w, -7.0f, 7.0f);
+                int qv = DeterministicRoundSigned(vw * kShapeFixedScale);
+                InterlockedAdd(_ShapeAccum[cBase + ck], qv);
+            }
+        }
+    }
+}
+
+// =========================================================================================
+// Kernel 4: Finalize Shape Centroids from Fixed-Point Integer Accumulators
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgFinalizeShapes(uint3 tid : SV_DispatchThreadID)
+{
+    uint s = tid.x;
+    if (s >= _ShapeDictSize) return;
+
+    uint wSum = _ShapeAccumW[s];
+    if (wSum == 0u) return;
+
+    float inv = 1.0f / (float)wSum;
+    uint cBase = s * 16u;
+    [unroll]
+    for (uint k = 0u; k < 16u; k++)
+    {
+        _ShapeCentroids[cBase + k] = clamp((float)_ShapeAccum[cBase + k] * inv, -1.0f, 1.0f);
+    }
+}
+
+// =========================================================================================
+// Kernel 5: Quantize ShapeDict to 4-bit [-7..+7] & Precompute Norms + Top/Left Edge Norms
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgQuantizeShapes(uint3 tid : SV_DispatchThreadID)
+{
+    uint s = tid.x;
+    if (s >= _ShapeDictSize) return;
+
+    uint cBase = s * 16u;
+    float scaleNorm = 1.0f;
+    if (_AdaptiveHighContrast != 0u)
+    {
+        float maxAbsC = 0.0f;
+        [unroll]
+        for (uint k0 = 0u; k0 < 16u; k0++)
+        {
+            maxAbsC = max(maxAbsC, abs(_ShapeCentroids[cBase + k0]));
+        }
+        if (maxAbsC > 1e-4f) scaleNorm = 1.0f / maxAbsC;
+    }
+
+    uint w0 = 0u;
+    uint w1 = 0u;
+    float normSq = 0.0f;
+    float qS[16];
+    [unroll]
+    for (uint k = 0u; k < 16u; k++)
+    {
+        float v = clamp(_ShapeCentroids[cBase + k] * scaleNorm, -1.0f, 1.0f);
+        int qSigned = clamp(DeterministicRoundSigned(v * 7.0f), -7, 7);
+        uint qStored = (uint)(qSigned + 7);
+        if (k < 8u) w0 |= (qStored << (k * 4u));
+        else w1 |= (qStored << ((k - 8u) * 4u));
+
+        float deq = (float)qSigned * (1.0f / 7.0f);
+        qS[k] = deq;
+        _QShapes[cBase + k] = deq;
+        normSq += deq * deq;
+    }
+
+    _ShapeDictWords[s * 2u] = w0;
+    _ShapeDictWords[s * 2u + 1u] = w1;
+    _QShapeNormSq[s] = normSq;
+
+    uint s8 = s * 8u;
+    [unroll]
+    for (uint sym = 0u; sym < 8u; sym++)
+    {
+        float tSq = 0.0f;
+        float lSq = 0.0f;
+        [unroll]
+        for (uint lx = 0u; lx < 4u; lx++)
+        {
+            float tv = qS[D4ForwardIdx(sym, lx)];
+            tSq += tv * tv;
+        }
+        [unroll]
+        for (uint ly = 0u; ly < 4u; ly++)
+        {
+            float lv = qS[D4ForwardIdx(sym, ly * 4u)];
+            lSq += lv * lv;
+        }
+        _QShapeTopSq[s8 + sym] = tSq;
+        _QShapeLeftSq[s8 + sym] = lSq;
+    }
+}
+
+// =========================================================================================
+// Kernel 6: Compute L2-Optimal 3D RGB Gains + Phase 7 Soft-Shrinkage + Positive Hemisphere
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgComputeOptimalGains(uint3 tid : SV_DispatchThreadID)
+{
+    uint b = tid.x;
+    if (b >= _TotalBlocks) return;
+
+    uint key = _BlockShapeKey[b];
+    uint sIdx = key >> 4u;
+    uint sym = (key >> 1u) & 7u;
+    float denom = _QShapeNormSq[sIdx];
+
+    if (denom < 1e-6f)
+    {
+        _BlockGains[b * 3u] = 0.0f;
+        _BlockGains[b * 3u + 1u] = 0.0f;
+        _BlockGains[b * 3u + 2u] = 0.0f;
+        _BlockGainWeights[b] = (_AdaptiveHighContrast != 0u) ? 1e-5f : 0.01f;
+        _BlockSoftShrunk[b] = 1u;
+        InterlockedMax(_AnySoftShrunk[0], 1u);
+        return;
+    }
+
+    uint rOff = b * 48u;
+    uint qsOff = sIdx * 16u;
+    float3 dotRgb = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (uint k = 0u; k < 16u; k++)
+    {
+        uint ck = D4ForwardIdx(sym, k);
+        float sv = _QShapes[qsOff + ck];
+        uint o = rOff + k * 3u;
+        dotRgb += float3(_BlockResidRgb[o], _BlockResidRgb[o + 1u], _BlockResidRgb[o + 2u]) * sv;
+    }
+
+    float3 g = clamp(dotRgb / denom, -1.0f, 1.0f);
+    uint shrunk = 0u;
+
+    if (_ResidualSoftShrink > 1e-5f)
+    {
+        float gMag = sqrt(dot(g, g) * (1.0f / 3.0f));
+        if (gMag <= _ResidualSoftShrink)
+        {
+            g = float3(0.0f, 0.0f, 0.0f);
+            shrunk = 1u;
+            InterlockedMax(_AnySoftShrunk[0], 1u);
+        }
+        else if (gMag < _ResidualSoftShrink * 2.5f)
+        {
+            float t = (gMag - _ResidualSoftShrink) / (_ResidualSoftShrink * 1.5f);
+            float sm = t * t * (3.0f - 2.0f * t);
+            g *= sm;
+        }
+    }
+
+    float luma = 0.299f * g.x + 0.587f * g.y + 0.114f * g.z;
+    bool neg = (luma < -1e-5f) || (abs(luma) <= 1e-5f && (g.x < -1e-5f || (abs(g.x) <= 1e-5f && g.y < 0.0f)));
+    if (neg) g = -g;
+
+    _BlockGains[b * 3u] = g.x;
+    _BlockGains[b * 3u + 1u] = g.y;
+    _BlockGains[b * 3u + 2u] = g.z;
+    _BlockSoftShrunk[b] = shrunk;
+    _BlockGainWeights[b] = (_AdaptiveHighContrast != 0u && shrunk != 0u) ? 1e-5f : clamp(max(0.05f, denom), 0.05f, 16.0f);
+}
+
+// =========================================================================================
+// Kernels 7-9: Weighted 3D RGB Gain LBG Refinement (Fixed-Point Atomic M-Step)
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgClearGainAccum(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    if (idx < _GainDictSize * 3u) _GainAccum[idx] = 0;
+    if (idx < _GainDictSize) _GainAccumW[idx] = 0u;
+}
+
+groupshared float3 gs_gainTile[64];
+
+[numthreads(64, 1, 1)]
+void YCoCgGainAssign(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
+{
+    uint b = tid.x;
+    bool valid = (b < _TotalBlocks);
+
+    float3 gv = float3(0.0f, 0.0f, 0.0f);
+    float w = 0.0f;
+    if (valid)
+    {
+        uint gOff = b * 3u;
+        gv = float3(_BlockGains[gOff], _BlockGains[gOff + 1u], _BlockGains[gOff + 2u]);
+        w = _BlockGainWeights[b];
+    }
+
+    float bestD = 1e30f;
+    uint bestG = 0xFFFFFFFFu;
+
+    [loop]
+    for (uint baseG = 0u; baseG < _GainDictSize; baseG += 64u)
+    {
+        uint g = baseG + gtid;
+        if (g < _GainDictSize)
+        {
+            uint off = g * 3u;
+            gs_gainTile[gtid] = float3(_GainCentroids[off], _GainCentroids[off + 1u], _GainCentroids[off + 2u]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (valid)
+        {
+            uint tileLen = min(64u, _GainDictSize - baseG);
+            [loop]
+            for (uint tg = 0u; tg < tileLen; tg++)
+            {
+                float3 d = gv - gs_gainTile[tg];
+                float dist = dot(d, d);
+                uint gi = baseG + tg;
+                if (dist < bestD || (dist == bestD && gi < bestG))
+                {
+                    bestD = dist;
+                    bestG = gi;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (valid)
+    {
+        if (bestG == 0xFFFFFFFFu) bestG = 0u;
+        uint qW = (uint)floor(clamp(w, 0.0f, 16.0f) * kGainFixedScale + 0.5f);
+        if (qW > 0u)
+        {
+            InterlockedAdd(_GainAccumW[bestG], qW);
+            uint aOff = bestG * 3u;
+            InterlockedAdd(_GainAccum[aOff], DeterministicRoundSigned(clamp(gv.x * w, -16.0f, 16.0f) * kGainFixedScale));
+            InterlockedAdd(_GainAccum[aOff + 1u], DeterministicRoundSigned(clamp(gv.y * w, -16.0f, 16.0f) * kGainFixedScale));
+            InterlockedAdd(_GainAccum[aOff + 2u], DeterministicRoundSigned(clamp(gv.z * w, -16.0f, 16.0f) * kGainFixedScale));
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void YCoCgFinalizeGains(uint3 tid : SV_DispatchThreadID)
+{
+    uint g = tid.x;
+    if (g >= _GainDictSize) return;
+
+    uint wSum = _GainAccumW[g];
+    if (wSum == 0u) return;
+
+    float inv = 1.0f / (float)wSum;
+    uint off = g * 3u;
+    _GainCentroids[off] = clamp((float)_GainAccum[off] * inv, -1.0f, 1.0f);
+    _GainCentroids[off + 1u] = clamp((float)_GainAccum[off + 1u] * inv, -1.0f, 1.0f);
+    _GainCentroids[off + 2u] = clamp((float)_GainAccum[off + 2u] * inv, -1.0f, 1.0f);
+}
+
+// =========================================================================================
+// Kernel 10: Mathematically Exact Joint S x 8 x 2 x G Assignment (Lower-Bound Gated)
+// =========================================================================================
+groupshared float4 gs_qGainCache[256]; // xyz = qGain RGB, w = 1.2*r^2 + 2.0*g^2 + 0.8*b^2
+groupshared float gs_qShapeTile[16][16];
+groupshared float gs_qShapeNorm[16];
+groupshared float gs_qShapeTopTile[16][8];
+groupshared float gs_qShapeLeftTile[16][8];
+
+[numthreads(64, 1, 1)]
+void YCoCgJointAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
+{
+    uint b = tid.x;
+    bool valid = (b < _TotalBlocks);
+    uint shrunk = valid ? _BlockSoftShrunk[b] : 1u;
+    bool active = valid && (shrunk == 0u);
+
+    // Preload up to 256 quantized gains into groupshared ONCE
+    uint cachedGains = min(256u, _GainDictSize);
+    [unroll]
+    for (uint gStep = 0u; gStep < 4u; gStep++)
+    {
+        uint gi = gtid + gStep * 64u;
+        if (gi < cachedGains)
+        {
+            gs_qGainCache[gi] = _QGainsW2[gi];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float3 e[16];
+    if (active)
+    {
+        uint rOff = b * 48u;
+        [unroll]
+        for (uint k = 0u; k < 16u; k++)
+        {
+            uint o = rOff + k * 3u;
+            e[k] = float3(_BlockResidRgb[o], _BlockResidRgb[o + 1u], _BlockResidRgb[o + 2u]);
+        }
+    }
+
+    float bestRelErr = 1e30f;
+    uint bestKey = 0xFFFFFFFFu;
+    uint bestS = 0u, bestSym = 0u, bestSign = 0u, bestG = _ZeroGainIdx;
+
+    [loop]
+    for (uint baseS = 0u; baseS < _ShapeDictSize; baseS += 16u)
+    {
+        [unroll]
+        for (uint step = 0u; step < 4u; step++)
+        {
+            uint flat = gtid + step * 64u;
+            uint ts = flat >> 4u;
+            uint pk = flat & 15u;
+            uint s = baseS + ts;
+            gs_qShapeTile[ts][pk] = (s < _ShapeDictSize) ? _QShapes[s * 16u + pk] : 0.0f;
+        }
+        if (gtid < 16u)
+        {
+            uint s = baseS + gtid;
+            gs_qShapeNorm[gtid] = (s < _ShapeDictSize) ? _QShapeNormSq[s] : 0.0f;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (active)
+        {
+            uint tileLen = min(16u, _ShapeDictSize - baseS);
+            [loop]
+            for (uint ts = 0u; ts < tileLen; ts++)
+            {
+                float normSqS = gs_qShapeNorm[ts];
+                if (normSqS < 1e-6f) continue;
+                float invNormSqS = 1.0f / normSqS;
+                uint s = baseS + ts;
+
+                [loop]
+                for (uint sym = 0u; sym < 8u; sym++)
+                {
+                    float3 dRgb = float3(0.0f, 0.0f, 0.0f);
+                    [unroll]
+                    for (uint pk = 0u; pk < 16u; pk++)
+                    {
+                        float sv = gs_qShapeTile[ts][D4ForwardIdx(sym, pk)];
+                        dRgb += e[pk] * sv;
+                    }
+
+                    // Exact continuous lower bound over ALL possible 3D RGB gains g:
+                    // min_g (||g||_W^2 * normSq - 2*<g, d>_W) = -||d||_W^2 / normSq
+                    float3 dw = float3(1.2f * dRgb.x, 2.0f * dRgb.y, 0.8f * dRgb.z);
+                    float contMinRel = -dot(dRgb, dw) * invNormSqS;
+                    if (contMinRel > bestRelErr + 1e-6f) continue;
+
+                    // Scan all quantized gains (+g and -g)
+                    [loop]
+                    for (uint gi = 0u; gi < cachedGains; gi++)
+                    {
+                        float4 qg = gs_qGainCache[gi];
+                        float dp = dot(qg.xyz, dw);
+                        uint sgn = (dp < 0.0f) ? 1u : 0u;
+                        float relErr = qg.w * normSqS - 2.0f * abs(dp);
+                        uint key = (s << 14u) | (sym << 11u) | (sgn << 10u) | gi;
+                        if (relErr < bestRelErr || (relErr == bestRelErr && key < bestKey))
+                        {
+                            bestRelErr = relErr;
+                            bestKey = key;
+                            bestS = s;
+                            bestSym = sym;
+                            bestSign = sgn;
+                            bestG = gi;
+                        }
+                    }
+
+                    [loop]
+                    for (uint gi2 = 256u; gi2 < _GainDictSize; gi2++)
+                    {
+                        float4 qg = _QGainsW2[gi2];
+                        float dp = dot(qg.xyz, dw);
+                        uint sgn = (dp < 0.0f) ? 1u : 0u;
+                        float relErr = qg.w * normSqS - 2.0f * abs(dp);
+                        uint key = (s << 14u) | (sym << 11u) | (sgn << 10u) | gi2;
+                        if (relErr < bestRelErr || (relErr == bestRelErr && key < bestKey))
+                        {
+                            bestRelErr = relErr;
+                            bestKey = key;
+                            bestS = s;
+                            bestSym = sym;
+                            bestSign = sgn;
+                            bestG = gi2;
+                        }
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (valid)
+    {
+        if (shrunk != 0u)
+        {
+            _OutBlockCodes[b] = PackBlockCode(0u, 0u, 0u, _ZeroGainIdx, 1u);
+        }
+        else
+        {
+            _OutBlockCodes[b] = PackBlockCode(bestS, bestSym, bestSign, bestG, 0u);
+        }
+    }
+}
+
+// =========================================================================================
+// Kernel 11: Race-Free 2-Pass Checkerboard Algebraic Boundary Continuity Refinement
+//            Evaluates ALL S x 8 x 2 exact D4 shapes + exact quantized gain re-optimization
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void YCoCgBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
+{
+    uint b = tid.x;
+    bool valid = (b < _TotalBlocks);
+
+    uint curCode = valid ? _InBlockCodes[b] : 0u;
+    uint shrunk = (curCode >> 24u) & 1u;
+
+    GpuBlockBoundaryMeta meta;
+    meta.TopNeighborIdx = -1;
+    meta.LeftNeighborIdx = -1;
+    meta.ParityAndFlags = 0u;
+    meta.Reserved = 0u;
+    if (valid) meta = _BoundaryMeta[b];
+
+    bool doRefine = valid && (shrunk == 0u) && ((meta.ParityAndFlags & 1u) == _PassParity);
+
+    uint cachedGains = min(256u, _GainDictSize);
+    [unroll]
+    for (uint gStep = 0u; gStep < 4u; gStep++)
+    {
+        uint gi = gtid + gStep * 64u;
+        if (gi < cachedGains) gs_qGainCache[gi] = _QGainsW2[gi];
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint curS = curCode & 0x3FFu;
+    uint curSym = (curCode >> 10u) & 7u;
+    uint curSign = (curCode >> 13u) & 1u;
+    uint curG = (curCode >> 14u) & 0x3FFu;
+
+    float3 e[16];
+    float bVec[16];
+    float3 targetTop[4];
+    float3 targetLeft[4];
+    bool hasTop = false;
+    bool hasLeft = false;
+    float effBoundaryWeight = _BoundaryWeight;
+    float g2 = 0.0f;
+    float g2Top = 0.0f;
+    float g2Left = 0.0f;
+
+    uint bestS = curS;
+    uint bestSym = curSym;
+    uint bestSign = curSign;
+    uint bestG = curG;
+    float bestRelCost = 1e30f;
+    uint bestKey = (curS << 4u) | (curSym << 1u) | curSign;
+
+    if (doRefine)
+    {
+        uint rOff = b * 48u;
+        [unroll]
+        for (uint k = 0u; k < 16u; k++)
+        {
+            uint o = rOff + k * 3u;
+            e[k] = float3(_BlockResidRgb[o], _BlockResidRgb[o + 1u], _BlockResidRgb[o + 2u]);
+        }
+
+        if (meta.TopNeighborIdx >= 0)
+        {
+            hasTop = true;
+            uint tIdx = (uint)meta.TopNeighborIdx;
+            uint tCode = _InBlockCodes[tIdx];
+            uint tShrunk = (tCode >> 24u) & 1u;
+            uint tS = tCode & 0x3FFu;
+            uint tSym = (tCode >> 10u) & 7u;
+            uint tSign = (tCode >> 13u) & 1u;
+            uint tG = (tCode >> 14u) & 0x3FFu;
+            float3 tGain = (tShrunk != 0u) ? float3(0.0f, 0.0f, 0.0f) : (_QGainsW2[tG].xyz * ((tSign != 0u) ? -1.0f : 1.0f));
+
+            [unroll]
+            for (uint lx = 0u; lx < 4u; lx++)
+            {
+                uint pkBot = 12u + lx;
+                float sv = _QShapes[tS * 16u + D4ForwardIdx(tSym, pkBot)];
+                float3 neighDec = tGain * sv;
+                uint nOff = (tIdx * 16u + pkBot) * 3u;
+                float3 neighSrc = float3(_BlockResidRgb[nOff], _BlockResidRgb[nOff + 1u], _BlockResidRgb[nOff + 2u]);
+                targetTop[lx] = neighDec + (e[lx] - neighSrc);
+            }
+        }
+
+        if (meta.LeftNeighborIdx >= 0)
+        {
+            hasLeft = true;
+            uint lIdx = (uint)meta.LeftNeighborIdx;
+            uint lCode = _InBlockCodes[lIdx];
+            uint lShrunk = (lCode >> 24u) & 1u;
+            uint lS = lCode & 0x3FFu;
+            uint lSym = (lCode >> 10u) & 7u;
+            uint lSign = (lCode >> 13u) & 1u;
+            uint lG = (lCode >> 14u) & 0x3FFu;
+            float3 lGain = (lShrunk != 0u) ? float3(0.0f, 0.0f, 0.0f) : (_QGainsW2[lG].xyz * ((lSign != 0u) ? -1.0f : 1.0f));
+
+            [unroll]
+            for (uint ly = 0u; ly < 4u; ly++)
+            {
+                uint pkRight = ly * 4u + 3u;
+                float sv = _QShapes[lS * 16u + D4ForwardIdx(lSym, pkRight)];
+                float3 neighDec = lGain * sv;
+                uint nOff = (lIdx * 16u + pkRight) * 3u;
+                float3 neighSrc = float3(_BlockResidRgb[nOff], _BlockResidRgb[nOff + 1u], _BlockResidRgb[nOff + 2u]);
+                targetLeft[ly] = neighDec + (e[ly * 4u] - neighSrc);
+            }
+        }
+
+        float4 curGain4 = (curG < cachedGains) ? gs_qGainCache[curG] : _QGainsW2[curG];
+        float3 curGainRgb = curGain4.xyz * ((curSign != 0u) ? -1.0f : 1.0f);
+        float gainSq = dot(curGainRgb, curGainRgb);
+        effBoundaryWeight = (_AdaptiveHighContrast != 0u) ? (_BoundaryWeight / (1.0f + 1.5f * gainSq)) : _BoundaryWeight;
+
+        float3 wCurG = float3(1.2f * curGainRgb.x, 2.0f * curGainRgb.y, 0.8f * curGainRgb.z);
+        g2 = curGain4.w;
+        g2Top = hasTop ? (g2 * effBoundaryWeight) : 0.0f;
+        g2Left = hasLeft ? (g2 * effBoundaryWeight) : 0.0f;
+
+        [unroll]
+        for (uint pk = 0u; pk < 16u; pk++)
+        {
+            bVec[pk] = dot(wCurG, e[pk]);
+        }
+        if (hasTop)
+        {
+            float3 tw = wCurG * effBoundaryWeight;
+            [unroll]
+            for (uint lx = 0u; lx < 4u; lx++) bVec[lx] += dot(tw, targetTop[lx]);
+        }
+        if (hasLeft)
+        {
+            float3 lw = wCurG * effBoundaryWeight;
+            [unroll]
+            for (uint ly = 0u; ly < 4u; ly++) bVec[ly * 4u] += dot(lw, targetLeft[ly]);
+        }
+
+        // Seed with current assignment exact relative cost
+        float curDot = 0.0f;
+        [unroll]
+        for (uint pk0 = 0u; pk0 < 16u; pk0++)
+        {
+            curDot += bVec[pk0] * _QShapes[curS * 16u + D4ForwardIdx(curSym, pk0)];
+        }
+        bestRelCost = g2 * _QShapeNormSq[curS]
+                    + g2Top * _QShapeTopSq[curS * 8u + curSym]
+                    + g2Left * _QShapeLeftSq[curS * 8u + curSym]
+                    - 2.0f * curDot;
+    }
+
+    // Evaluate ALL S x 8 x 2 shapes against exact algebraic boundary objective
+    [loop]
+    for (uint baseS = 0u; baseS < _ShapeDictSize; baseS += 16u)
+    {
+        [unroll]
+        for (uint step = 0u; step < 4u; step++)
+        {
+            uint flat = gtid + step * 64u;
+            uint ts = flat >> 4u;
+            uint pk = flat & 15u;
+            uint s = baseS + ts;
+            gs_qShapeTile[ts][pk] = (s < _ShapeDictSize) ? _QShapes[s * 16u + pk] : 0.0f;
+        }
+        [unroll]
+        for (uint step2 = 0u; step2 < 2u; step2++)
+        {
+            uint flat2 = gtid + step2 * 64u;
+            uint ts2 = flat2 >> 3u;
+            uint sym2 = flat2 & 7u;
+            uint s2 = baseS + ts2;
+            gs_qShapeTopTile[ts2][sym2] = (s2 < _ShapeDictSize) ? _QShapeTopSq[s2 * 8u + sym2] : 0.0f;
+            gs_qShapeLeftTile[ts2][sym2] = (s2 < _ShapeDictSize) ? _QShapeLeftSq[s2 * 8u + sym2] : 0.0f;
+        }
+        if (gtid < 16u)
+        {
+            uint s = baseS + gtid;
+            gs_qShapeNorm[gtid] = (s < _ShapeDictSize) ? _QShapeNormSq[s] : 0.0f;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (doRefine)
+        {
+            uint tileLen = min(16u, _ShapeDictSize - baseS);
+            [loop]
+            for (uint ts = 0u; ts < tileLen; ts++)
+            {
+                float normSqS = gs_qShapeNorm[ts];
+                if (normSqS < 1e-6f) continue;
+                uint s = baseS + ts;
+                float baseQuad = g2 * normSqS;
+
+                [loop]
+                for (uint sym = 0u; sym < 8u; sym++)
+                {
+                    float quadTerm = baseQuad + g2Top * gs_qShapeTopTile[ts][sym] + g2Left * gs_qShapeLeftTile[ts][sym];
+                    float dp = 0.0f;
+                    [unroll]
+                    for (uint pk = 0u; pk < 16u; pk++)
+                    {
+                        dp += bVec[pk] * gs_qShapeTile[ts][D4ForwardIdx(sym, pk)];
+                    }
+
+                    uint sgn = (dp < 0.0f) ? (curSign ^ 1u) : curSign;
+                    float relCost = quadTerm - 2.0f * abs(dp);
+                    uint key = (s << 4u) | (sym << 1u) | sgn;
+                    if (relCost < bestRelCost || (relCost == bestRelCost && key < bestKey))
+                    {
+                        bestRelCost = relCost;
+                        bestKey = key;
+                        bestS = s;
+                        bestSym = sym;
+                        bestSign = sgn;
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // Re-optimize quantized gain (all G x 2 signs) for winning (bestS, bestSym) on exact combined interior + boundary objective
+    if (doRefine)
+    {
+        float winNormSq = _QShapeNormSq[bestS];
+        if (winNormSq > 1e-6f)
+        {
+            float3 dRgb = float3(0.0f, 0.0f, 0.0f);
+            uint qsOff = bestS * 16u;
+            [unroll]
+            for (uint pk = 0u; pk < 16u; pk++)
+            {
+                float sv = _QShapes[qsOff + D4ForwardIdx(bestSym, pk)];
+                dRgb += e[pk] * sv;
+            }
+            if (hasTop)
+            {
+                float3 tRgb = float3(0.0f, 0.0f, 0.0f);
+                [unroll]
+                for (uint lx = 0u; lx < 4u; lx++)
+                {
+                    float sv = _QShapes[qsOff + D4ForwardIdx(bestSym, lx)];
+                    tRgb += targetTop[lx] * sv;
+                }
+                dRgb += tRgb * effBoundaryWeight;
+            }
+            if (hasLeft)
+            {
+                float3 lRgb = float3(0.0f, 0.0f, 0.0f);
+                [unroll]
+                for (uint ly = 0u; ly < 4u; ly++)
+                {
+                    float sv = _QShapes[qsOff + D4ForwardIdx(bestSym, ly * 4u)];
+                    lRgb += targetLeft[ly] * sv;
+                }
+                dRgb += lRgb * effBoundaryWeight;
+            }
+
+            float3 dw = float3(1.2f * dRgb.x, 2.0f * dRgb.y, 0.8f * dRgb.z);
+            float totalQuadCoeff = winNormSq
+                                 + (hasTop ? effBoundaryWeight * _QShapeTopSq[bestS * 8u + bestSym] : 0.0f)
+                                 + (hasLeft ? effBoundaryWeight * _QShapeLeftSq[bestS * 8u + bestSym] : 0.0f);
+
+            uint bestGKey = (bestG << 1u) | bestSign;
+            [loop]
+            for (uint gi = 0u; gi < cachedGains; gi++)
+            {
+                float4 qg = gs_qGainCache[gi];
+                float dp = dot(qg.xyz, dw);
+                uint sgn = (dp < 0.0f) ? 1u : 0u;
+                float cost = qg.w * totalQuadCoeff - 2.0f * abs(dp);
+                uint gKey = (gi << 1u) | sgn;
+                if (cost < bestRelCost || (cost == bestRelCost && gKey < bestGKey))
+                {
+                    bestRelCost = cost;
+                    bestGKey = gKey;
+                    bestG = gi;
+                    bestSign = sgn;
+                }
+            }
+            [loop]
+            for (uint gi2 = 256u; gi2 < _GainDictSize; gi2++)
+            {
+                float4 qg = _QGainsW2[gi2];
+                float dp = dot(qg.xyz, dw);
+                uint sgn = (dp < 0.0f) ? 1u : 0u;
+                float cost = qg.w * totalQuadCoeff - 2.0f * abs(dp);
+                uint gKey = (gi2 << 1u) | sgn;
+                if (cost < bestRelCost || (cost == bestRelCost && gKey < bestGKey))
+                {
+                    bestRelCost = cost;
+                    bestGKey = gKey;
+                    bestG = gi2;
+                    bestSign = sgn;
+                }
+            }
+        }
+    }
+
+    if (valid)
+    {
+        if (doRefine)
+        {
+            _OutBlockCodes[b] = PackBlockCode(bestS, bestSym, bestSign, bestG, 0u);
+        }
+        else
+        {
+            _OutBlockCodes[b] = curCode;
+        }
+    }
+}
