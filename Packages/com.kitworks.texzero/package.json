@@ -1,20 +1,24 @@
 {
   "name": "com.kitworks.texzero",
   "displayName": "TexZero NDMF",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "unity": "2022.3",
-  "description": "Non-destructive NDMF texture-to-shader optimizer built on lilToon Custom Shader. Replaces eligible avatar textures with SolidColor, Parametric 2D Gaussian Splatting, Tiny Neural MLP, Vertex Color Baking, or Pre-Baked Packed Palette shaders to dramatically cut VRChat Texture Memory.",
+  "description": "Non-destructive VRChat NDMF texture-to-shader optimizer built on lilToon Custom Shader. Cuts avatar texture VRAM by ~94-99% with zero pre-bake (RGFloat 8B 1-Load DataTexture + GPU Compute encoding + Core/Full auto-routing & far-distance LOD), native 2048px close-up fidelity, and automatic safety guards for FX Animators, Modular Avatar, Avatar Optimizer, Quest/Mobile, and special lilToon shaders.",
   "author": {
     "name": "KitWorks Lab",
-    "email": "kitworkslab@gmail.com"
+    "email": "kitworkslab@gmail.com",
+    "url": "https://kitworks-lab.github.io/vpm/"
   },
   "license": "MIT",
+  "documentationUrl": "https://kitworks-lab.github.io/vpm/docs/TexZeroNDMF_hajimete_guide.pdf",
   "keywords": [
     "vrchat",
+    "avatar",
     "ndmf",
     "liltoon",
     "optimization",
     "texture-memory",
+    "vram",
     "shader"
   ],
   "vpmDependencies": {
