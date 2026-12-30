@@ -394,15 +394,15 @@ namespace KitWorks.TexZero.Editor
         }
 
         /// <summary>
-        /// Phase 14: Creates a bit-exact linear uncompressed RGBA32 DataTexture (mipChain: false, linear: true,
-        /// FilterMode.Point, TextureWrapMode.Clamp, anisoLevel = 0) via LoadRawTextureData for zero sRGB conversion
-        /// and 100% bit-exact uint32 word reads via HLSL Load(int3(wordIdx &amp; 255, wordIdx &gt;&gt; 8, 0)).
+        /// Phase 14/21: Creates a bit-exact linear uncompressed RGFloat (8 B/texel = 2x uint32) DataTexture
+        /// (mipChain: false, linear: true, FilterMode.Point, TextureWrapMode.Clamp, anisoLevel = 0) via LoadRawTextureData
+        /// for zero unpack ALU 8B 1-Load via HLSL asuint(_TZ_DataTex.Load(int3((wordIdx >> 1) &amp; 127, wordIdx >> 8, 0))).
         /// </summary>
         public static Texture2D CreateDataTexture2D(TexZeroDataTextureBlob blob, string name = "TexZeroDataTex")
         {
             if (blob == null || blob.Rgba32Bytes == null || blob.Width <= 0 || blob.Height <= 0)
                 return null;
-            var tex = new Texture2D(blob.Width, blob.Height, TextureFormat.RGBA32, mipChain: false, linear: true);
+            var tex = new Texture2D(blob.Width, blob.Height, TextureFormat.RGFloat, mipChain: false, linear: true);
             tex.name = string.IsNullOrEmpty(name) ? "TexZeroDataTex" : name;
             tex.filterMode = FilterMode.Point;
             tex.wrapMode = TextureWrapMode.Clamp;
@@ -603,6 +603,10 @@ namespace KitWorks.TexZero.Editor
                 case TextureFormat.BGRA32:
                 case TextureFormat.RGB24:
                     return TextureMemoryFormat.RGBA32_4Bpp;
+                case TextureFormat.RGFloat:
+                    return TextureMemoryFormat.RGFloat_8Bpp;
+                case TextureFormat.RGBAFloat:
+                    return TextureMemoryFormat.RGBAFloat_16Bpp;
                 default:
                     return TextureMemoryFormat.BC7_1Bpp;
             }

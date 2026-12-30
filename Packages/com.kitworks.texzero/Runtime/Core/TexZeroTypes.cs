@@ -363,7 +363,9 @@ namespace KitWorks.TexZero.Core
         BC7_1Bpp = 0,
         BC1_0_5Bpp = 1,
         RGBA32_4Bpp = 2,
-        ASTC6x6_0_44Bpp = 3
+        ASTC6x6_0_44Bpp = 3,
+        RGFloat_8Bpp = 4,
+        RGBAFloat_16Bpp = 5
     }
 
     public static class TexZeroShaderModeId
@@ -919,6 +921,12 @@ namespace KitWorks.TexZero.Core
                     break;
                 case TextureMemoryFormat.RGBA32_4Bpp:
                     bytesPerPixel = 4.0;
+                    break;
+                case TextureMemoryFormat.RGFloat_8Bpp:
+                    bytesPerPixel = 8.0;
+                    break;
+                case TextureMemoryFormat.RGBAFloat_16Bpp:
+                    bytesPerPixel = 16.0;
                     break;
                 case TextureMemoryFormat.ASTC6x6_0_44Bpp:
                     bytesPerPixel = 16.0 / 36.0;

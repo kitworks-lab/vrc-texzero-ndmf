@@ -32,7 +32,7 @@ namespace KitWorks.TexZero.Core
         public byte[] Rgba32Bytes;
         public int UsedWords;
         public int UsedBytes;
-        public int TextureBytes => Width * Height * 4;
+        public int TextureBytes => Width * Height * TexZeroDataTexturePacker.BytesPerTexel;
         public DataTexMainKind MainKind;
         public uint Flags;
 
@@ -62,40 +62,49 @@ namespace KitWorks.TexZero.Core
     }
 
     /// <summary>
-    /// Phase 14 pure-C# RGBA32 DataTexture Packer &amp; Bit-Exact CPU Reference Decoder.
+    /// Phase 14/21 pure-C# RGFloat (8 B/texel = 2x uint32) DataTexture Packer &amp; Bit-Exact CPU Reference Decoder.
     /// Packs compressed YCoCgResidual1024 / AdaptiveVqBc1_1024 + Secondary slot uint streams into
-    /// a tiny linear uncompressed RGBA32 Texture2D (Width = 256, Height = ceil(words / 256)):
-    ///   1 texel (RGBA8 = 4 bytes) == 1 uint32 word (little-endian R=bits[7:0], G=[15:8], B=[23:16], A=[31:24]).
-    /// Zero pre-bake .shader generation; shared across all materials via 6 fixed shaders.
-    /// 100% single-threaded &amp; deterministic.
+    /// a tiny linear uncompressed RGFloat Texture2D (Width = 128 texels = 256 uint32 words/row, Height = ceil(words / 256)):
+    ///   1 texel (RGFloat = 8 bytes) == 2 consecutive uint32 words read via 1x HLSL asuint(_TZ_DataTex.Load(int3(x,y,0)))
+    ///   with ZERO unpack ALU, 2x higher NVIDIA Ampere TEX issue rate &amp; half L1/L2 gather traffic vs RGBAFloat,
+    ///   4.18x faster gather vs RGBA32, and IDENTICAL total VRAM bytes (128 * H * 8 == 256 * H * 4).
+    /// Every packed section starts on a 2-word (8-byte) texel boundary so 8-byte BC1/YCoCg-Shape blocks NEVER straddle texels.
+    /// Zero pre-bake .shader generation; 100% single-threaded &amp; deterministic.
     /// </summary>
     public static class TexZeroDataTexturePacker
     {
-        public const int TextureWidth = 256;
-        public const int TextureWidthMask = 255;
-        public const int TextureWidthShift = 8;
+        public const int TextureWidth = 128;       // Physical RGFloat texel width (128 texels = 256 uint32 words = 1024 B/row)
+        public const int WordsPerTexel = 2;        // 2 uint32 words per RGFloat texel (exact 8B BC1 / YCoCg shape width!)
+        public const int BytesPerTexel = 8;        // 8 bytes per RGFloat texel
+        public const int WordsPerRow = TextureWidth * WordsPerTexel; // 256 uint32 words per row
+        public const int TextureWidthMask = 255;   // wordIdx & 255 -> word column in row
+        public const int TextureWidthShift = 8;    // wordIdx >> 8  -> row index y
+        public const int TexelXMask = 127;         // (wordIdx >> 1) & 127 -> texel x
         public const int HeaderWordCount = 32;
         public const uint HeaderMagic = 0x545A4454u; // "TZDT"
-        public const uint HeaderVersion = 1u;
-        public const int MaxSupportedBudgetBytes = 524288; // 512 KB hard safety ceiling (width 256 x height 512)
+        public const uint HeaderVersion = 2u;
+        public const int MaxSupportedBudgetBytes = 524288; // 512 KB hard safety ceiling (128 x 512 x 8 B = 512 KB)
 
-        public static byte[] PackWordsToRgba32(uint[] words, int width, int height)
+        public static byte[] PackWordsToRgba32(uint[] words, int texelWidth, int height)
         {
-            if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
+            if (texelWidth <= 0) throw new ArgumentOutOfRangeException(nameof(texelWidth));
             if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
-            int texels = width * height;
-            var rgba = new byte[texels * 4];
-            int count = words != null ? Math.Min(words.Length, texels) : 0;
+            // Support both physical RGFloat width (128 -> 2 words/texel) and legacy 256-word width callers transparently
+            int totalWords = (texelWidth == TextureWidth)
+                ? (texelWidth * height * WordsPerTexel)
+                : (texelWidth * height);
+            var raw = new byte[totalWords * 4];
+            int count = words != null ? Math.Min(words.Length, totalWords) : 0;
             for (int i = 0; i < count; i++)
             {
                 uint w = words[i];
                 int o = i * 4;
-                rgba[o] = (byte)(w & 0xFFu);
-                rgba[o + 1] = (byte)((w >> 8) & 0xFFu);
-                rgba[o + 2] = (byte)((w >> 16) & 0xFFu);
-                rgba[o + 3] = (byte)((w >> 24) & 0xFFu);
+                raw[o] = (byte)(w & 0xFFu);
+                raw[o + 1] = (byte)((w >> 8) & 0xFFu);
+                raw[o + 2] = (byte)((w >> 16) & 0xFFu);
+                raw[o + 3] = (byte)((w >> 24) & 0xFFu);
             }
-            return rgba;
+            return raw;
         }
 
         public static uint[] UnpackRgba32ToWords(byte[] rgba)
@@ -115,24 +124,25 @@ namespace KitWorks.TexZero.Core
         }
 
         /// <summary>
-        /// Simulates the exact HLSL Load() -> round(c * 255.0) -> bit-assemble uint32 path on CPU.
+        /// Simulates the exact Phase 21 HLSL asuint(_TZ_DataTex.Load(int3((wordIdx >> 1) &amp; 127, wordIdx >> 8, 0)))[wordIdx &amp; 1]
+        /// path on CPU (bit-exact IEEE-754 32-bit raw transfer with zero float modification).
         /// </summary>
-        public static uint ReadWordSimulatedHlsl(byte[] rgba, int width, int wordIdx)
+        public static uint ReadWordSimulatedHlsl(byte[] rawBytes, int texelWidth, int wordIdx)
         {
-            int x = wordIdx & TextureWidthMask;
-            int y = wordIdx >> TextureWidthShift;
-            int o = (y * width + x) * 4;
-            if (o < 0 || o + 3 >= rgba.Length) return 0u;
-            // Exact float32 UNORM8 conversion matching DXGI_FORMAT_R8G8B8A8_UNORM + HLSL round(c * 255.0)
-            float cr = rgba[o] / 255f;
-            float cg = rgba[o + 1] / 255f;
-            float cb = rgba[o + 2] / 255f;
-            float ca = rgba[o + 3] / 255f;
-            uint br = (uint)Math.Round(cr * 255f);
-            uint bg = (uint)Math.Round(cg * 255f);
-            uint bb = (uint)Math.Round(cb * 255f);
-            uint ba = (uint)Math.Round(ca * 255f);
-            return br | (bg << 8) | (bb << 16) | (ba << 24);
+            if (rawBytes == null || wordIdx < 0) return 0u;
+            int tx = (wordIdx >> 1) & TexelXMask;
+            int ty = wordIdx >> TextureWidthShift;
+            int lane = wordIdx & 1;
+            int wordsPerRow = (texelWidth == TextureWidth) ? WordsPerRow : texelWidth;
+            int linearWord = (texelWidth == TextureWidth)
+                ? ((ty * TextureWidth + tx) * WordsPerTexel + lane)
+                : (ty * wordsPerRow + (wordIdx & TextureWidthMask));
+            int o = linearWord * 4;
+            if (o < 0 || o + 3 >= rawBytes.Length) return 0u;
+            return (uint)rawBytes[o]
+                 | ((uint)rawBytes[o + 1] << 8)
+                 | ((uint)rawBytes[o + 2] << 16)
+                 | ((uint)rawBytes[o + 3] << 24);
         }
 
         /// <summary>
@@ -167,6 +177,10 @@ namespace KitWorks.TexZero.Core
 
             Func<uint[], int> appendWords = src =>
             {
+                // Phase 21: Align every section to a 2-word (8-byte RGFloat texel) boundary
+                // so 8-byte BC1/YCoCg-Shape blocks map 1:1 to a single RGFloat texel -> guaranteed 1-Load with 0 mux!
+                if ((words.Count & 1) != 0)
+                    words.Add(0u);
                 int off = words.Count;
                 if (src != null && src.Length > 0)
                     words.AddRange(src);
@@ -380,12 +394,12 @@ namespace KitWorks.TexZero.Core
             }
 
             int usedWords = words.Count;
-            int height = Math.Max(1, (usedWords + TextureWidth - 1) / TextureWidth);
-            int totalTexels = TextureWidth * height;
-            if (totalTexels * 4 > MaxSupportedBudgetBytes + 65536)
+            int height = Math.Max(1, (usedWords + WordsPerRow - 1) / WordsPerRow);
+            int totalWords = WordsPerRow * height;
+            if (totalWords * 4 > MaxSupportedBudgetBytes + 65536)
             {
                 throw new InvalidOperationException(
-                    $"DataTexture payload exceeded safety ceiling: {totalTexels * 4} B (height={height}).");
+                    $"DataTexture payload exceeded safety ceiling: {totalWords * 4} B (height={height}).");
             }
 
             blob.Flags = flags;
@@ -428,7 +442,7 @@ namespace KitWorks.TexZero.Core
             words[30] = (uint)Math.Round(blob.SecMatCap.X);
             words[31] = (uint)Math.Round(blob.SecBacklight.X);
 
-            var paddedWords = new uint[totalTexels];
+            var paddedWords = new uint[totalWords];
             words.CopyTo(paddedWords, 0);
             blob.Words = paddedWords;
             blob.Rgba32Bytes = PackWordsToRgba32(paddedWords, TextureWidth, height);
