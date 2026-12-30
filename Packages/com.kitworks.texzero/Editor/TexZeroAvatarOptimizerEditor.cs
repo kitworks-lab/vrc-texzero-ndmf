@@ -9,17 +9,51 @@ namespace KitWorks.TexZero.Editor
     [CustomEditor(typeof(TexZeroAvatarOptimizer))]
     public sealed class TexZeroAvatarOptimizerEditor : UnityEditor.Editor
     {
+        private const string UiLanguagePrefKey = "KitWorks.TexZero.UiLanguage";
+
+        private static readonly string[] LanguageLabels = { "日本語", "English" };
+
+        private static readonly string[] QuickPresetLabelsJa =
+        {
+            "おすすめ（超高画質・軽量 / DataTex 512KB 2048px）",
+            "バランス超軽量（DataTex 128KB 1024px）",
+            "極限 0MB テクスチャ（Baked 60KB・要事前ベイク）",
+            "通常テクスチャ＋輪郭クッキリ（Tex2D 512 + CrispEdge v2）",
+            "カスタム（詳細設定で調整中）"
+        };
+
+        private static readonly string[] QuickPresetLabelsEn =
+        {
+            "Recommended (Ultra Quality & Fast / DataTex 512KB 2048px)",
+            "Balanced Ultra-Light (DataTex 128KB 1024px)",
+            "Extreme 0 MB Texture (Baked 60KB, Pre-Bake Required)",
+            "Standard Tex2D 512 + CrispEdge v2 (Zero-Bake)",
+            "Custom (Adjusted in Advanced Settings)"
+        };
+
+        private static readonly string[] MobilePolicyLabelsJa =
+        {
+            "スキップして安全維持（Quest / モバイル既定）",
+            "テクスチャのみ安全縮小（元シェーダー維持）"
+        };
+
+        private static readonly string[] MobilePolicyLabelsEn =
+        {
+            "Skip on Mobile (Safe Default — Keep Original Shaders)",
+            "Downscale Textures Only (Keep Original Shaders)"
+        };
+
         private static readonly TexZeroMode[] AllModeValues =
         {
-            TexZeroMode.Auto,
             TexZeroMode.AutoHybridDataTex,
             TexZeroMode.HybridFaceTex2D_DataTexRest,
             TexZeroMode.YCoCgResidualDataTex,
             TexZeroMode.AdaptiveVqBc1DataTex,
+            TexZeroMode.Tex2DCrispEdge,
             TexZeroMode.AutoHybridZeroTex,
             TexZeroMode.HybridFaceTex2D_ZeroRest,
+            TexZeroMode.Auto,
             TexZeroMode.KeepTexture,
-            TexZeroMode.Tex2DCrispEdge,
             TexZeroMode.SolidColor,
             TexZeroMode.EdgeSplitSmoothFixed,
             TexZeroMode.EdgeSplitSmoothBaked,
@@ -38,33 +72,62 @@ namespace KitWorks.TexZero.Editor
             TexZeroMode.VertexColorBake
         };
 
-        private static readonly string[] AllModeLabels =
+        private static readonly string[] AllModeLabelsJa =
         {
-            "Auto (自動最適)",
-            "AutoHybridDataTex [0-Bake・極小DataTex共有シェーダー・FXC数秒]",
-            "HybridFaceTex2D_DataTexRest [0-Bake完結・顔Tex2D + 他DataTex]",
-            "YCoCgResidualDataTex [0-Bake・極小DataTex 2階層残差]",
-            "AdaptiveVqBc1DataTex [0-Bake・極小DataTex D4 AVQ]",
-            "AutoHybridZeroTex [0.00MB・肌=YCoCgRes / 高周波=AVQ 自動選択]",
-            "HybridFaceTex2D_ZeroRest [顔のみTex2D CrispEdge + 他0MB ZeroTex]",
-            "KeepTexture (元テクスチャ維持)",
-            "Tex2D + CrispEdge [事前ベイクなし・通常Tex2Dクッキリ化]",
-            "SolidColor [事前ベイクなし・0KB]",
-            "①-a EdgeSplitSmooth [事前ベイクなし・1KB即時]",
-            "①-b EdgeSplitSmooth [事前ベイクあり・60KB高精細]",
-            "②-a Parametric2DGS [事前ベイクなし・1KB即時]",
-            "②-b TiledGaussian2D [事前ベイクあり・60KB高精細]",
-            "③-a DiffusionCurves [事前ベイクなし・1KB即時]",
-            "③-b DiffusionCurves [事前ベイクあり・60KB高精細]",
-            "YCoCgResidual1024 [事前ベイクあり・60KB]",
-            "AdaptiveVqBc1_1024 [事前ベイクあり・60KB]",
-            "AdaptiveDct_1024 [事前ベイクあり・60KB]",
-            "VqBc1Shader [事前ベイクあり・512px]",
-            "BlockBC1Shader [事前ベイクあり・256px]",
-            "BlockDctShader [事前ベイクあり・GPU-JPEG]",
-            "PackedPaletteShader [事前ベイクあり・パレット]",
-            "TinyNeuralMLP [事前ベイクなし・1KB]",
-            "VertexColorBake [事前ベイクなし・頂点カラー]"
+            "AutoHybridDataTex（おすすめ・ベイク不要・自動最適 DataTex）",
+            "HybridFaceTex2D_DataTexRest（ベイク不要・顔 Tex2D + 他 DataTex）",
+            "YCoCgResidualDataTex（ベイク不要・滑らか肌向け 2 階層残差）",
+            "AdaptiveVqBc1DataTex（ベイク不要・柄/髪向け D4 AVQ）",
+            "Tex2DCrispEdge（ベイク不要・通常 Tex2D 縮小 + 輪郭クッキリ）",
+            "AutoHybridZeroTex（0.00 MB・要事前ベイク・自動最適）",
+            "HybridFaceTex2D_ZeroRest（顔 Tex2D + 他 0 MB・要事前ベイク）",
+            "Auto（自動判定）",
+            "KeepTexture（元テクスチャのまま）",
+            "SolidColor（単色・0 KB）",
+            "EdgeSplitSmooth [ベイク不要 1 KB]",
+            "EdgeSplitSmooth [要事前ベイク 60 KB]",
+            "Parametric2DGS [ベイク不要 1 KB]",
+            "TiledGaussian2D [要事前ベイク 60 KB]",
+            "DiffusionCurves [ベイク不要 1 KB]",
+            "DiffusionCurves [要事前ベイク 60 KB]",
+            "YCoCgResidual1024 [要事前ベイク 60 KB]",
+            "AdaptiveVqBc1_1024 [要事前ベイク 60 KB]",
+            "AdaptiveDct_1024 [要事前ベイク 60 KB]",
+            "VqBc1Shader [要事前ベイク 512px]",
+            "BlockBC1Shader [要事前ベイク 256px]",
+            "BlockDctShader [要事前ベイク GPU-JPEG]",
+            "PackedPaletteShader [要事前ベイク パレット]",
+            "TinyNeuralMLP [ベイク不要 1 KB]",
+            "VertexColorBake [ベイク不要 頂点カラー]"
+        };
+
+        private static readonly string[] AllModeLabelsEn =
+        {
+            "AutoHybridDataTex (Recommended, Zero-Bake Hybrid DataTex)",
+            "HybridFaceTex2D_DataTexRest (Zero-Bake, Face Tex2D + DataTex)",
+            "YCoCgResidualDataTex (Zero-Bake, Smooth Skin Residual)",
+            "AdaptiveVqBc1DataTex (Zero-Bake, High-Freq Pattern AVQ)",
+            "Tex2DCrispEdge (Zero-Bake, Downscaled Tex2D + CrispEdge)",
+            "AutoHybridZeroTex (0.00 MB, Pre-Bake Required)",
+            "HybridFaceTex2D_ZeroRest (Face Tex2D + 0 MB Rest, Pre-Bake)",
+            "Auto (Automatic)",
+            "KeepTexture (Keep Original)",
+            "SolidColor (Flat Color, 0 KB)",
+            "EdgeSplitSmooth (Zero-Bake 1 KB)",
+            "EdgeSplitSmooth (Pre-Bake 60 KB)",
+            "Parametric2DGS (Zero-Bake 1 KB)",
+            "TiledGaussian2D (Pre-Bake 60 KB)",
+            "DiffusionCurves (Zero-Bake 1 KB)",
+            "DiffusionCurves (Pre-Bake 60 KB)",
+            "YCoCgResidual1024 (Pre-Bake 60 KB)",
+            "AdaptiveVqBc1_1024 (Pre-Bake 60 KB)",
+            "AdaptiveDct_1024 (Pre-Bake 60 KB)",
+            "VqBc1Shader (Pre-Bake 512px)",
+            "BlockBC1Shader (Pre-Bake 256px)",
+            "BlockDctShader (Pre-Bake GPU-JPEG)",
+            "PackedPaletteShader (Pre-Bake Palette)",
+            "TinyNeuralMLP (Zero-Bake 1 KB)",
+            "VertexColorBake (Zero-Bake Vertex Color)"
         };
 
         private sealed class MaterialScanRow
@@ -81,10 +144,32 @@ namespace KitWorks.TexZero.Editor
         private readonly List<TexZeroSkippedMaterialEntry> _skippedRows = new List<TexZeroSkippedMaterialEntry>();
         private TexZeroAvatarGuardScanResult _lastGuardScan;
         private bool _scanned;
+
+        private bool _showAdvanced;
+        private bool _showPerMaterial;
+        private bool _showProtectedList = true;
+        private bool _showSecondaryPolicies;
+        private bool _showHighResOptions;
+        private bool _showPreBakeCache;
+
         private Material _previewMaterial;
         private Texture2D _previewOrigTex;
         private Texture2D _previewDecodedTex;
         private string _previewStats;
+
+        /// <summary>
+        /// Sets the Inspector UI language (false = Japanese default, true = English).
+        /// Stored in EditorPrefs so changing UI language never dirties avatar prefabs or scenes.
+        /// </summary>
+        public static void SetUiLanguage(bool english)
+        {
+            EditorPrefs.SetInt(UiLanguagePrefKey, english ? 1 : 0);
+        }
+
+        public static bool IsEnglishUi()
+        {
+            return EditorPrefs.GetInt(UiLanguagePrefKey, 0) == 1;
+        }
 
         private void OnDisable()
         {
@@ -103,166 +188,22 @@ namespace KitWorks.TexZero.Editor
             if (!_scanned) ScanAvatar(optimizer);
 
             serializedObject.Update();
+            bool en = IsEnglishUi();
 
-            EditorGUILayout.LabelField("TexZero NDMF Phase 20 — ランタイムGPU最適化 (Core/Full自動分離+遠景LOD) + GPU Compute + 極小 DataTexture (0-Bake・2048px L3)", EditorStyles.boldLabel);
-
-            DrawQuickPresetBar(optimizer);
+            DrawTopHeaderAndLanguageBar(en);
             EditorGUILayout.Space(4);
-            DrawPhase14DataTexBar(optimizer);
+            DrawQuickSetupPanel(optimizer, en);
             EditorGUILayout.Space(4);
-            DrawPhase12HybridBar(optimizer);
+            DrawStatusAndProtectionSummary(optimizer, en);
             EditorGUILayout.Space(4);
-            DrawPhase9HighResBar(optimizer);
-            EditorGUILayout.Space(4);
-            DrawPhase10GpuPerfBar(optimizer);
-            EditorGUILayout.Space(4);
-            DrawBulkModeSwitchToolbar(optimizer);
-            EditorGUILayout.Space(4);
-            DrawSummaryBox(optimizer);
-            EditorGUILayout.Space(4);
-
-            // Global & Secondary Policy Settings
-            EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField("Optimization Profile & Global Defaults", EditorStyles.boldLabel);
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.OptimizationProfile)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.QualityPreset)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultMainTexMode)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultBlockFilter)), new GUIContent("Default Block AA Filter"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableAntiMosaic)), new GUIContent("Anti-Mosaic Deblocking (ON Recommended)"));
-            if (optimizer.EnableAntiMosaic)
-            {
-                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AntiMosaicStrength)), new GUIContent("  Anti-Mosaic Strength (0.0 - 1.0)"));
-            }
-
-            EditorGUILayout.Space(4);
-            EditorGUILayout.LabelField("Phase 9: 高解像度表現パイプライン (+0.00 MB VRAM)", EditorStyles.boldLabel);
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.SuperResMode)), new GUIContent("①②⑤ Super-Res Mode"));
-            if (optimizer.SuperResMode != TexZeroSuperResMode.Off)
-            {
-                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.SuperResStrength)), new GUIContent("  Super-Res Strength (0.0 - 1.0)"));
-            }
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.MicroNormalStrength)), new GUIContent("③ Micro-Normal Strength (0.0 - 1.0)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailMode)), new GUIContent("④ Procedural Micro-Detail (Auto Protects Face/Skin)"));
-            if (optimizer.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
-            {
-                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailStrength)), new GUIContent("  Procedural Detail Strength (0.0 - 1.0)"));
-            }
-
-            EditorGUILayout.Space(4);
-            EditorGUILayout.LabelField("Phase 10/11: GPU 高速化近似 ＆ 明確な色の境界クッキリ化 (v1 / v2) ＆ Tex2D 単体 CrispEdge", EditorStyles.boldLabel);
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.GpuPerfTier)), new GUIContent("GPU Perf Tier (QualityFull / Fast5 / UltraQuad)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailFastApprox)), new GUIContent("④ Parabolic Wave Fast Approx (0 sin/cos)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableCrispColorBoundary)), new GUIContent("⑥ CrispColorBoundary (色境界クッキリ・0追加フェッチ)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispBoundaryVersion)), new GUIContent("  Crisp Algorithm (v1 AxisDiag / v2 DualDiag+Lineart)"));
-            if (optimizer.EnableCrispColorBoundary || optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge || optimizer.DefaultMainTexMode == TexZeroMode.HybridFaceTex2D_ZeroRest)
-            {
-                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeStrength)), new GUIContent("  Crisp Boundary Strength (0.0 - 1.0)"));
-                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeThreshold)), new GUIContent("  Crisp Color-Diff Threshold (肌保護: 0.02 - 0.50)"));
-            }
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultTex2DCrispTargetRes)), new GUIContent("Tex2D CrispEdge Target Res (Keep / 1024 / 512 / 256)"));
-
-            EditorGUILayout.Space(4);
-            EditorGUILayout.LabelField("Phase 12: 部位別最適ハイブリッド自動選択 (画像統計量ベース + 手動上書き可)", EditorStyles.boldLabel);
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DMaterial)), new GUIContent("Focal Face Material (空=自動判定)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DResolution)), new GUIContent("Focal Face Target Res (512 / 1024)"));
-
-            EditorGUILayout.Space(4);
-            EditorGUILayout.LabelField("Phase 14/17/20: 極小 DataTexture モード (事前ベイク不要・共有固定シェーダー・Native 2048px L3・ランタイムGPU最適化)", EditorStyles.boldLabel);
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DataTexBudget)), new GUIContent("DataTexture Budget (60 / 128 / 256 / 512KB)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DataTexMaxSourceResolution)), new GUIContent("Max Source Resolution (1024px / Native 2048px L3)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EncodingBackend)), new GUIContent("Encoding Backend (Auto / GPU Compute / CPU)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.RuntimeLodOptimization)), new GUIContent("Runtime LOD Optimization (Core Split + Far Mip LOD)"));
-
-            EditorGUILayout.Space(4);
-            EditorGUILayout.LabelField("Phase 13: Quest / Android & iOS モバイル安全ポリシー", EditorStyles.boldLabel);
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.MobileBuildPolicy)), new GUIContent("Mobile Build Policy (Quest/Android/iOS)"));
-            if (optimizer.MobileBuildPolicy == TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile)
-            {
-                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.MobileDownscaleMaxSize)), new GUIContent("  Mobile Texture Max Size (Shader Unchanged)"));
-            }
-            if (TexZeroPlugin.ClassifyBuildTarget(TexZeroPlugin.ResolveEffectiveBuildTarget()) != TexZeroTargetPlatformKind.DesktopPC)
-            {
-                EditorGUILayout.HelpBox(
-                    optimizer.MobileBuildPolicy == TexZeroMobileBuildPolicy.SkipOnMobile
-                        ? "現在の BuildTarget はモバイル (Quest/Android/iOS) です。SkipOnMobile により PC 専用 SM 5.0 変換は自動スキップされ、元のモバイルシェーダーが 100% 維持されます。"
-                        : $"現在の BuildTarget はモバイル (Quest/Android/iOS) です。DownscaleTexturesOnlyOnMobile により元シェーダー無変更のままテクスチャのみ <= {(int)optimizer.MobileDownscaleMaxSize}px へ安全縮小します。",
-                    MessageType.Info);
-            }
+            DrawAdvancedSettingsFoldout(optimizer, en);
             EditorGUILayout.Space(2);
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableImportanceUvRepack)), new GUIContent("Importance UV Repack (0 GPU Cost)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.UvRepackChannelMode)), new GUIContent("UV Repack Channel (Auto UV0 / UV3)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.FastForwardAdd)), new GUIContent("Fast ForwardAdd Filter (Lightweight Point Lights)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultDctPreset)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.RespectAnimatorGuards)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectUnsupportedLilToonFeatures)), new GUIContent("Auto-Protect Unsupported lilToon Features (Parallax/Anisotropy/DistanceFade/etc.)"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectDelicatePartsInAuto)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableActiveUvCrop)));
-
-            EditorGUI.BeginChangeCheck();
-            SerializedProperty stripProp = serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.StripUnusedShaderVariantsOnBuild));
-            EditorGUILayout.PropertyField(stripProp, new GUIContent("Strip Unused Shader Variants (IPreprocessShaders)"));
-            SerializedProperty stripLowAddProp = serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.StripLowPriorityAddVariants));
-            EditorGUILayout.PropertyField(stripLowAddProp, new GUIContent("Strip Low-Priority ForwardAdd Cookie Variants"));
-            if (EditorGUI.EndChangeCheck())
-            {
-                TexZeroShaderVariantStripper.Enabled = stripProp.boolValue;
-                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = stripLowAddProp.boolValue;
-            }
-
-            EditorGUILayout.Space(4);
-            EditorGUILayout.LabelField("Secondary Texture Policies", EditorStyles.boldLabel);
-            if (optimizer.OptimizationProfile != TexZeroOptimizationProfile.Custom)
-            {
-                ResolvedProfilePolicies active = optimizer.ResolveProfilePolicies();
-                EditorGUILayout.HelpBox(
-                    $"Active Profile '{optimizer.OptimizationProfile}': Masks={active.SecondaryMaskPolicy}, Emission={active.EmissionPolicy}, Normals={active.NormalPolicy}, ProtectDelicate={active.ProtectDelicateParts}. Switch to 'Custom' to edit global secondary defaults.",
-                    MessageType.None);
-            }
-            else
-            {
-                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultSecondaryMaskPolicy)));
-                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultEmissionPolicy)));
-                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultNormalPolicy)));
-            }
-
-            EditorGUILayout.Space(4);
-            EditorGUILayout.LabelField("Encoder & Pre-Bake Cache", EditorStyles.boldLabel);
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AllowBlockShadersInAuto)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AllowPackedPaletteInAuto)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AllowVertexColorInAuto)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.PackedPaletteMissingFallback)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.BakedShaderCache)));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.PreBakeOutputFolder)));
-            EditorGUILayout.EndVertical();
-
-            EditorGUILayout.Space(4);
-
-            // Action toolbar
-            EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("Scan / Refresh", GUILayout.Height(28)))
-            {
-                ScanAvatar(optimizer);
-            }
-            Color prevBg = GUI.backgroundColor;
-            GUI.backgroundColor = new Color(0.35f, 0.82f, 0.55f);
-            if (GUILayout.Button("事前ベイク一括実行 (1024px適応 / VQ / DCT / Masks)", GUILayout.Height(28)))
-            {
-                int count = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(optimizer);
-                Debug.Log($"[TexZero] Pre-baked {count} SM 5.0 shader asset(s).");
-                ScanAvatar(optimizer);
-                SceneView.RepaintAll();
-            }
-            GUI.backgroundColor = prevBg;
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.Space(6);
-            DrawMaterialTable(optimizer);
-            DrawSkippedMaterialsSection();
+            DrawPerMaterialFoldout(optimizer, en);
 
             if (_previewOrigTex != null && _previewDecodedTex != null)
             {
                 EditorGUILayout.Space(6);
-                DrawPreviewPanel();
+                DrawPreviewPanel(en);
             }
 
             if (serializedObject.ApplyModifiedProperties())
@@ -275,452 +216,450 @@ namespace KitWorks.TexZero.Editor
             }
         }
 
-        private void DrawQuickPresetBar(TexZeroAvatarOptimizer optimizer)
+        private void DrawTopHeaderAndLanguageBar(bool en)
         {
             EditorGUILayout.BeginHorizontal();
-            if (DrawPresetButton("Practical Auto", optimizer.OptimizationProfile == TexZeroOptimizationProfile.PracticalAuto))
+            EditorGUILayout.LabelField(
+                en ? "TexZero NDMF  v1.0.0" : "TexZero NDMF  v1.0.0（テクスチャ軽量化）",
+                EditorStyles.boldLabel);
+            GUILayout.FlexibleSpace();
+            int curLang = en ? 1 : 0;
+            EditorGUI.BeginChangeCheck();
+            int nextLang = EditorGUILayout.Popup(curLang, LanguageLabels, GUILayout.Width(84));
+            if (EditorGUI.EndChangeCheck())
             {
-                Undo.RecordObject(optimizer, "Apply Practical Auto Preset");
-                optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.PracticalAuto);
+                SetUiLanguage(nextLang == 1);
+                Repaint();
+            }
+            EditorGUILayout.EndHorizontal();
+        }
+
+        private void DrawQuickSetupPanel(TexZeroAvatarOptimizer optimizer, bool en)
+        {
+            EditorGUILayout.BeginVertical("box");
+
+            TexZeroQuickPreset activePreset = optimizer.DetectActiveQuickPreset();
+            int presetIdx = (int)activePreset;
+            string[] presetLabels = en ? QuickPresetLabelsEn : QuickPresetLabelsJa;
+
+            EditorGUI.BeginChangeCheck();
+            int nextPresetIdx = EditorGUILayout.Popup(
+                new GUIContent(
+                    en ? "Preset" : "プリセット",
+                    en ? "Pick a recommended preset. Default is Zero-Bake Ultra Quality (DataTex 512KB, Native 2048px)."
+                       : "用途に合わせたプリセットを選択します。初期設定のままアップロードするだけで最良の結果になります。"),
+                presetIdx,
+                presetLabels);
+            if (EditorGUI.EndChangeCheck() && nextPresetIdx != presetIdx && nextPresetIdx < (int)TexZeroQuickPreset.Custom)
+            {
+                Undo.RecordObject(optimizer, "Apply TexZero Quick Preset");
+                optimizer.ApplyQuickPreset((TexZeroQuickPreset)nextPresetIdx);
+                EditorUtility.SetDirty(optimizer);
+                ScanAvatar(optimizer);
+                SceneView.RepaintAll();
+                activePreset = optimizer.DetectActiveQuickPreset();
+            }
+
+            EditorGUILayout.LabelField(GetPresetDescription(activePreset, en), EditorStyles.wordWrappedMiniLabel);
+
+            EditorGUILayout.Space(4);
+
+            // Compact Mobile / Quest policy ComboBox right in the main panel
+            int mobileIdx = optimizer.MobileBuildPolicy == TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile ? 1 : 0;
+            EditorGUI.BeginChangeCheck();
+            int nextMobileIdx = EditorGUILayout.Popup(
+                new GUIContent(en ? "Quest / Mobile" : "Quest / モバイル時"),
+                mobileIdx,
+                en ? MobilePolicyLabelsEn : MobilePolicyLabelsJa);
+            if (EditorGUI.EndChangeCheck())
+            {
+                Undo.RecordObject(optimizer, "Change Mobile Build Policy");
+                optimizer.MobileBuildPolicy = nextMobileIdx == 1
+                    ? TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile
+                    : TexZeroMobileBuildPolicy.SkipOnMobile;
                 EditorUtility.SetDirty(optimizer);
                 ScanAvatar(optimizer);
                 SceneView.RepaintAll();
             }
-            if (DrawPresetButton("High Compression", optimizer.OptimizationProfile == TexZeroOptimizationProfile.HighCompression))
+
+            if (optimizer.MobileBuildPolicy == TexZeroMobileBuildPolicy.DownscaleTexturesOnlyOnMobile)
             {
-                Undo.RecordObject(optimizer, "Apply High Compression Preset");
-                optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.HighCompression);
-                EditorUtility.SetDirty(optimizer);
+                EditorGUILayout.PropertyField(
+                    serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.MobileDownscaleMaxSize)),
+                    new GUIContent(en ? "  Mobile Max Texture Size" : "  モバイル最大解像度"));
+            }
+
+            if (TexZeroPlugin.ClassifyBuildTarget(TexZeroPlugin.ResolveEffectiveBuildTarget()) != TexZeroTargetPlatformKind.DesktopPC)
+            {
+                string mobileMsg = optimizer.MobileBuildPolicy == TexZeroMobileBuildPolicy.SkipOnMobile
+                    ? (en ? "Mobile BuildTarget detected. SkipOnMobile keeps all mobile shaders and textures 100% untouched."
+                          : "現在の BuildTarget はモバイル（Quest / Android / iOS）です。元のモバイルシェーダーを 100% そのまま維持します。")
+                    : (en ? $"Mobile BuildTarget detected. Original shaders stay untouched; textures downscale safely to <= {(int)optimizer.MobileDownscaleMaxSize}px."
+                          : $"現在の BuildTarget はモバイルです。元シェーダー無変更のままテクスチャのみ {(int)optimizer.MobileDownscaleMaxSize}px 以下へ安全縮小します。");
+                EditorGUILayout.HelpBox(mobileMsg, MessageType.Info);
+            }
+
+            EditorGUILayout.Space(4);
+
+            // Compact action bar
+            bool needsPreBake = CountMissingPreBakes(optimizer, out int totalPreBakeNeeded) > 0 || totalPreBakeNeeded > 0;
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button(en ? "Rescan Avatar" : "アバターを再スキャン", GUILayout.Height(24)))
+            {
                 ScanAvatar(optimizer);
-                SceneView.RepaintAll();
             }
-            if (DrawPresetButton("Extreme ZeroTex", optimizer.OptimizationProfile == TexZeroOptimizationProfile.ExtremeZeroTex))
+            if (needsPreBake)
             {
-                Undo.RecordObject(optimizer, "Apply Extreme ZeroTex Preset");
-                optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
-                EditorUtility.SetDirty(optimizer);
-                ScanAvatar(optimizer);
-                SceneView.RepaintAll();
-            }
-            EditorGUILayout.EndHorizontal();
-        }
-
-        private void DrawPhase14DataTexBar(TexZeroAvatarOptimizer optimizer)
-        {
-            EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField("Phase 14/17 極小 DataTexture プリセット (事前ベイク不要・共有固定シェーダー・Native 2048px L3)", EditorStyles.miniBoldLabel);
-            EditorGUILayout.BeginHorizontal();
-            if (DrawPresetButton("DataTex 60KB", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridDataTex && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget60KB))
-                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.AutoHybridDataTex, TexZeroDataTexBudget.Budget60KB, TexZeroMaxSourceResolution.Max1024);
-            if (DrawPresetButton("DataTex 128KB", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridDataTex && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget128KB))
-                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.AutoHybridDataTex, TexZeroDataTexBudget.Budget128KB, TexZeroMaxSourceResolution.Max1024);
-            if (DrawPresetButton("DataTex 256KB (1024)", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridDataTex && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget256KB && optimizer.DataTexMaxSourceResolution == TexZeroMaxSourceResolution.Max1024))
-                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.AutoHybridDataTex, TexZeroDataTexBudget.Budget256KB, TexZeroMaxSourceResolution.Max1024);
-            EditorGUILayout.EndHorizontal();
-            EditorGUILayout.BeginHorizontal();
-            if (DrawPresetButton("DataTex 256KB (2048 L3)", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridDataTex && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget256KB && optimizer.DataTexMaxSourceResolution == TexZeroMaxSourceResolution.Max2048))
-                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.AutoHybridDataTex, TexZeroDataTexBudget.Budget256KB, TexZeroMaxSourceResolution.Max2048);
-            if (DrawPresetButton("DataTex 512KB (2048 L3)", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridDataTex && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget512KB && optimizer.DataTexMaxSourceResolution == TexZeroMaxSourceResolution.Max2048))
-                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.AutoHybridDataTex, TexZeroDataTexBudget.Budget512KB, TexZeroMaxSourceResolution.Max2048);
-            if (DrawPresetButton("Face512 + DataTex128", optimizer.DefaultMainTexMode == TexZeroMode.HybridFaceTex2D_DataTexRest && optimizer.DataTexBudget == TexZeroDataTexBudget.Budget128KB))
-                ApplyPhase14DataTexPreset(optimizer, TexZeroMode.HybridFaceTex2D_DataTexRest, TexZeroDataTexBudget.Budget128KB, TexZeroMaxSourceResolution.Max1024);
-            EditorGUILayout.EndHorizontal();
-            EditorGUILayout.EndVertical();
-        }
-
-        private void ApplyPhase14DataTexPreset(
-            TexZeroAvatarOptimizer optimizer,
-            TexZeroMode mode,
-            TexZeroDataTexBudget budget,
-            TexZeroMaxSourceResolution maxSourceRes = TexZeroMaxSourceResolution.Max1024)
-        {
-            Undo.RecordObject(optimizer, "Apply Phase 14/17 DataTexture Preset");
-            optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
-            optimizer.DefaultMainTexMode = mode;
-            optimizer.DataTexBudget = budget;
-            optimizer.DataTexMaxSourceResolution = maxSourceRes;
-            optimizer.RuntimeLodOptimization = true;
-            optimizer.HybridFocalTex2DResolution = TexZeroTex2DTargetResolution.Max512;
-            optimizer.DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
-            optimizer.EnableImportanceUvRepack = true;
-            optimizer.UvRepackChannelMode = TexZeroUvRepackChannelMode.AutoOverwriteUv0WhenNoTextures;
-            optimizer.GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
-            optimizer.EnableCrispColorBoundary = true;
-            optimizer.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
-            optimizer.CrispEdgeStrength = 0.85f;
-            optimizer.CrispEdgeThreshold = 0.12f;
-            optimizer.ProceduralDetailFastApprox = true;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                TexZeroMaterialRule rule = optimizer.GetOrCreateRule(_rows[i].Material);
-                rule.MainTexMode = mode;
-                rule.OverrideDataTexBudget = false;
-                rule.DataTexBudget = budget;
-                rule.OverrideDataTexMaxSourceResolution = false;
-                rule.DataTexMaxSourceResolution = maxSourceRes;
-                rule.OverrideGpuPerfTier = false;
-                rule.OverrideCrispColorBoundary = false;
-                rule.OverrideTex2DTargetResolution = false;
-            }
-            EditorUtility.SetDirty(optimizer);
-            ScanAvatar(optimizer);
-            SceneView.RepaintAll();
-        }
-
-        private void DrawPhase12HybridBar(TexZeroAvatarOptimizer optimizer)
-        {
-            EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField("Phase 12 部位別最適ハイブリッド & Tex2D 強化プリセット", EditorStyles.miniBoldLabel);
-            EditorGUILayout.BeginHorizontal();
-            if (DrawPresetButton("AutoHybrid ZeroTex (0.00 MB)", optimizer.DefaultMainTexMode == TexZeroMode.AutoHybridZeroTex))
-                ApplyPhase12HybridPreset(optimizer, TexZeroMode.AutoHybridZeroTex, TexZeroTex2DTargetResolution.Max512);
-            if (DrawPresetButton("Hybrid Face 512 + ZeroRest", optimizer.DefaultMainTexMode == TexZeroMode.HybridFaceTex2D_ZeroRest && optimizer.HybridFocalTex2DResolution == TexZeroTex2DTargetResolution.Max512))
-                ApplyPhase12HybridPreset(optimizer, TexZeroMode.HybridFaceTex2D_ZeroRest, TexZeroTex2DTargetResolution.Max512);
-            if (DrawPresetButton("Hybrid Face 1024 + ZeroRest", optimizer.DefaultMainTexMode == TexZeroMode.HybridFaceTex2D_ZeroRest && optimizer.HybridFocalTex2DResolution == TexZeroTex2DTargetResolution.Max1024))
-                ApplyPhase12HybridPreset(optimizer, TexZeroMode.HybridFaceTex2D_ZeroRest, TexZeroTex2DTargetResolution.Max1024);
-            EditorGUILayout.EndHorizontal();
-            EditorGUILayout.EndVertical();
-        }
-
-        private void ApplyPhase12HybridPreset(TexZeroAvatarOptimizer optimizer, TexZeroMode hybridMode, TexZeroTex2DTargetResolution focalRes)
-        {
-            Undo.RecordObject(optimizer, "Apply Phase 12 Hybrid Preset");
-            optimizer.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
-            optimizer.DefaultMainTexMode = hybridMode;
-            optimizer.HybridFocalTex2DResolution = focalRes;
-            optimizer.GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
-            optimizer.EnableCrispColorBoundary = true;
-            optimizer.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
-            optimizer.CrispEdgeStrength = 0.85f;
-            optimizer.CrispEdgeThreshold = 0.12f;
-            optimizer.ProceduralDetailFastApprox = true;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                TexZeroMaterialRule rule = optimizer.GetOrCreateRule(_rows[i].Material);
-                rule.MainTexMode = hybridMode;
-                rule.OverrideGpuPerfTier = false;
-                rule.OverrideCrispColorBoundary = false;
-                rule.OverrideTex2DTargetResolution = false;
-            }
-            EditorUtility.SetDirty(optimizer);
-            ScanAvatar(optimizer);
-            SceneView.RepaintAll();
-        }
-
-        private void DrawPhase9HighResBar(TexZeroAvatarOptimizer optimizer)
-        {
-            EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField("Phase 9 高解像度表現プリセット (+0.00 MB VRAM・事前ベイク後に即時反映)", EditorStyles.miniBoldLabel);
-            EditorGUILayout.BeginHorizontal();
-            bool isOff = optimizer.SuperResMode == TexZeroSuperResMode.Off && optimizer.MicroNormalStrength <= 0.001f && optimizer.ProceduralDetailMode == TexZeroProceduralDetailMode.Off;
-            bool isA4kMn = optimizer.SuperResMode == TexZeroSuperResMode.Anime4kEdgeAndRcas && optimizer.MicroNormalStrength > 0.001f && optimizer.ProceduralDetailMode == TexZeroProceduralDetailMode.Off;
-            bool isFull = optimizer.SuperResMode == TexZeroSuperResMode.Anime4kEdgeAndRcas && optimizer.MicroNormalStrength > 0.001f && optimizer.ProceduralDetailMode == TexZeroProceduralDetailMode.AutoByMaterial;
-            bool isSrCnn = optimizer.SuperResMode == TexZeroSuperResMode.TinySrCnn;
-
-            if (DrawPresetButton("SR OFF", isOff))
-            {
-                ApplyPhase9Preset(optimizer, TexZeroSuperResMode.Off, 0.65f, 0.0f, TexZeroProceduralDetailMode.Off, 0.45f);
-            }
-            if (DrawPresetButton("①+②+③ Anime4K+RCAS+法線", isA4kMn))
-            {
-                ApplyPhase9Preset(optimizer, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.Off, 0.45f);
-            }
-            if (DrawPresetButton("①〜④ +微細質感(Auto保護)", isFull))
-            {
-                ApplyPhase9Preset(optimizer, TexZeroSuperResMode.Anime4kEdgeAndRcas, 0.65f, 0.35f, TexZeroProceduralDetailMode.AutoByMaterial, 0.45f);
-            }
-            if (DrawPresetButton("⑤+③ Tiny SR-CNN (2048px教師)", isSrCnn))
-            {
-                ApplyPhase9Preset(optimizer, TexZeroSuperResMode.TinySrCnn, 0.85f, 0.35f, TexZeroProceduralDetailMode.Off, 0.45f);
-            }
-            EditorGUILayout.EndHorizontal();
-            EditorGUILayout.EndVertical();
-        }
-
-        private void ApplyPhase9Preset(
-            TexZeroAvatarOptimizer optimizer,
-            TexZeroSuperResMode srMode,
-            float srStr,
-            float mnStr,
-            TexZeroProceduralDetailMode pdMode,
-            float pdStr)
-        {
-            Undo.RecordObject(optimizer, "Apply Phase 9 High-Res Preset");
-            optimizer.SuperResMode = srMode;
-            optimizer.SuperResStrength = srStr;
-            optimizer.MicroNormalStrength = mnStr;
-            optimizer.ProceduralDetailMode = pdMode;
-            optimizer.ProceduralDetailStrength = pdStr;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                TexZeroMaterialRule r = optimizer.FindRuleForMaterial(_rows[i].Material);
-                if (r != null)
+                Color prevBg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.35f, 0.80f, 0.55f);
+                if (GUILayout.Button(en ? "Pre-Bake Shaders (0 MB Mode)" : "事前ベイク一括実行（0MBモード用）", GUILayout.Height(24)))
                 {
-                    r.OverrideSuperRes = false;
-                    r.OverrideMicroNormal = false;
-                    r.OverrideProceduralDetail = false;
+                    int count = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(optimizer);
+                    Debug.Log($"[TexZero] Pre-baked {count} SM 5.0 shader asset(s).");
+                    ScanAvatar(optimizer);
+                    SceneView.RepaintAll();
                 }
+                GUI.backgroundColor = prevBg;
             }
-            EditorUtility.SetDirty(optimizer);
-            ScanAvatar(optimizer);
-            SceneView.RepaintAll();
-        }
-
-        private void DrawPhase10GpuPerfBar(TexZeroAvatarOptimizer optimizer)
-        {
-            EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField("Phase 10/11 GPU 高速化ティア ＆ CrispBoundary (v1/v2) ＆ Tex2D 単体 CrispEdge ワンクリック切替", EditorStyles.miniBoldLabel);
-            EditorGUILayout.BeginHorizontal();
-            if (DrawPresetButton("QualityFull", optimizer.GpuPerfTier == TexZeroGpuPerfTier.QualityFull))
-                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.QualityFull, optimizer.EnableCrispColorBoundary, optimizer.CrispBoundaryVersion);
-            if (DrawPresetButton("BalancedFast5", optimizer.GpuPerfTier == TexZeroGpuPerfTier.BalancedFast5))
-                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.BalancedFast5, optimizer.EnableCrispColorBoundary, optimizer.CrispBoundaryVersion);
-            if (DrawPresetButton("UltraFastQuad", optimizer.GpuPerfTier == TexZeroGpuPerfTier.UltraFastQuad && !optimizer.EnableCrispColorBoundary))
-                ApplyPhase10GpuTier(optimizer, TexZeroGpuPerfTier.UltraFastQuad, false, optimizer.CrispBoundaryVersion);
-            if (DrawPresetButton(optimizer.EnableCrispColorBoundary ? "Crisp: ON" : "Crisp: OFF", optimizer.EnableCrispColorBoundary))
-                ApplyPhase10GpuTier(optimizer, optimizer.GpuPerfTier, !optimizer.EnableCrispColorBoundary, optimizer.CrispBoundaryVersion);
-            if (DrawPresetButton("v1 AxisDiag", optimizer.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V1_AxisDiag))
-                ApplyPhase10GpuTier(optimizer, optimizer.GpuPerfTier, true, TexZeroCrispBoundaryVersion.V1_AxisDiag);
-            if (DrawPresetButton("v2 DualDiag+Lineart", optimizer.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V2_DualDiagLineart))
-                ApplyPhase10GpuTier(optimizer, optimizer.GpuPerfTier, true, TexZeroCrispBoundaryVersion.V2_DualDiagLineart);
             EditorGUILayout.EndHorizontal();
 
-            EditorGUILayout.BeginHorizontal();
-            if (DrawPresetButton("Tex2D 512 + Crisp v2 (0-Bake)", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max512 && optimizer.SuperResMode == TexZeroSuperResMode.Off && optimizer.MicroNormalStrength <= 0.001f))
-                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max512, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: false);
-            if (DrawPresetButton("Tex2D 512 + Crisp v2 + RCAS/MN/PD", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max512 && optimizer.SuperResMode != TexZeroSuperResMode.Off))
-                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max512, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: true);
-            if (DrawPresetButton("Tex2D 1024 + Crisp v2", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max1024))
-                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max1024, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: false);
-            if (DrawPresetButton("Tex2D 256 + Crisp v2", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.Max256))
-                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.Max256, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: false);
-            if (DrawPresetButton("Tex2D Keep + Crisp v2", optimizer.DefaultMainTexMode == TexZeroMode.Tex2DCrispEdge && optimizer.DefaultTex2DCrispTargetRes == TexZeroTex2DTargetResolution.KeepOriginal))
-                ApplyTex2DCrispPreset(optimizer, TexZeroTex2DTargetResolution.KeepOriginal, TexZeroCrispBoundaryVersion.V2_DualDiagLineart, enableEnhanced: false);
-            EditorGUILayout.EndHorizontal();
             EditorGUILayout.EndVertical();
         }
 
-        private void ApplyTex2DCrispPreset(
-            TexZeroAvatarOptimizer optimizer,
-            TexZeroTex2DTargetResolution targetRes,
-            TexZeroCrispBoundaryVersion ver,
-            bool enableEnhanced = false)
+        private void DrawStatusAndProtectionSummary(TexZeroAvatarOptimizer optimizer, bool en)
         {
-            Undo.RecordObject(optimizer, "Apply Tex2DCrispEdge Preset");
-            optimizer.DefaultMainTexMode = TexZeroMode.Tex2DCrispEdge;
-            optimizer.DefaultTex2DCrispTargetRes = targetRes;
-            optimizer.EnableCrispColorBoundary = true;
-            optimizer.CrispBoundaryVersion = ver;
-            optimizer.SuperResMode = enableEnhanced ? TexZeroSuperResMode.RcasOnly : TexZeroSuperResMode.Off;
-            optimizer.SuperResStrength = enableEnhanced ? 0.45f : 0.65f;
-            optimizer.MicroNormalStrength = enableEnhanced ? 0.30f : 0.0f;
-            optimizer.ProceduralDetailMode = enableEnhanced ? TexZeroProceduralDetailMode.AutoByMaterial : TexZeroProceduralDetailMode.Off;
-            optimizer.ProceduralDetailStrength = enableEnhanced ? 0.40f : 0.45f;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                TexZeroMaterialRule rule = optimizer.GetOrCreateRule(_rows[i].Material);
-                rule.MainTexMode = TexZeroMode.Tex2DCrispEdge;
-                rule.OverrideTex2DTargetResolution = false;
-                rule.Tex2DTargetResolution = targetRes;
-                rule.OverrideCrispColorBoundary = false;
-                rule.EnableCrispColorBoundary = true;
-                rule.CrispBoundaryVersion = ver;
-                rule.OverrideSuperRes = false;
-                rule.OverrideMicroNormal = false;
-                rule.OverrideProceduralDetail = false;
-            }
-            EditorUtility.SetDirty(optimizer);
-            ScanAvatar(optimizer);
-            SceneView.RepaintAll();
-        }
+            long totalOrigBytes = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(optimizer.gameObject, out int uniqueTexCount);
+            double totalOrigMb = VramEstimator.BytesToMegabytes(totalOrigBytes);
+            double estFinalMb = EstimateFinalAvatarVramMb(optimizer, totalOrigBytes);
+            double savedMb = Math.Max(0.0, totalOrigMb - estFinalMb);
+            double savedPct = totalOrigMb > 0.001 ? (savedMb / totalOrigMb) * 100.0 : 0.0;
 
-        private void ApplyPhase10GpuTier(TexZeroAvatarOptimizer optimizer, TexZeroGpuPerfTier tier, bool enableCrisp, TexZeroCrispBoundaryVersion ver)
-        {
-            Undo.RecordObject(optimizer, "Apply Phase 10/11 GPU Perf Tier");
-            optimizer.GpuPerfTier = tier;
-            optimizer.ProceduralDetailFastApprox = true;
-            optimizer.EnableCrispColorBoundary = enableCrisp;
-            optimizer.CrispBoundaryVersion = ver;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                TexZeroMaterialRule r = optimizer.FindRuleForMaterial(_rows[i].Material);
-                if (r != null)
-                {
-                    r.OverrideGpuPerfTier = false;
-                    r.OverrideCrispColorBoundary = false;
-                    r.CrispBoundaryVersion = ver;
-                }
-            }
-            EditorUtility.SetDirty(optimizer);
-            ScanAvatar(optimizer);
-            SceneView.RepaintAll();
-        }
-
-        private void DrawBulkModeSwitchToolbar(TexZeroAvatarOptimizer optimizer)
-        {
-            EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField("全対象を一括切替 — 連続＆ベクター (上段: 事前ベイクなし 1KB即時 / 下段: 事前ベイクあり 60KB高精細)", EditorStyles.miniBoldLabel);
-
-            EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("① EdgeSplit (ベイクなし 1KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.EdgeSplitSmoothFixed);
-            if (GUILayout.Button("② 2DGS (ベイクなし 1KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.Parametric2DGS);
-            if (GUILayout.Button("③ DiffCurve (ベイクなし 1KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.DiffusionCurvesFixed);
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("① EdgeSplit (ベイクあり 60KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.EdgeSplitSmoothBaked);
-            if (GUILayout.Button("② Tiled2DGS (ベイクあり 60KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.TiledGaussian2DBaked);
-            if (GUILayout.Button("③ DiffCurve (ベイクあり 60KB)", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.DiffusionCurvesBaked);
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("YCoCgResidual 1024", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.YCoCgResidual1024);
-            if (GUILayout.Button("AdaptiveVQ 1024", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.AdaptiveVqBc1_1024);
-            if (GUILayout.Button("Auto", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.Auto);
-            if (GUILayout.Button("KeepTexture", GUILayout.Height(22))) ApplyBulkMode(optimizer, TexZeroMode.KeepTexture);
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.BeginHorizontal();
-            if (DrawPresetButton("Filter: 1-Smp", optimizer.DefaultBlockFilter == TexZeroBlockFilter.Point1Sample))
-                ApplyBulkFilter(optimizer, TexZeroBlockFilter.Point1Sample);
-            if (DrawPresetButton("Filter: Bilin", optimizer.DefaultBlockFilter == TexZeroBlockFilter.Bilinear4Sample))
-                ApplyBulkFilter(optimizer, TexZeroBlockFilter.Bilinear4Sample);
-            if (DrawPresetButton("Filter: 4x RGSS", optimizer.DefaultBlockFilter == TexZeroBlockFilter.Rgss4x))
-                ApplyBulkFilter(optimizer, TexZeroBlockFilter.Rgss4x);
-            if (DrawPresetButton("Filter: EdgeAA", optimizer.DefaultBlockFilter == TexZeroBlockFilter.EdgeAdaptiveAA))
-                ApplyBulkFilter(optimizer, TexZeroBlockFilter.EdgeAdaptiveAA);
-            if (DrawPresetButton(optimizer.EnableImportanceUvRepack ? "UV Repack: ON" : "UV Repack: OFF", optimizer.EnableImportanceUvRepack))
-                ApplyBulkUvRepack(optimizer, !optimizer.EnableImportanceUvRepack);
-            if (DrawPresetButton(optimizer.EnableAntiMosaic ? "Anti-Mosaic: ON" : "Anti-Mosaic: OFF", optimizer.EnableAntiMosaic))
-            {
-                Undo.RecordObject(optimizer, "Toggle Anti-Mosaic");
-                optimizer.EnableAntiMosaic = !optimizer.EnableAntiMosaic;
-                EditorUtility.SetDirty(optimizer);
-                ScanAvatar(optimizer);
-                SceneView.RepaintAll();
-            }
-            EditorGUILayout.EndHorizontal();
-            EditorGUILayout.EndVertical();
-        }
-
-        private void ApplyBulkMode(TexZeroAvatarOptimizer optimizer, TexZeroMode mode)
-        {
-            Undo.RecordObject(optimizer, "Bulk Switch TexZero Mode to " + mode);
-            optimizer.DefaultMainTexMode = mode;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                TexZeroMaterialRule rule = optimizer.GetOrCreateRule(_rows[i].Material);
-                rule.MainTexMode = mode;
-            }
-            EditorUtility.SetDirty(optimizer);
-            ScanAvatar(optimizer);
-            SceneView.RepaintAll();
-        }
-
-        private void ApplyBulkFilter(TexZeroAvatarOptimizer optimizer, TexZeroBlockFilter filter)
-        {
-            Undo.RecordObject(optimizer, "Bulk Switch TexZero Filter to " + filter);
-            optimizer.DefaultBlockFilter = filter;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(_rows[i].Material);
-                if (rule != null)
-                {
-                    rule.OverrideBlockFilter = false;
-                    rule.BlockFilter = filter;
-                }
-            }
-            EditorUtility.SetDirty(optimizer);
-            ScanAvatar(optimizer);
-            SceneView.RepaintAll();
-        }
-
-        private void ApplyBulkUvRepack(TexZeroAvatarOptimizer optimizer, bool enable)
-        {
-            Undo.RecordObject(optimizer, "Bulk Toggle Importance UV Repack");
-            optimizer.EnableImportanceUvRepack = enable;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                TexZeroMaterialRule rule = optimizer.FindRuleForMaterial(_rows[i].Material);
-                if (rule != null)
-                {
-                    rule.OverrideUvRepack = false;
-                    rule.EnableUvRepack = enable;
-                }
-            }
-            EditorUtility.SetDirty(optimizer);
-            ScanAvatar(optimizer);
-            SceneView.RepaintAll();
-        }
-
-        private static bool DrawPresetButton(string label, bool active)
-        {
-            Color prev = GUI.backgroundColor;
-            if (active) GUI.backgroundColor = new Color(0.45f, 0.80f, 1.0f);
-            bool clicked = GUILayout.Button(label, GUILayout.Height(22));
-            GUI.backgroundColor = prev;
-            return clicked;
-        }
-
-        private void DrawSummaryBox(TexZeroAvatarOptimizer optimizer)
-        {
-            long totalOrig = TexZeroMaterialConverter.MeasureAvatarUniqueTextureBytes(optimizer.gameObject, out int uniqueTexCount);
-            int missingPreBakes = 0;
-            int guardedCount = 0;
-            double estTotalBlobKb = 0.0;
+            int missingPreBakes = CountMissingPreBakes(optimizer, out _);
+            int convertedEligible = 0;
+            var protectedNotes = new List<string>();
+            var fullTierNotes = new List<string>();
 
             for (int i = 0; i < _rows.Count; i++)
             {
                 MaterialScanRow row = _rows[i];
-                if (row.Guard != null && row.Guard.HasAnyGuard) guardedCount++;
-                if (row.Plan != null)
+                TexZeroMaterialBakePlan plan = row.Plan;
+                if (plan == null) continue;
+
+                if (plan.UnsupportedFeatureBlocked && plan.FeatureCompatibility != null)
                 {
-                    estTotalBlobKb += EstimatePlanBlobKb(row.Plan, optimizer.QualityPreset);
-                    if (row.Plan.NeedsBakedBlobShader)
+                    string feats = string.Join(", ", plan.FeatureCompatibility.UnsupportedFeatures);
+                    protectedNotes.Add(en
+                        ? $"{row.Material.name}: Auto-protected (active special feature: {feats})"
+                        : $"{row.Material.name}：特殊機能（{feats}）が有効なため自動保護");
+                    continue;
+                }
+
+                if (plan.RespectGuard && plan.Guard != null && (plan.Guard.HasMaterialSwap || plan.Guard.HasMainTexTextureSwap))
+                {
+                    protectedNotes.Add(en
+                        ? $"{row.Material.name}: Auto-protected (Animator material/texture swap)"
+                        : $"{row.Material.name}：アニメーションによる切替があるため自動保護");
+                    continue;
+                }
+
+                if (plan.EffectiveMainMode != TexZeroMode.KeepTexture)
+                {
+                    convertedEligible++;
+                    if (plan.UsesDataTexture && plan.FeatureSnapshot != null &&
+                        TexZeroLilToonPolicy.RequiresFullDataTexTier(plan.FeatureSnapshot))
                     {
-                        Shader cached = optimizer.BakedShaderCache != null
-                            ? optimizer.BakedShaderCache.FindBakedShader(row.Plan.CompositeBakeHash, row.Plan.RenderVariant)
-                            : null;
-                        if (cached == null) missingPreBakes++;
+                        string featDesc = BuildFullTierFeatureList(plan.FeatureSnapshot);
+                        fullTierNotes.Add(en
+                            ? $"{row.Material.name}: Converted with Full shader ({featDesc} active)"
+                            : $"{row.Material.name}：{featDesc} 有効のため高機能シェーダーで変換");
                     }
                 }
             }
 
+            for (int i = 0; i < _skippedRows.Count; i++)
+            {
+                protectedNotes.Add(BuildFriendlySkipExplanation(_skippedRows[i], en));
+            }
+
             bool previewOn = TexZeroPreviewFilter.PreviewToggleNode.IsEnabled.Value;
-            int scannedClips = _lastGuardScan != null ? _lastGuardScan.ScannedClips : 0;
             TexZeroResolvedBackend activeBackend = TexZeroMaterialConverter.ResolveEncodingBackend(optimizer, logWarning: false);
+            string engineLabel = FormatFriendlyBackendName(optimizer.EncodingBackend, activeBackend, en);
 
             EditorGUILayout.BeginVertical("helpbox");
+            EditorGUILayout.LabelField(en ? "Status & Estimated VRAM Reduction" : "ステータス ＆ 推定 VRAM 削減効果", EditorStyles.boldLabel);
+
             EditorGUILayout.LabelField(
-                $"Materials: {_rows.Count} eligible, {_skippedRows.Count} auto-skipped  |  Unique Textures: {uniqueTexCount} ({VramEstimator.BytesToMegabytes(totalOrig):F2} MB)  |  Est. Shader Blob: {estTotalBlobKb:F1} KB",
+                en ? $"Estimated VRAM: {totalOrigMb:F2} MB ({uniqueTexCount} tex) -> ~{estFinalMb:F2} MB (-{savedPct:F1}%)"
+                   : $"推定 VRAM：{totalOrigMb:F2} MB（{uniqueTexCount} 枚） → 約 {estFinalMb:F2} MB（約 -{savedPct:F1}% 削減）",
                 EditorStyles.boldLabel);
+
             EditorGUILayout.LabelField(
-                $"Backend: {activeBackend.DisplayName}  |  NDMF Live Preview: {(previewOn ? "ACTIVE" : "OFF")}  |  Filter: {optimizer.DefaultBlockFilter}  |  UV Repack: {(optimizer.EnableImportanceUvRepack ? "ON" : "OFF")}  |  Guard: {(optimizer.RespectAnimatorGuards ? "ON" : "OFF")} ({guardedCount}/{scannedClips} clips)",
+                en ? $"Materials: {convertedEligible} to optimize  |  {protectedNotes.Count} auto-protected  |  NDMF Preview: {(previewOn ? "ON" : "OFF")}"
+                   : $"対象マテリアル：変換 {convertedEligible} 件 ／ 自動保護 {protectedNotes.Count} 件 ／ リアルタイムプレビュー：{(previewOn ? "ON" : "OFF")}",
                 EditorStyles.miniLabel);
+
+            EditorGUILayout.LabelField(
+                en ? $"Execution Engine: {engineLabel}"
+                   : $"実行エンジン：{engineLabel}",
+                EditorStyles.miniLabel);
+
             TexZeroBuildReport lastRep = TexZeroPlugin.LastBuildReport;
-            if (lastRep != null && lastRep.TotalEncodeBreakdown != null && lastRep.TotalEncodeBreakdown.TotalEncodeMs > 0.01)
+            if (lastRep != null && lastRep.UniqueAvatarOriginalBytes > 0)
             {
+                double bOrig = VramEstimator.BytesToMegabytes(lastRep.UniqueAvatarOriginalBytes);
+                double bFinal = VramEstimator.BytesToMegabytes(lastRep.UniqueAvatarFinalBytes);
+                double bPct = bOrig > 0.001 ? ((bOrig - bFinal) / bOrig) * 100.0 : 0.0;
+                double sec = lastRep.TotalEncodeBreakdown != null ? lastRep.TotalEncodeBreakdown.TotalEncodeMs / 1000.0 : 0.0;
                 EditorGUILayout.LabelField(
-                    $"Last Build ({lastRep.EncodingBackendName}): {lastRep.TotalEncodeBreakdown.TotalEncodeMs:F0} ms — {lastRep.TotalEncodeBreakdown.BuildCompactSummary()}",
+                    en ? $"Last Build Result: {bOrig:F2} MB -> {bFinal:F2} MB (-{bPct:F1}%) in {sec:F2}s ({lastRep.ConvertedMaterials} converted)"
+                       : $"直前のビルド結果：{bOrig:F2} MB → {bFinal:F2} MB（-{bPct:F1}%・{sec:F2} 秒・{lastRep.ConvertedMaterials} 件変換）",
                     EditorStyles.miniLabel);
             }
+
             if (missingPreBakes > 0)
             {
                 EditorGUILayout.HelpBox(
-                    $"{missingPreBakes} マテリアルが事前ベイク未実行です。「事前ベイク一括実行」を押すと Scene View リアルタイムプレビューとビルドへ即座に反映されます（未ベイク時は {optimizer.PackedPaletteMissingFallback} へ安全フォールバック）。",
+                    en ? $"{missingPreBakes} material(s) need Pre-Bake. Click 'Pre-Bake Shaders' above (otherwise safely falls back to {optimizer.PackedPaletteMissingFallback})."
+                       : $"{missingPreBakes} 件のマテリアルが事前ベイク未実行です。上の「事前ベイク一括実行」を押してください（未実行時は安全にフォールバックします）。",
                     MessageType.Warning);
             }
+
+            if (protectedNotes.Count > 0 || fullTierNotes.Count > 0)
+            {
+                EditorGUILayout.Space(2);
+                string header = en
+                    ? $"Auto-Protected & Special Compatibility ({protectedNotes.Count + fullTierNotes.Count})"
+                    : $"自動保護・高機能シェーダー対応一覧（{protectedNotes.Count + fullTierNotes.Count} 件）";
+                _showProtectedList = EditorGUILayout.Foldout(_showProtectedList, header, true);
+                if (_showProtectedList)
+                {
+                    EditorGUI.indentLevel++;
+                    for (int i = 0; i < protectedNotes.Count; i++)
+                        EditorGUILayout.LabelField("• " + protectedNotes[i], EditorStyles.wordWrappedMiniLabel);
+                    for (int i = 0; i < fullTierNotes.Count; i++)
+                        EditorGUILayout.LabelField("• " + fullTierNotes[i], EditorStyles.wordWrappedMiniLabel);
+                    EditorGUI.indentLevel--;
+                }
+            }
+
             EditorGUILayout.EndVertical();
         }
 
-        private void DrawMaterialTable(TexZeroAvatarOptimizer optimizer)
+        private void DrawAdvancedSettingsFoldout(TexZeroAvatarOptimizer optimizer, bool en)
         {
-            EditorGUILayout.LabelField("Per-Material Mode Switch, 1024px Tile Density & UV Repack Metrics", EditorStyles.boldLabel);
+            _showAdvanced = EditorGUILayout.Foldout(
+                _showAdvanced,
+                en ? "Advanced Settings (All Modes / Budgets / Quality / LOD / UV / Pre-Bake)"
+                   : "詳細設定（上級者向け：全モード・予算・画質・LOD・UV・事前ベイク）",
+                true,
+                EditorStyles.foldoutHeader);
+
+            if (!_showAdvanced) return;
+
+            EditorGUILayout.BeginVertical("box");
+
+            // 1. Core Mode & DataTexture Settings (ComboBox-first)
+            EditorGUILayout.LabelField(en ? "Mode, Profile & DataTexture" : "モード・プロファイル・DataTexture 設定", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.OptimizationProfile)),
+                new GUIContent(en ? "Optimization Profile" : "最適化プロファイル"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.QualityPreset)),
+                new GUIContent(en ? "Quality Preset" : "品質プリセット"));
+
+            int curModeIdx = Array.IndexOf(AllModeValues, optimizer.DefaultMainTexMode);
+            if (curModeIdx < 0) curModeIdx = 0;
+            EditorGUI.BeginChangeCheck();
+            int nextModeIdx = EditorGUILayout.Popup(
+                new GUIContent(en ? "Default MainTex Mode" : "既定の変換モード"),
+                curModeIdx,
+                en ? AllModeLabelsEn : AllModeLabelsJa);
+            if (EditorGUI.EndChangeCheck())
+            {
+                Undo.RecordObject(optimizer, "Change Default MainTex Mode");
+                optimizer.DefaultMainTexMode = AllModeValues[nextModeIdx];
+                EditorUtility.SetDirty(optimizer);
+                ScanAvatar(optimizer);
+                SceneView.RepaintAll();
+            }
+
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DataTexBudget)),
+                new GUIContent(en ? "DataTex Budget (60 / 128 / 256 / 512 KB)" : "DataTex 容量予算（60 / 128 / 256 / 512 KB）"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DataTexMaxSourceResolution)),
+                new GUIContent(en ? "DataTex Max Source Res (1024 / 2048 L3)" : "DataTex 最大元解像度（1024 / 2048 L3）"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EncodingBackend)),
+                new GUIContent(en ? "Encoding Backend (Auto / GPU / CPU)" : "エンコード実行エンジン（自動 / GPU / CPU）"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.RuntimeLodOptimization)),
+                new GUIContent(en ? "Runtime GPU LOD Optimization (Core Split + Far Mip)" : "ランタイム GPU 最適化（Core 自動分離＋遠景 LOD）"));
+
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField(en ? "Tex2D CrispEdge & Hybrid Focal Face" : "Tex2D CrispEdge ＆ 顔ハイブリッド設定", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultTex2DCrispTargetRes)),
+                new GUIContent(en ? "Tex2D Target Resolution" : "Tex2D 縮小解像度"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DownscaleSecondarySlotsInTex2DCrispEdge)),
+                new GUIContent(en ? "Downscale Secondary Slots in Tex2DCrispEdge" : "Tex2DCrispEdge 時にセカンダリ（法線/発光/マスク）も縮小"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DMaterial)),
+                new GUIContent(en ? "Hybrid Focal Face Material (Auto if empty)" : "顔優先マテリアル（空欄で自動判定）"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.HybridFocalTex2DResolution)),
+                new GUIContent(en ? "Hybrid Focal Face Target Res" : "顔優先マテリアル縮小解像度"));
+
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField(en ? "Filtering, UV Repack & Shader Stripping" : "フィルタ・UV リパック・シェーダー最適化", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultBlockFilter)),
+                new GUIContent(en ? "Block AA Filter" : "ブロック AA フィルタ"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultPaletteFilter)),
+                new GUIContent(en ? "Palette Filter" : "パレットフィルタ"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultDctPreset)),
+                new GUIContent(en ? "BlockDCT Preset" : "BlockDCT プリセット"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableAntiMosaic)),
+                new GUIContent(en ? "Anti-Mosaic Deblocking" : "アンチモザイク（ブロック境界滑らか化）"));
+            if (optimizer.EnableAntiMosaic)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AntiMosaicStrength)),
+                    new GUIContent(en ? "  Anti-Mosaic Strength" : "  アンチモザイク強度"));
+            }
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableImportanceUvRepack)),
+                new GUIContent(en ? "Importance UV Repack (0 GPU Cost)" : "重要度ベース UV リパック（GPU 負荷増なし）"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.UvRepackChannelMode)),
+                new GUIContent(en ? "UV Repack Channel (Auto UV0 / UV3)" : "UV リパック出力先（自動 UV0 / UV3）"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableActiveUvCrop)),
+                new GUIContent(en ? "Active-UV Tight Crop" : "未使用 UV 余白の自動クロップ"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.FastForwardAdd)),
+                new GUIContent(en ? "Fast ForwardAdd Lighting" : "ポイントライト高速化（Fast ForwardAdd）"));
+
+            EditorGUI.BeginChangeCheck();
+            SerializedProperty stripProp = serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.StripUnusedShaderVariantsOnBuild));
+            EditorGUILayout.PropertyField(stripProp, new GUIContent(en ? "Strip Unused Shader Variants" : "未使用シェーダーバリアント削減"));
+            SerializedProperty stripLowAddProp = serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.StripLowPriorityAddVariants));
+            EditorGUILayout.PropertyField(stripLowAddProp, new GUIContent(en ? "Strip Low-Priority ForwardAdd Cookie Variants" : "低優先 ForwardAdd Cookie バリアント削減"));
+            if (EditorGUI.EndChangeCheck())
+            {
+                TexZeroShaderVariantStripper.Enabled = stripProp.boolValue;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = stripLowAddProp.boolValue;
+            }
+
+            EditorGUILayout.Space(4);
+            _showHighResOptions = EditorGUILayout.Foldout(
+                _showHighResOptions,
+                en ? "High-Res Expression & CrispColorBoundary (SuperRes / MicroNormal / ProcDetail / Crisp v2)"
+                   : "高解像度表現 ＆ 輪郭クッキリ設定（SuperRes / MicroNormal / 微細質感 / Crisp v2）",
+                true);
+            if (_showHighResOptions)
+            {
+                EditorGUI.indentLevel++;
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.GpuPerfTier)),
+                    new GUIContent(en ? "GPU Perf Tier" : "GPU 高速化ティア"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.EnableCrispColorBoundary)),
+                    new GUIContent(en ? "CrispColorBoundary (Sharp Color Edges)" : "色境界クッキリ化（CrispColorBoundary）"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispBoundaryVersion)),
+                    new GUIContent(en ? "Crisp Algorithm (v1 / v2)" : "輪郭アルゴリズム（v1 / v2）"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeStrength)),
+                    new GUIContent(en ? "Crisp Edge Strength" : "輪郭クッキリ強度"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.CrispEdgeThreshold)),
+                    new GUIContent(en ? "Crisp Color-Diff Threshold (Skin Protection)" : "肌保護しきい値（色差）"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.SuperResMode)),
+                    new GUIContent(en ? "Super-Res Mode" : "超解像モード"));
+                if (optimizer.SuperResMode != TexZeroSuperResMode.Off)
+                {
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.SuperResStrength)),
+                        new GUIContent(en ? "Super-Res Strength" : "超解像強度"));
+                }
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.MicroNormalStrength)),
+                    new GUIContent(en ? "Micro-Normal Strength" : "マイクロ法線強度"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailMode)),
+                    new GUIContent(en ? "Procedural Micro-Detail" : "プロシージャル微細質感"));
+                if (optimizer.ProceduralDetailMode != TexZeroProceduralDetailMode.Off)
+                {
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailStrength)),
+                        new GUIContent(en ? "Procedural Detail Strength" : "微細質感強度"));
+                }
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProceduralDetailFastApprox)),
+                    new GUIContent(en ? "Parabolic Fast Wave Approx" : "高速放物線近似（sin/cos ゼロ）"));
+                EditorGUI.indentLevel--;
+            }
+
+            EditorGUILayout.Space(2);
+            _showSecondaryPolicies = EditorGUILayout.Foldout(
+                _showSecondaryPolicies,
+                en ? "Protection Guards & Secondary Texture Policies"
+                   : "自動保護ガード ＆ セカンダリテクスチャ方針",
+                true);
+            if (_showSecondaryPolicies)
+            {
+                EditorGUI.indentLevel++;
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.RespectAnimatorGuards)),
+                    new GUIContent(en ? "Respect Animator Guards (FX / Gesture / MA)" : "Animator ガード有効（FX / Gesture / MA 自動保護）"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectUnsupportedLilToonFeatures)),
+                    new GUIContent(en ? "Auto-Protect Unsupported Special lilToon Features" : "未対応の特殊 lilToon 機能を自動保護"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.ProtectDelicatePartsInAuto)),
+                    new GUIContent(en ? "Protect Delicate Parts in Auto Mode" : "Auto モード時に顔・瞳を保護"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.FoldConstantSecondarySlots)),
+                    new GUIContent(en ? "Fold Constant Secondary Slots" : "単色セカンダリを定数へ畳み込み"));
+
+                if (optimizer.OptimizationProfile != TexZeroOptimizationProfile.Custom)
+                {
+                    ResolvedProfilePolicies active = optimizer.ResolveProfilePolicies();
+                    EditorGUILayout.HelpBox(
+                        en ? $"Active Profile '{optimizer.OptimizationProfile}': Masks={active.SecondaryMaskPolicy}, Emission={active.EmissionPolicy}, Normals={active.NormalPolicy}. Switch Profile to 'Custom' to edit."
+                           : $"現在のプロファイル「{optimizer.OptimizationProfile}」の既定方針が適用中です（Masks={active.SecondaryMaskPolicy} / Emission={active.EmissionPolicy} / Normals={active.NormalPolicy}）。個別変更する場合はプロファイルを Custom にしてください。",
+                        MessageType.None);
+                }
+                else
+                {
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultSecondaryMaskPolicy)));
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultEmissionPolicy)));
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.DefaultNormalPolicy)));
+                }
+                EditorGUI.indentLevel--;
+            }
+
+            EditorGUILayout.Space(2);
+            _showPreBakeCache = EditorGUILayout.Foldout(
+                _showPreBakeCache,
+                en ? "Pre-Bake Cache & Auto Thresholds (0 MB Baked Modes)"
+                   : "事前ベイクキャッシュ ＆ Auto しきい値（極限 0MB モード用）",
+                true);
+            if (_showPreBakeCache)
+            {
+                EditorGUI.indentLevel++;
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AllowBlockShadersInAuto)));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AllowPackedPaletteInAuto)));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.AllowVertexColorInAuto)));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.PackedPaletteMissingFallback)));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.BakedShaderCache)));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(TexZeroAvatarOptimizer.PreBakeOutputFolder)));
+                if (GUILayout.Button(en ? "Run Pre-Bake for All Eligible Materials" : "事前ベイク一括実行（0MB Baked モード）", GUILayout.Height(24)))
+                {
+                    int count = TexZeroPackedShaderBaker.PreBakeAllEligibleMaterials(optimizer);
+                    Debug.Log($"[TexZero] Pre-baked {count} SM 5.0 shader asset(s).");
+                    ScanAvatar(optimizer);
+                    SceneView.RepaintAll();
+                }
+                EditorGUI.indentLevel--;
+            }
+
+            EditorGUILayout.EndVertical();
+        }
+
+        private void DrawPerMaterialFoldout(TexZeroAvatarOptimizer optimizer, bool en)
+        {
+            _showPerMaterial = EditorGUILayout.Foldout(
+                _showPerMaterial,
+                en ? $"Per-Material Overrides & 2D Preview ({_rows.Count} materials)"
+                   : $"マテリアル個別上書き ＆ 2D プレビュー（{_rows.Count} 件）",
+                true,
+                EditorStyles.foldoutHeader);
+
+            if (!_showPerMaterial) return;
+
             if (_rows.Count == 0)
             {
-                EditorGUILayout.HelpBox("No lilToon-compatible materials found under this avatar.", MessageType.Info);
+                EditorGUILayout.HelpBox(
+                    en ? "No convertible lilToon materials found under this avatar."
+                       : "このアバター配下に変換対象の lilToon マテリアルが見つかりませんでした。",
+                    MessageType.Info);
                 return;
             }
+
+            string[] modeLabels = en ? AllModeLabelsEn : AllModeLabelsJa;
 
             for (int i = 0; i < _rows.Count; i++)
             {
@@ -734,13 +673,13 @@ namespace KitWorks.TexZero.Editor
                 EditorGUILayout.BeginHorizontal();
                 using (new EditorGUI.DisabledScope(true))
                 {
-                    EditorGUILayout.ObjectField(row.Material, typeof(Material), false, GUILayout.MinWidth(110));
+                    EditorGUILayout.ObjectField(row.Material, typeof(Material), false, GUILayout.MinWidth(100));
                 }
 
                 int curIdx = Array.IndexOf(AllModeValues, currentMode);
                 if (curIdx < 0) curIdx = 0;
                 EditorGUI.BeginChangeCheck();
-                int nextIdx = EditorGUILayout.Popup(curIdx, AllModeLabels, GUILayout.Width(220));
+                int nextIdx = EditorGUILayout.Popup(curIdx, modeLabels, GUILayout.Width(210));
                 if (EditorGUI.EndChangeCheck())
                 {
                     Undo.RecordObject(optimizer, "Change TexZero Material Mode");
@@ -754,20 +693,14 @@ namespace KitWorks.TexZero.Editor
                     return;
                 }
 
-                if (GUILayout.Button("2D Preview", GUILayout.Width(76)))
+                if (GUILayout.Button(en ? "2D Preview" : "2D 確認", GUILayout.Width(70)))
                 {
                     GeneratePreview(optimizer, row, plan);
                 }
                 EditorGUILayout.EndHorizontal();
 
                 double origMb = VramEstimator.BytesToMegabytes(row.OriginalBytes);
-                double mainMb = row.MainTex != null
-                    ? VramEstimator.BytesToMegabytes(TexZeroTextureReader.EstimateTextureMemoryBytes(row.MainTex))
-                    : 0.0;
-                double estSavedMb = effectiveMode == TexZeroMode.KeepTexture ? 0.0 : mainMb;
                 double estBlobKb = plan != null ? EstimatePlanBlobKb(plan, optimizer.QualityPreset) : 0.0;
-                string tag = GetModeCharacteristicTag(effectiveMode, plan);
-
                 TexZeroBakedShaderEntry cacheEntry = (plan != null && optimizer.BakedShaderCache != null)
                     ? optimizer.BakedShaderCache.FindEntry(plan.CompositeBakeHash, plan.RenderVariant)
                     : null;
@@ -776,47 +709,24 @@ namespace KitWorks.TexZero.Editor
 
                 string texDesc = row.MainTex != null
                     ? $"{row.MainTex.width}x{row.MainTex.height} ({origMb:F2} MB)"
-                    : "No _MainTex";
+                    : (en ? "No _MainTex" : "_MainTex なし");
                 EditorGUILayout.LabelField(
-                    $"  {texDesc}  |  削減目安: -{estSavedMb:F2} MB  |  Blob: ~{estBlobKb:F1} KB  |  {tag}",
+                    $"  {texDesc}  |  {GetModeCharacteristicTag(effectiveMode, plan, en)}  |  ~{estBlobKb:F0} KB",
                     EditorStyles.miniLabel);
 
-                // Display Phase 12 Hybrid auto-classification stats & focal face badge right in the material row!
-                if (plan != null && plan.HybridClassification != null)
-                {
-                    string focalBadge = plan.IsHybridFocalFace
-                        ? $"[Focal Face -> Tex2D CrispEdge {plan.Tex2DTargetResolution}] "
-                        : (currentMode == TexZeroMode.AutoHybridZeroTex || currentMode == TexZeroMode.HybridFaceTex2D_ZeroRest
-                            ? $"[Auto -> {effectiveMode}] "
-                            : string.Empty);
-                    EditorGUILayout.LabelField(
-                        $"  Hybrid Stats: {focalBadge}{plan.HybridClassification.BuildSummary()}",
-                        EditorStyles.miniBoldLabel);
-                }
-
-                // Display Adaptive 1024px tile distribution and UV Repack density multiplier right in the material row!
-                if (cacheEntry != null && !string.IsNullOrEmpty(cacheEntry.TileStatsSummary))
-                {
-                    EditorGUILayout.LabelField($"  1024px Tiles: {cacheEntry.TileStatsSummary}", EditorStyles.miniBoldLabel);
-                }
-                if (plan != null && plan.UseRepackedUv && plan.RepackLayout != null && !plan.RepackLayout.WasSkipped)
-                {
-                    EditorGUILayout.LabelField(
-                        $"  UV Repack ({(plan.UseUv0Overwrite ? "UV0 +0B" : "UV3")}): avg {plan.RepackLayout.AverageDensityMultiplier:F2}x / max {plan.RepackLayout.MaxImportantIslandDensityMultiplier:F2}x ({plan.RepackLayout.IslandCount} islands, fill {plan.RepackLayout.ActiveAtlasFillFraction * 100f:F0}%)",
-                        EditorStyles.miniBoldLabel);
-                }
-
-                DrawInlineModeOptions(optimizer, row, rule, effectiveMode);
+                DrawInlineModeOptions(optimizer, row, rule, effectiveMode, en);
 
                 if (plan != null && plan.FeatureCompatibility != null && !plan.FeatureCompatibility.IsFullySupported)
                 {
                     EditorGUILayout.BeginHorizontal();
                     MessageType msgType = plan.UnsupportedFeatureBlocked ? MessageType.Warning : MessageType.Info;
-                    string prefix = plan.UnsupportedFeatureBlocked ? "[AUTO-PROTECTED] " : "[OVERRIDE ACTIVE] ";
-                    EditorGUILayout.HelpBox($"{prefix}{plan.FeatureCompatibility.SkipCode}: {plan.FeatureCompatibility.Reason}", msgType);
+                    string prefix = plan.UnsupportedFeatureBlocked
+                        ? (en ? "[AUTO-PROTECTED] " : "[自動保護] ")
+                        : (en ? "[OVERRIDE ACTIVE] " : "[強制変換中] ");
+                    EditorGUILayout.HelpBox($"{prefix}{plan.FeatureCompatibility.SkipCode}", msgType);
                     bool curIgnoreFeat = rule != null && rule.IgnoreUnsupportedFeatureGuard;
                     EditorGUI.BeginChangeCheck();
-                    bool nextIgnoreFeat = GUILayout.Toggle(curIgnoreFeat, "Force Convert", GUILayout.Width(104));
+                    bool nextIgnoreFeat = GUILayout.Toggle(curIgnoreFeat, en ? "Force" : "強制変換", GUILayout.Width(76));
                     if (EditorGUI.EndChangeCheck())
                     {
                         Undo.RecordObject(optimizer, "Toggle Ignore Unsupported Feature Guard");
@@ -832,10 +742,10 @@ namespace KitWorks.TexZero.Editor
                 if (row.Guard != null && row.Guard.HasAnyGuard)
                 {
                     EditorGUILayout.BeginHorizontal();
-                    EditorGUILayout.HelpBox("[LOCK] " + row.Guard.BuildSummaryLabel(), MessageType.Info);
+                    EditorGUILayout.HelpBox("[GUARD] " + row.Guard.BuildSummaryLabel(), MessageType.Info);
                     bool curIgnore = rule != null && rule.IgnoreAnimatorGuard;
                     EditorGUI.BeginChangeCheck();
-                    bool nextIgnore = GUILayout.Toggle(curIgnore, "Ignore Guard", GUILayout.Width(96));
+                    bool nextIgnore = GUILayout.Toggle(curIgnore, en ? "Ignore" : "保護解除", GUILayout.Width(76));
                     if (EditorGUI.EndChangeCheck())
                     {
                         Undo.RecordObject(optimizer, "Toggle Ignore Animator Guard");
@@ -848,27 +758,16 @@ namespace KitWorks.TexZero.Editor
                     EditorGUILayout.EndHorizontal();
                 }
 
-                if (plan != null && plan.NeedsBakedBlobShader)
-                {
-                    string status = (cacheEntry != null && cacheEntry.BakedShader != null) ? "Pre-Baked: READY (Live Preview OK)" : "Pre-Baked: MISSING";
-                    string uvTag = plan.UseRepackedUv ? (plan.UseUv0Overwrite ? " | UV0 Repack (+0B)" : " | UV3 Repack") : (plan.MainUvCrop.IsCropped ? $" | ActiveUV {plan.MainUvCrop.AreaFraction * 100f:F0}%" : "");
-                    string p9Tag = (plan.SuperResMode != TexZeroSuperResMode.Off || plan.MicroNormalStrength > 0.001f || plan.ProceduralDetailMode != TexZeroProceduralDetailMode.Off || plan.GpuPerfTier != TexZeroGpuPerfTier.QualityFull || plan.EnableCrispColorBoundary)
-                        ? $" | P9/10: Tier={plan.GpuPerfTier} SR={plan.SuperResMode} MN={plan.MicroNormalStrength:F2} PD={plan.ProceduralDetailMode}({(plan.ProceduralDetailFastApprox ? "FastWave" : "Trig")}) Crisp={(plan.EnableCrispColorBoundary ? $"ON({plan.CrispEdgeStrength:F2}/{plan.CrispEdgeThreshold:F2})" : "OFF")}"
-                        : "";
-                    if (cacheEntry != null && cacheEntry.SrCnnValPsnrGainDb > 0.0)
-                        p9Tag += $" [SR-CNN +{cacheEntry.SrCnnValPsnrGainDb:F2}dB]";
-                    EditorGUILayout.LabelField(
-                        $"  SM5.0 Cache ({plan.CompositeBakeHash}): {status} | {plan.BlockFilter}{uvTag} | BakedSec: {plan.BakedSecondarySlots.Count}{p9Tag}",
-                        EditorStyles.miniLabel);
-                }
-
-                // Phase 9/10 per-material override foldout
+                // Per-material High-Res / Crisp override
                 bool curP9Override = rule != null && (rule.OverrideSuperRes || rule.OverrideMicroNormal || rule.OverrideProceduralDetail || rule.OverrideGpuPerfTier || rule.OverrideCrispColorBoundary);
                 EditorGUI.BeginChangeCheck();
-                bool nextP9Override = EditorGUILayout.ToggleLeft("  Override Phase 9/10 High-Res & GPU Speedup (Tier / SuperRes / CrispBoundary)", curP9Override, EditorStyles.miniLabel);
+                bool nextP9Override = EditorGUILayout.ToggleLeft(
+                    en ? "  Override High-Res / Crisp / GPU Tier" : "  高画質・輪郭・GPU ティアを個別上書き",
+                    curP9Override,
+                    EditorStyles.miniLabel);
                 if (EditorGUI.EndChangeCheck())
                 {
-                    Undo.RecordObject(optimizer, "Toggle Phase 9/10 Per-Material Override");
+                    Undo.RecordObject(optimizer, "Toggle High-Res Per-Material Override");
                     TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
                     mutable.OverrideSuperRes = nextP9Override;
                     mutable.OverrideMicroNormal = nextP9Override;
@@ -897,13 +796,13 @@ namespace KitWorks.TexZero.Editor
                 if (nextP9Override && rule != null)
                 {
                     EditorGUI.BeginChangeCheck();
-                    var gTier = (TexZeroGpuPerfTier)EditorGUILayout.EnumPopup("    GPU Perf Tier", rule.GpuPerfTier);
-                    var srM = (TexZeroSuperResMode)EditorGUILayout.EnumPopup("    Super-Res Mode", rule.SuperResMode);
-                    float srS = EditorGUILayout.Slider("    Super-Res Strength", rule.SuperResStrength, 0f, 1f);
-                    float mnS = EditorGUILayout.Slider("    Micro-Normal Strength", rule.MicroNormalStrength, 0f, 1f);
-                    var pdM = (TexZeroProceduralDetailMode)EditorGUILayout.EnumPopup("    Procedural Detail", rule.ProceduralDetailMode);
-                    float pdS = EditorGUILayout.Slider("    Procedural Strength", rule.ProceduralDetailStrength, 0f, 1f);
-                    bool pdFast = EditorGUILayout.Toggle("    Parabolic Fast Wave", rule.ProceduralDetailFastApprox);
+                    var gTier = (TexZeroGpuPerfTier)EditorGUILayout.EnumPopup("    GPU Tier", rule.GpuPerfTier);
+                    var srM = (TexZeroSuperResMode)EditorGUILayout.EnumPopup("    SuperRes", rule.SuperResMode);
+                    float srS = EditorGUILayout.Slider("    SuperRes Strength", rule.SuperResStrength, 0f, 1f);
+                    float mnS = EditorGUILayout.Slider("    MicroNormal", rule.MicroNormalStrength, 0f, 1f);
+                    var pdM = (TexZeroProceduralDetailMode)EditorGUILayout.EnumPopup("    ProcDetail", rule.ProceduralDetailMode);
+                    float pdS = EditorGUILayout.Slider("    ProcDetail Strength", rule.ProceduralDetailStrength, 0f, 1f);
+                    bool pdFast = EditorGUILayout.Toggle("    Fast Wave Approx", rule.ProceduralDetailFastApprox);
                     bool cbOn = EditorGUILayout.Toggle("    CrispColorBoundary", rule.EnableCrispColorBoundary);
                     var cbVer = rule.CrispBoundaryVersion;
                     float cbStr = rule.CrispEdgeStrength;
@@ -916,7 +815,7 @@ namespace KitWorks.TexZero.Editor
                     }
                     if (EditorGUI.EndChangeCheck())
                     {
-                        Undo.RecordObject(optimizer, "Change Per-Material Phase 9/10/11 Options");
+                        Undo.RecordObject(optimizer, "Change Per-Material High-Res Options");
                         rule.GpuPerfTier = gTier;
                         rule.SuperResMode = srM;
                         rule.SuperResStrength = srS;
@@ -934,19 +833,23 @@ namespace KitWorks.TexZero.Editor
                     }
                 }
 
-                bool curOverride = rule != null && rule.OverrideSecondaryPolicies;
+                // Per-material Secondary policy override
+                bool curSecOverride = rule != null && rule.OverrideSecondaryPolicies;
                 EditorGUI.BeginChangeCheck();
-                bool nextOverride = EditorGUILayout.ToggleLeft("  Override Secondary Policies for this Material", curOverride, EditorStyles.miniLabel);
+                bool nextSecOverride = EditorGUILayout.ToggleLeft(
+                    en ? "  Override Secondary Texture Policies" : "  セカンダリテクスチャ方針を個別上書き",
+                    curSecOverride,
+                    EditorStyles.miniLabel);
                 if (EditorGUI.EndChangeCheck())
                 {
                     Undo.RecordObject(optimizer, "Toggle Secondary Policy Override");
                     TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
-                    mutable.OverrideSecondaryPolicies = nextOverride;
+                    mutable.OverrideSecondaryPolicies = nextSecOverride;
                     EditorUtility.SetDirty(optimizer);
                     ScanAvatar(optimizer);
                     SceneView.RepaintAll();
                 }
-                if (nextOverride && rule != null)
+                if (nextSecOverride && rule != null)
                 {
                     EditorGUI.BeginChangeCheck();
                     var mPol = (TexZeroSecondaryMaskPolicy)EditorGUILayout.EnumPopup("    Masks", rule.SecondaryMaskPolicy);
@@ -963,6 +866,7 @@ namespace KitWorks.TexZero.Editor
                         SceneView.RepaintAll();
                     }
                 }
+
                 EditorGUILayout.EndVertical();
             }
         }
@@ -971,23 +875,27 @@ namespace KitWorks.TexZero.Editor
             TexZeroAvatarOptimizer optimizer,
             MaterialScanRow row,
             TexZeroMaterialRule rule,
-            TexZeroMode effectiveMode)
+            TexZeroMode effectiveMode,
+            bool en)
         {
             if (effectiveMode == TexZeroMode.Tex2DCrispEdge)
             {
                 TexZeroTex2DTargetResolution curRes = optimizer.ResolveTex2DTargetResolution(rule);
                 TexZeroCrispBoundaryVersion curVer = optimizer.ResolveCrispBoundaryVersion(rule);
+                bool curDownSec = optimizer.ResolveTex2DCrispDownscaleSecondaries(rule);
                 EditorGUILayout.BeginHorizontal();
-                GUILayout.Space(14);
+                GUILayout.Space(12);
                 EditorGUI.BeginChangeCheck();
-                var nextRes = (TexZeroTex2DTargetResolution)EditorGUILayout.EnumPopup("Target Res", curRes, GUILayout.MinWidth(180));
-                var nextVer = (TexZeroCrispBoundaryVersion)EditorGUILayout.EnumPopup("Crisp", curVer, GUILayout.MinWidth(170));
+                var nextRes = (TexZeroTex2DTargetResolution)EditorGUILayout.EnumPopup(en ? "Res" : "解像度", curRes, GUILayout.MinWidth(130));
+                var nextVer = (TexZeroCrispBoundaryVersion)EditorGUILayout.EnumPopup("Crisp", curVer, GUILayout.MinWidth(120));
+                bool nextDownSec = EditorGUILayout.ToggleLeft(en ? "Downscale Sec" : "セカンダリ縮小", curDownSec, GUILayout.Width(104));
                 if (EditorGUI.EndChangeCheck())
                 {
                     Undo.RecordObject(optimizer, "Change Per-Material Tex2DCrispEdge Options");
                     TexZeroMaterialRule mutable = optimizer.GetOrCreateRule(row.Material);
                     if (nextRes != curRes) { mutable.OverrideTex2DTargetResolution = true; mutable.Tex2DTargetResolution = nextRes; }
                     if (nextVer != curVer) { mutable.OverrideCrispColorBoundary = true; mutable.EnableCrispColorBoundary = true; mutable.CrispBoundaryVersion = nextVer; }
+                    if (nextDownSec != curDownSec) { mutable.OverrideTex2DDownscaleSecondaries = true; mutable.DownscaleSecondarySlotsInTex2DCrispEdge = nextDownSec; }
                     EditorUtility.SetDirty(optimizer);
                     ScanAvatar(optimizer);
                     SceneView.RepaintAll();
@@ -1020,22 +928,22 @@ namespace KitWorks.TexZero.Editor
                 TexZeroMaxSourceResolution curDtMaxRes = optimizer.ResolveDataTexMaxSourceResolution(rule);
 
                 EditorGUILayout.BeginHorizontal();
-                GUILayout.Space(14);
+                GUILayout.Space(12);
                 EditorGUI.BeginChangeCheck();
-                var nextFilter = (TexZeroBlockFilter)EditorGUILayout.EnumPopup("AA Filter", curFilter, GUILayout.MinWidth(150));
-                bool nextRepack = EditorGUILayout.ToggleLeft("UV Repack", curRepack, GUILayout.Width(82));
+                var nextFilter = (TexZeroBlockFilter)EditorGUILayout.EnumPopup("AA", curFilter, GUILayout.MinWidth(120));
+                bool nextRepack = EditorGUILayout.ToggleLeft("UV Repack", curRepack, GUILayout.Width(80));
                 TexZeroDataTexBudget nextDtBudget = curDtBudget;
                 TexZeroMaxSourceResolution nextDtMaxRes = curDtMaxRes;
                 if (isDataTex)
                 {
-                    nextDtBudget = (TexZeroDataTexBudget)EditorGUILayout.EnumPopup(curDtBudget, GUILayout.Width(100));
-                    nextDtMaxRes = (TexZeroMaxSourceResolution)EditorGUILayout.EnumPopup(curDtMaxRes, GUILayout.Width(76));
+                    nextDtBudget = (TexZeroDataTexBudget)EditorGUILayout.EnumPopup(curDtBudget, GUILayout.Width(96));
+                    nextDtMaxRes = (TexZeroMaxSourceResolution)EditorGUILayout.EnumPopup(curDtMaxRes, GUILayout.Width(72));
                 }
                 TexZeroDctPreset curDct = rule != null ? rule.DctPreset : optimizer.DefaultDctPreset;
                 TexZeroDctPreset nextDct = curDct;
                 if (effectiveMode == TexZeroMode.BlockDctShader)
                 {
-                    nextDct = (TexZeroDctPreset)EditorGUILayout.EnumPopup(curDct, GUILayout.Width(118));
+                    nextDct = (TexZeroDctPreset)EditorGUILayout.EnumPopup(curDct, GUILayout.Width(110));
                 }
                 if (EditorGUI.EndChangeCheck())
                 {
@@ -1056,9 +964,9 @@ namespace KitWorks.TexZero.Editor
             {
                 TexZeroPaletteFilterMode curFilter = rule != null ? rule.PaletteFilter : optimizer.DefaultPaletteFilter;
                 EditorGUILayout.BeginHorizontal();
-                GUILayout.Space(14);
+                GUILayout.Space(12);
                 EditorGUI.BeginChangeCheck();
-                var nextFilter = (TexZeroPaletteFilterMode)EditorGUILayout.EnumPopup("Filter", curFilter, GUILayout.MinWidth(220));
+                var nextFilter = (TexZeroPaletteFilterMode)EditorGUILayout.EnumPopup("Filter", curFilter, GUILayout.MinWidth(200));
                 if (EditorGUI.EndChangeCheck())
                 {
                     Undo.RecordObject(optimizer, "Change Palette Filter Mode");
@@ -1070,6 +978,164 @@ namespace KitWorks.TexZero.Editor
                 }
                 EditorGUILayout.EndHorizontal();
             }
+        }
+
+        private static string GetPresetDescription(TexZeroQuickPreset preset, bool en)
+        {
+            switch (preset)
+            {
+                case TexZeroQuickPreset.RecommendedHighQuality:
+                    return en
+                        ? "Zero pre-bake. Attach and upload as-is: cuts VRAM ~95% with native 2048px close-up fidelity and faster GPU frame time than original."
+                        : "事前ベイク不要。アタッチしてそのままアップロードするだけで、近景高画質と描画高速化を両立しつつ VRAM を約 95% 削減します。";
+                case TexZeroQuickPreset.BalancedUltraLight:
+                    return en
+                        ? "Zero pre-bake. Ultra-compact 128KB DataTex (~98.5% VRAM reduction) ideal for heavy avatars or crowded worlds."
+                        : "事前ベイク不要。VRAM を約 98.5% 削減する超軽量構成。衣装が多いアバターや大人数ワールドに最適です。";
+                case TexZeroQuickPreset.ExtremeZeroTexBaked:
+                    return en
+                        ? "Targets 0.00 MB texture memory by baking into SM 5.0 shaders. Click 'Pre-Bake Shaders' before upload."
+                        : "テクスチャ容量 0.00 MB を目指す極限構成です。アップロード前に「事前ベイク一括実行」を 1 回押してください。";
+                case TexZeroQuickPreset.Tex2DCrispEdge512:
+                    return en
+                        ? "Zero pre-bake. Safely downscales main & secondary textures to <= 512px (~90% VRAM reduction) with CrispEdge v2 edge sharpening."
+                        : "事前ベイク不要。メイン＋法線・発光・マスクを 512px 以下へ一括縮小（約 90% 削減）しつつ、CrispEdge v2 で輪郭をクッキリ保ちます。";
+                default:
+                    return en
+                        ? "Custom configuration active. Fine-tune any parameter inside Advanced Settings or Per-Material Overrides."
+                        : "詳細設定またはマテリアル個別設定でカスタマイズ中です。いつでも上のプルダウンからプリセットへ戻せます。";
+            }
+        }
+
+        private static string FormatFriendlyBackendName(TexZeroEncodingBackend requested, TexZeroResolvedBackend active, bool en)
+        {
+            if (active.UseGpu)
+            {
+                return en
+                    ? $"GPU Compute ({(requested == TexZeroEncodingBackend.Auto ? "Auto" : "Forced")}: {SystemInfo.graphicsDeviceName})"
+                    : $"GPU 高速処理（{(requested == TexZeroEncodingBackend.Auto ? "自動" : "強制")}・{SystemInfo.graphicsDeviceName}）";
+            }
+            return en
+                ? $"CPU Deterministic ({(requested == TexZeroEncodingBackend.CpuDeterministic ? "Selected" : "Auto Fallback")})"
+                : $"CPU 処理（{(requested == TexZeroEncodingBackend.CpuDeterministic ? "指定" : "自動フォールバック")}）";
+        }
+
+        private static string BuildFriendlySkipExplanation(TexZeroSkippedMaterialEntry s, bool en)
+        {
+            if (s == null) return string.Empty;
+            switch (s.Category)
+            {
+                case TexZeroSkipCategory.EffectRenderer:
+                    return en
+                        ? $"{s.MaterialName}: Auto-protected (Particle/Trail/Effect renderer)"
+                        : $"{s.MaterialName}：パーティクル・エフェクト用レンダラーのため自動保護";
+                case TexZeroSkipCategory.SpecialLilToonVariant:
+                {
+                    string variant = ExtractParenthesized(s.SkipCode);
+                    return en
+                        ? $"{s.MaterialName}: Auto-protected (special lilToon shader: {variant})"
+                        : $"{s.MaterialName}：特殊シェーダー（{variant}）のため自動保護";
+                }
+                case TexZeroSkipCategory.UnsupportedLilToonFeature:
+                {
+                    string feat = ExtractParenthesized(s.SkipCode);
+                    return en
+                        ? $"{s.MaterialName}: Auto-protected (special feature: {feat})"
+                        : $"{s.MaterialName}：特殊機能（{feat}）のため自動保護";
+                }
+                case TexZeroSkipCategory.NonLilToonShader:
+                default:
+                    return en
+                        ? $"{s.MaterialName}: Kept untouched (non-lilToon shader: {s.ShaderName})"
+                        : $"{s.MaterialName}：lilToon 以外のシェーダー（{s.ShaderName}）のためそのまま維持";
+            }
+        }
+
+        private static string BuildFullTierFeatureList(TexZeroLilToonFeatureSnapshot snap)
+        {
+            if (snap == null) return string.Empty;
+            var list = new List<string>(6);
+            if (snap.UseGlitter || snap.GlitterAnimated) list.Add("Glitter");
+            if (snap.UseDissolve || snap.UseMain2ndDissolve || snap.UseMain3rdDissolve || snap.DissolveAnimated) list.Add("Dissolve");
+            if (snap.UseAudioLink || snap.AudioLinkAnimated) list.Add("AudioLink");
+            if (snap.UseBump2ndMap || snap.Bump2ndAnimated) list.Add("Normal2nd");
+            if (snap.UseMatCap2nd || snap.MatCap2ndAnimated) list.Add("MatCap2nd");
+            if (snap.UseEmission2nd || snap.Emission2ndAnimated) list.Add("Emission2nd");
+            return list.Count > 0 ? string.Join(" / ", list) : "Full";
+        }
+
+        private static string ExtractParenthesized(string code)
+        {
+            if (string.IsNullOrEmpty(code)) return string.Empty;
+            int lp = code.IndexOf('(');
+            int rp = code.LastIndexOf(')');
+            if (lp >= 0 && rp > lp + 1)
+                return code.Substring(lp + 1, rp - lp - 1);
+            return code;
+        }
+
+        private int CountMissingPreBakes(TexZeroAvatarOptimizer optimizer, out int totalPreBakeNeeded)
+        {
+            int missing = 0;
+            totalPreBakeNeeded = 0;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                TexZeroMaterialBakePlan plan = _rows[i].Plan;
+                if (plan == null || !plan.NeedsBakedBlobShader) continue;
+                totalPreBakeNeeded++;
+                Shader cached = optimizer.BakedShaderCache != null
+                    ? optimizer.BakedShaderCache.FindBakedShader(plan.CompositeBakeHash, plan.RenderVariant)
+                    : null;
+                if (cached == null) missing++;
+            }
+            return missing;
+        }
+
+        private double EstimateFinalAvatarVramMb(TexZeroAvatarOptimizer optimizer, long totalOrigBytes)
+        {
+            if (_rows.Count == 0)
+                return VramEstimator.BytesToMegabytes(totalOrigBytes);
+
+            double eligibleOrigMb = 0.0;
+            double eligibleFinalMb = 0.0;
+
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                MaterialScanRow row = _rows[i];
+                double rowOrigMb = VramEstimator.BytesToMegabytes(row.OriginalBytes);
+                eligibleOrigMb += rowOrigMb;
+                TexZeroMaterialBakePlan plan = row.Plan;
+                if (plan == null || plan.EffectiveMainMode == TexZeroMode.KeepTexture)
+                {
+                    eligibleFinalMb += rowOrigMb;
+                }
+                else if (plan.UsesDataTexture)
+                {
+                    eligibleFinalMb += EstimatePlanBlobKb(plan, optimizer.QualityPreset) / 1024.0;
+                }
+                else if (plan.EffectiveMainMode == TexZeroMode.Tex2DCrispEdge)
+                {
+                    int targetDim = plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max256 ? 256
+                                  : (plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max512 ? 512
+                                  : (plan.Tex2DTargetResolution == TexZeroTex2DTargetResolution.Max1024 ? 1024 : 0));
+                    if (targetDim > 0 && row.MainTex != null && row.MainTex.width > targetDim)
+                    {
+                        double ratio = (double)targetDim / Math.Max(row.MainTex.width, row.MainTex.height);
+                        double areaScale = ratio * ratio;
+                        eligibleFinalMb += plan.DownscaleSecondarySlotsInTex2DCrispEdge
+                            ? rowOrigMb * areaScale
+                            : rowOrigMb * 0.55;
+                    }
+                    else
+                    {
+                        eligibleFinalMb += rowOrigMb;
+                    }
+                }
+                // Baked 0MB / SolidColor / 2DGS / MLP / VCol -> 0.00 MB texture VRAM
+            }
+
+            double untouchedMb = Math.Max(0.0, VramEstimator.BytesToMegabytes(totalOrigBytes) - eligibleOrigMb);
+            return untouchedMb + eligibleFinalMb;
         }
 
         private static double EstimatePlanBlobKb(TexZeroMaterialBakePlan plan, TexZeroQualityPreset quality)
@@ -1111,78 +1177,41 @@ namespace KitWorks.TexZero.Editor
             for (int i = 0; i < plan.BakedSecondarySlots.Count; i++)
             {
                 TexZeroSecondarySlotPlan sp = plan.BakedSecondarySlots[i];
-                if (sp.IsNormalMap) kb += 8.0;
-                else if (sp.IsColorBc1) kb += 8.0;
+                if (sp.IsNormalMap || sp.IsColorBc1) kb += 8.0;
                 else kb += 4.5;
             }
             return Math.Min(60.0, kb);
         }
 
-        private static string GetModeCharacteristicTag(TexZeroMode mode, TexZeroMaterialBakePlan plan)
+        private static string GetModeCharacteristicTag(TexZeroMode mode, TexZeroMaterialBakePlan plan, bool en)
         {
             switch (mode)
             {
-                case TexZeroMode.KeepTexture: return "[元テクスチャ保持]";
+                case TexZeroMode.KeepTexture: return en ? "Keep Original" : "元テクスチャ保持";
                 case TexZeroMode.Tex2DCrispEdge:
                     return plan != null
-                        ? $"[事前ベイクなし・通常Tex2D({plan.Tex2DTargetResolution}) + CrispEdge({(plan.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V2_DualDiagLineart ? "v2" : "v1")})]"
-                        : "[事前ベイクなし・通常Tex2D + CrispEdge]";
-                case TexZeroMode.SolidColor: return "[単色・事前ベイクなし 0KB]";
-                case TexZeroMode.EdgeSplitSmoothFixed: return "[①-a 事前ベイクなし 1KB・4x4連続+鋭輪郭16本]";
-                case TexZeroMode.EdgeSplitSmoothBaked: return "[①-b 事前ベイクあり 60KB・80px連続+32x32鋭輪郭ベクター]";
-                case TexZeroMode.Parametric2DGS: return "[②-a 事前ベイクなし 1KB・2Dガウス最大32個]";
-                case TexZeroMode.TiledGaussian2DBaked: return "[②-b 事前ベイクあり 60KB・64px連続+24x24異方性2DGS]";
-                case TexZeroMode.DiffusionCurvesFixed: return "[③-a 事前ベイクなし 1KB・拡散曲線最大30本]";
-                case TexZeroMode.DiffusionCurvesBaked: return "[③-b 事前ベイクあり 60KB・48px調和ガイド+24x24拡散曲線]";
-                case TexZeroMode.TinyNeuralMLP: return "[事前ベイクなし 1KB・小型MLP]";
-                case TexZeroMode.VertexColorBake: return "[事前ベイクなし・頂点カラー]";
-                case TexZeroMode.PackedPaletteShader: return "[ドット/パレット]";
-                case TexZeroMode.BlockBC1Shader: return "[256px標準ブロック]";
-                case TexZeroMode.VqBc1Shader: return "[512px高精細・衣装/髪]";
-                case TexZeroMode.AdaptiveVqBc1_1024: return "[適応1024px D4 VQ-BC1・60KB高精細]";
-                case TexZeroMode.YCoCgResidual1024: return "[2階層RGB888+1024px残差・滑らか美肌+高精細]";
+                        ? $"Tex2D {plan.Tex2DTargetResolution} + Crisp {(plan.CrispBoundaryVersion == TexZeroCrispBoundaryVersion.V2_DualDiagLineart ? "v2" : "v1")}"
+                        : "Tex2D + CrispEdge";
+                case TexZeroMode.SolidColor: return en ? "SolidColor (0 KB)" : "単色 (0 KB)";
                 case TexZeroMode.YCoCgResidualDataTex:
-                    return plan != null ? $"[0-Bake DataTex({plan.DataTexBudget})・2階層RGB888+1024px残差]" : "[0-Bake DataTex・2階層残差]";
+                    return plan != null ? $"DataTex YCoCg ({plan.DataTexBudget}, {plan.DataTexMaxSourceResolution})" : "DataTex YCoCg";
                 case TexZeroMode.AdaptiveVqBc1DataTex:
-                    return plan != null ? $"[0-Bake DataTex({plan.DataTexBudget})・適応1024px D4 AVQ]" : "[0-Bake DataTex・D4 AVQ]";
+                    return plan != null ? $"DataTex AVQ ({plan.DataTexBudget}, {plan.DataTexMaxSourceResolution})" : "DataTex AVQ";
                 case TexZeroMode.AutoHybridDataTex:
-                    return plan != null ? $"[0-Bake DataTex({plan.DataTexBudget})・部位自動ハイブリッド]" : "[0-Bake DataTex・自動ハイブリッド]";
+                    return plan != null ? $"AutoHybrid DataTex ({plan.DataTexBudget})" : "AutoHybrid DataTex";
                 case TexZeroMode.HybridFaceTex2D_DataTexRest:
-                    return plan != null ? $"[0-Bake完結・顔Tex2D + 他DataTex({plan.DataTexBudget})]" : "[0-Bake完結・顔Tex2D + 他DataTex]";
-                case TexZeroMode.AdaptiveDct_1024: return "[適応1024px GPU-JPEG・美肌+細部]";
-                case TexZeroMode.BlockDctShader:
-                    return plan != null && plan.DctPreset == TexZeroDctPreset.Dct512_1bpp
-                        ? "[GPU-JPEG 512px 1bpp・滑らか高精細]"
-                        : "[GPU-JPEG 256px 2bpp・肌/グラデ最適]";
+                    return plan != null ? $"Face Tex2D + DataTex ({plan.DataTexBudget})" : "Face Tex2D + DataTex";
                 default:
-                    return "[Auto]";
+                    return mode.ToString();
             }
         }
 
-        private void DrawSkippedMaterialsSection()
-        {
-            if (_skippedRows.Count == 0) return;
-            EditorGUILayout.Space(6);
-            EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField($"Auto-Protected / Skipped Materials ({_skippedRows.Count})", EditorStyles.boldLabel);
-            for (int i = 0; i < _skippedRows.Count; i++)
-            {
-                TexZeroSkippedMaterialEntry s = _skippedRows[i];
-                EditorGUILayout.BeginHorizontal();
-                using (new EditorGUI.DisabledScope(true))
-                {
-                    EditorGUILayout.ObjectField(s.Material, typeof(Material), false, GUILayout.Width(160));
-                }
-                EditorGUILayout.LabelField($"[{s.SkipCode}] {s.Reason}", EditorStyles.miniLabel);
-                EditorGUILayout.EndHorizontal();
-            }
-            EditorGUILayout.EndVertical();
-        }
-
-        private void DrawPreviewPanel()
+        private void DrawPreviewPanel(bool en)
         {
             EditorGUILayout.BeginVertical("box");
-            EditorGUILayout.LabelField($"2D Texture Comparison: {(_previewMaterial != null ? _previewMaterial.name : "")}", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField(
+                (en ? "2D Texture Comparison: " : "2D テクスチャ比較：") + (_previewMaterial != null ? _previewMaterial.name : ""),
+                EditorStyles.boldLabel);
             EditorGUILayout.LabelField(_previewStats ?? string.Empty, EditorStyles.miniLabel);
             Rect r = GUILayoutUtility.GetRect(260, 148);
             float size = Mathf.Min(140f, (r.width - 16f) * 0.5f);
