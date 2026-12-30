@@ -3407,6 +3407,17 @@ namespace KitWorks.TexZero.Core.Tests
                 }
                 return true;
             }
+
+            public bool TryCreateUvRepackContext(
+                GpuUvRepackIsland[] islands,
+                GpuUvRepackTriangle[] triangles,
+                GpuUvRepackTriTile[] triTiles,
+                int targetResolution,
+                out ITexZeroGpuUvRepackContext context)
+            {
+                context = null;
+                return false;
+            }
         }
 
         [Fact]

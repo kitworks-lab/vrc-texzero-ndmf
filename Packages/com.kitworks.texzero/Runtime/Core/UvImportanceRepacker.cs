@@ -71,6 +71,80 @@ namespace KitWorks.TexZero.Core
     }
 
     /// <summary>
+    /// Phase 19: Reusable multi-slot UV repack session for a single material layout.
+    /// Holds an optional GPU-resident coverage context (built once, reused across MainTex + all secondary slots)
+    /// and transparently falls back to the deterministic CPU implementation when GPU is unavailable.
+    /// </summary>
+    public sealed class UvRepackGpuSession : IDisposable
+    {
+        private readonly UvRepackLayout _layout;
+        private readonly IReadOnlyList<UvSubmeshInput> _submeshes;
+        private ITexZeroGpuUvRepackContext _context;
+        private bool _disposed;
+
+        internal UvRepackGpuSession(
+            UvRepackLayout layout,
+            IReadOnlyList<UvSubmeshInput> submeshes,
+            ITexZeroGpuUvRepackContext context)
+        {
+            _layout = layout;
+            _submeshes = submeshes;
+            _context = context;
+        }
+
+        public bool UsesGpu => !_disposed && _context != null;
+        public int GpuResampleCalls => _context != null ? _context.ResampleCallCount : 0;
+
+        /// <summary>
+        /// Resamples a single texture slot (MainTex or secondary mask/normal/emission) using the cached
+        /// GPU coverage map when available, or deterministic CPU fallback otherwise.
+        /// When <paramref name="outputResolution"/> is in (0, TargetResolution), downsamples directly on GPU
+        /// before readback (cutting secondary PCIe transfer &amp; managed allocations up to 64x).
+        /// </summary>
+        public RgbaImage ResampleSlot(RgbaImage fullResSourceImage, int outputResolution = 0)
+        {
+            if (_layout == null || _layout.WasSkipped || fullResSourceImage == null)
+                return fullResSourceImage;
+
+            int res = _layout.TargetResolution;
+            int effOutRes = (outputResolution > 0 && outputResolution < res) ? outputResolution : res;
+
+            if (!_disposed && _context != null)
+            {
+                int dilatePasses = Math.Max(6, _layout.Padding + 2);
+                uint[] srcRgba8 = UvImportanceRepacker.PackRgba8(fullResSourceImage);
+                var outRgba8 = new uint[effOutRes * effOutRes];
+                if (_context.TryResampleAndDilateSlot(
+                    srcRgba8,
+                    fullResSourceImage.Width,
+                    fullResSourceImage.Height,
+                    dilatePasses,
+                    effOutRes,
+                    outRgba8))
+                {
+                    return UvImportanceRepacker.UnpackRgba8(outRgba8, effOutRes, effOutRes);
+                }
+            }
+
+            RgbaImage cpuImg = UvImportanceRepacker.ResampleRepackedImageCpu(_layout, _submeshes, fullResSourceImage);
+            if (cpuImg != null && effOutRes < cpuImg.Width)
+                return cpuImg.ResizeBilinear(effOutRes, effOutRes);
+            return cpuImg;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_context != null)
+            {
+                _context.Dispose();
+                _context = null;
+            }
+        }
+    }
+
+    /// <summary>
     /// Non-destructive importance-based UV repacker for NDMF runtime shader encoding.
     /// Zero vertex/triangle additions, 100% BlendShape &amp; BoneWeight preservation (writes repacked UVs to UV3 / TEXCOORD3
     /// so UV0 remains untouched for KeepTexture normal maps &amp; secondary slots).
@@ -696,11 +770,214 @@ namespace KitWorks.TexZero.Core
             return false;
         }
 
+        public const int GpuRasterTileSize = 32;
+
+        private static readonly float[] Inv255Lut = BuildInv255Lut();
+
+        private static float[] BuildInv255Lut()
+        {
+            var lut = new float[256];
+            for (int i = 0; i < 256; i++) lut[i] = i * (1f / 255f);
+            return lut;
+        }
+
+        public static uint[] PackRgba8(RgbaImage image)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            int n = image.Width * image.Height;
+            var packed = new uint[n];
+            float[] src = image.Pixels;
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 4;
+                float rf = src[o], gf = src[o + 1], bf = src[o + 2], af = src[o + 3];
+                uint r = (uint)(rf <= 0f ? 0 : (rf >= 1f ? 255 : (int)(rf * 255f + 0.5f)));
+                uint g = (uint)(gf <= 0f ? 0 : (gf >= 1f ? 255 : (int)(gf * 255f + 0.5f)));
+                uint b = (uint)(bf <= 0f ? 0 : (bf >= 1f ? 255 : (int)(bf * 255f + 0.5f)));
+                uint a = (uint)(af <= 0f ? 0 : (af >= 1f ? 255 : (int)(af * 255f + 0.5f)));
+                packed[i] = r | (g << 8) | (b << 16) | (a << 24);
+            }
+            return packed;
+        }
+
+        public static RgbaImage UnpackRgba8(uint[] packed, int width, int height)
+        {
+            if (packed == null) throw new ArgumentNullException(nameof(packed));
+            int n = width * height;
+            var dst = new RgbaImage(width, height);
+            float[] px = dst.Pixels;
+            float[] lut = Inv255Lut;
+            for (int i = 0; i < n; i++)
+            {
+                uint v = packed[i];
+                int o = i * 4;
+                px[o]     = lut[v & 255u];
+                px[o + 1] = lut[(v >> 8) & 255u];
+                px[o + 2] = lut[(v >> 16) & 255u];
+                px[o + 3] = lut[(v >> 24) & 255u];
+            }
+            return dst;
+        }
+
+        /// <summary>
+        /// Phase 19: Packs islands, repacked triangles, and &lt;= 32x32 pixel raster tiles for 100% deterministic GPU coverage rasterization.
+        /// Pure C# (no UnityEngine dependency).
+        /// </summary>
+        public static void BuildGpuRepackGeometry(
+            UvRepackLayout layout,
+            IReadOnlyList<UvSubmeshInput> submeshes,
+            out GpuUvRepackIsland[] islands,
+            out GpuUvRepackTriangle[] triangles,
+            out GpuUvRepackTriTile[] triTiles)
+        {
+            int res = layout.TargetResolution;
+            int islCount = layout.Islands.Count;
+            islands = new GpuUvRepackIsland[islCount];
+            for (int i = 0; i < islCount; i++)
+            {
+                UvRepackedIsland isl = layout.Islands[i];
+                islands[i] = new GpuUvRepackIsland
+                {
+                    OrigMinU = isl.OrigMinU,
+                    OrigMinV = isl.OrigMinV,
+                    OrigWidth = isl.OrigWidth,
+                    OrigHeight = isl.OrigHeight,
+                    DstX = isl.DstX,
+                    DstY = isl.DstY,
+                    DstW = isl.DstW,
+                    DstH = isl.DstH
+                };
+            }
+
+            var triList = new List<GpuUvRepackTriangle>(Math.Max(64, layout.RepackedTriangleUvs.Count / 3));
+            var tileList = new List<GpuUvRepackTriTile>(Math.Max(64, layout.RepackedTriangleUvs.Count / 3));
+
+            if (submeshes != null && layout.VertexToIsland != null)
+            {
+                for (int s = 0; s < submeshes.Count; s++)
+                {
+                    UvSubmeshInput sm = submeshes[s];
+                    if (sm == null || sm.Uv0 == null || sm.Triangles == null) continue;
+                    int[] tris = sm.Triangles;
+                    int uvCount = sm.Uv0.Count;
+                    for (int t = 0; t + 2 < tris.Length; t += 3)
+                    {
+                        int i0 = tris[t], i1 = tris[t + 1], i2 = tris[t + 2];
+                        if (i0 < 0 || i0 >= uvCount || i1 < 0 || i1 >= uvCount || i2 < 0 || i2 >= uvCount) continue;
+                        long k0 = MakeVertKey(sm.MeshIndex, i0);
+                        if (!layout.VertexToIsland.TryGetValue(k0, out int islIdx)) continue;
+                        UvRepackedIsland isl = layout.Islands[islIdx];
+                        Float2 p0 = TransformUv(isl, sm.Uv0[i0], res);
+                        Float2 p1 = TransformUv(isl, sm.Uv0[i1], res);
+                        Float2 p2 = TransformUv(isl, sm.Uv0[i2], res);
+
+                        float x0 = p0.X * res, y0 = p0.Y * res;
+                        float x1 = p1.X * res, y1 = p1.Y * res;
+                        float x2 = p2.X * res, y2 = p2.Y * res;
+
+                        int rectMaxX = Math.Min(res - 1, isl.DstX + isl.DstW - 1);
+                        int rectMaxY = Math.Min(res - 1, isl.DstY + isl.DstH - 1);
+                        if (rectMaxX < isl.DstX || rectMaxY < isl.DstY) continue;
+
+                        int minX = ClampInt((int)Math.Floor(Math.Min(x0, Math.Min(x1, x2))) - 1, isl.DstX, rectMaxX);
+                        int maxX = ClampInt((int)Math.Ceiling(Math.Max(x0, Math.Max(x1, x2))) + 1, isl.DstX, rectMaxX);
+                        int minY = ClampInt((int)Math.Floor(Math.Min(y0, Math.Min(y1, y2))) - 1, isl.DstY, rectMaxY);
+                        int maxY = ClampInt((int)Math.Ceiling(Math.Max(y0, Math.Max(y1, y2))) + 1, isl.DstY, rectMaxY);
+                        if (maxX < minX || maxY < minY) continue;
+
+                        int triIndex = triList.Count;
+                        triList.Add(new GpuUvRepackTriangle
+                        {
+                            X0 = x0, Y0 = y0,
+                            X1 = x1, Y1 = y1,
+                            X2 = x2, Y2 = y2,
+                            IslandIndex = islIdx,
+                            Reserved = 0
+                        });
+
+                        for (int ty = minY; ty <= maxY; ty += GpuRasterTileSize)
+                        {
+                            int tMaxY = Math.Min(maxY, ty + GpuRasterTileSize - 1);
+                            for (int tx = minX; tx <= maxX; tx += GpuRasterTileSize)
+                            {
+                                int tMaxX = Math.Min(maxX, tx + GpuRasterTileSize - 1);
+                                tileList.Add(new GpuUvRepackTriTile
+                                {
+                                    TriIndex = triIndex,
+                                    MinX = tx,
+                                    MinY = ty,
+                                    MaxX = tMaxX,
+                                    MaxY = tMaxY,
+                                    Reserved = 0
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            triangles = triList.ToArray();
+            triTiles = tileList.ToArray();
+        }
+
+        /// <summary>
+        /// Phase 19: Creates a reusable multi-slot UV repack session for a single material.
+        /// When <paramref name="gpuAccelerator"/> is available, builds the triangle coverage map ONCE on GPU
+        /// so MainTex and all secondary slots share it with zero duplicate rasterization.
+        /// </summary>
+        public static UvRepackGpuSession CreateGpuRepackSession(
+            UvRepackLayout layout,
+            IReadOnlyList<UvSubmeshInput> submeshes,
+            ITexZeroGpuAccelerator gpuAccelerator)
+        {
+            ITexZeroGpuUvRepackContext ctx = null;
+            if (gpuAccelerator != null && gpuAccelerator.IsAvailable &&
+                layout != null && !layout.WasSkipped && layout.Islands.Count > 0 && submeshes != null)
+            {
+                BuildGpuRepackGeometry(layout, submeshes, out var islands, out var triangles, out var triTiles);
+                if (!gpuAccelerator.TryCreateUvRepackContext(islands, triangles, triTiles, layout.TargetResolution, out ctx))
+                {
+                    ctx = null;
+                }
+            }
+            return new UvRepackGpuSession(layout, submeshes, ctx);
+        }
+
         /// <summary>
         /// Resamples full-resolution (2048/1024px) source texture into the repacked atlas layout with
         /// supersampled downscaling for shrunk islands + conservative triangle-masked edge dilation (anti-bleed!).
+        /// Uses GPU ComputeShader when <paramref name="gpuAccelerator"/> is provided and available;
+        /// transparently falls back to deterministic single-threaded CPU otherwise.
         /// </summary>
         public static RgbaImage ResampleRepackedImage(
+            UvRepackLayout layout,
+            IReadOnlyList<UvSubmeshInput> submeshes,
+            RgbaImage fullResSourceImage,
+            ITexZeroGpuAccelerator gpuAccelerator = null,
+            int outputResolution = 0)
+        {
+            if (layout == null || layout.WasSkipped || fullResSourceImage == null)
+                return fullResSourceImage;
+
+            if (gpuAccelerator != null && gpuAccelerator.IsAvailable)
+            {
+                using (var session = CreateGpuRepackSession(layout, submeshes, gpuAccelerator))
+                {
+                    if (session.UsesGpu)
+                        return session.ResampleSlot(fullResSourceImage, outputResolution);
+                }
+            }
+
+            RgbaImage cpuImg = ResampleRepackedImageCpu(layout, submeshes, fullResSourceImage);
+            if (cpuImg != null && outputResolution > 0 && outputResolution < cpuImg.Width)
+                return cpuImg.ResizeBilinear(outputResolution, outputResolution);
+            return cpuImg;
+        }
+
+        /// <summary>
+        /// Deterministic single-threaded CPU reference implementation of repacked atlas resampling &amp; dilation.
+        /// </summary>
+        internal static RgbaImage ResampleRepackedImageCpu(
             UvRepackLayout layout,
             IReadOnlyList<UvSubmeshInput> submeshes,
             RgbaImage fullResSourceImage)

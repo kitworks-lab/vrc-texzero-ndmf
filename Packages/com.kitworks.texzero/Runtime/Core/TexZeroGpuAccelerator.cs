@@ -20,7 +20,78 @@ namespace KitWorks.TexZero.Core
     }
 
     /// <summary>
-    /// Engine-independent abstraction for GPU ComputeShader encoding acceleration (Phase 18).
+    /// Phase 19: Blittable 32-byte UV island descriptor matching HLSL StructuredBuffer&lt;GpuUvRepackIsland&gt;.
+    /// </summary>
+    public struct GpuUvRepackIsland
+    {
+        public float OrigMinU;
+        public float OrigMinV;
+        public float OrigWidth;
+        public float OrigHeight;
+        public int DstX;
+        public int DstY;
+        public int DstW;
+        public int DstH;
+    }
+
+    /// <summary>
+    /// Phase 19: Blittable 32-byte repacked UV triangle in pixel coordinates [0, targetResolution]
+    /// matching HLSL StructuredBuffer&lt;GpuUvRepackTriangle&gt;.
+    /// </summary>
+    public struct GpuUvRepackTriangle
+    {
+        public float X0;
+        public float Y0;
+        public float X1;
+        public float Y1;
+        public float X2;
+        public float Y2;
+        public int IslandIndex;
+        public int Reserved;
+    }
+
+    /// <summary>
+    /// Phase 19: Blittable 24-byte triangle-to-tile raster work item (&lt;= 32x32 px per item)
+    /// matching HLSL StructuredBuffer&lt;GpuUvRepackTriTile&gt;.
+    /// Prevents GPU warp divergence on large UV triangles while guaranteeing 100% bit-deterministic
+    /// InterlockedMin coverage rasterization.
+    /// </summary>
+    public struct GpuUvRepackTriTile
+    {
+        public int TriIndex;
+        public int MinX;
+        public int MinY;
+        public int MaxX;
+        public int MaxY;
+        public int Reserved;
+    }
+
+    /// <summary>
+    /// Phase 19: GPU-resident reusable UV repack coverage context for a single material layout.
+    /// Built ONCE from islands + triangles and reused across MainTex and all secondary slots
+    /// (zero duplicate triangle rasterization). Always dispose via using / try-finally.
+    /// </summary>
+    public interface ITexZeroGpuUvRepackContext : IDisposable
+    {
+        int TargetResolution { get; }
+        int ResampleCallCount { get; }
+
+        /// <summary>
+        /// Resamples packed RGBA8 (4 B/px) source pixels into the repacked atlas on GPU, executes
+        /// deterministic 8-neighbor ping-pong gutter dilation + neutral-mean empty fill, and reads back
+        /// packed RGBA8 (4 B/px) at <paramref name="outputResolution"/>.
+        /// </summary>
+        bool TryResampleAndDilateSlot(
+            uint[] srcRgba8,
+            int srcWidth,
+            int srcHeight,
+            int dilatePasses,
+            int outputResolution,
+            uint[] outRgba8);
+    }
+
+    /// <summary>
+    /// Engine-independent abstraction for GPU ComputeShader encoding acceleration (Phase 18/19).
     /// Implementations MUST be 100% bit-deterministic (identical inputs produce byte-identical outputs),
     /// use zero C# multithreading, and safely return false on any unavailability so callers transparently
     /// fall back to the deterministic single-threaded CPU encoder.
@@ -103,6 +174,18 @@ namespace KitWorks.TexZero.Core
             int blockCount,
             bool allowPunchthroughAlpha,
             uint[] outBlockWords);
+
+        /// <summary>
+        /// Phase 19: Builds a reusable GPU-resident triangle coverage &amp; island ownership map
+        /// for a repacked UV layout so MainTex and all secondary slots share a single rasterization pass.
+        /// Returns false if GPU UV repack is unavailable (caller transparently falls back to CPU).
+        /// </summary>
+        bool TryCreateUvRepackContext(
+            GpuUvRepackIsland[] islands,
+            GpuUvRepackTriangle[] triangles,
+            GpuUvRepackTriTile[] triTiles,
+            int targetResolution,
+            out ITexZeroGpuUvRepackContext context);
     }
 
     public readonly struct TexZeroResolvedBackend
