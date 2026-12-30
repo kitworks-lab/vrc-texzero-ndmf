@@ -1220,10 +1220,11 @@ namespace KitWorks.TexZero.Editor
                 _uvRepackShader.SetInt("_Res", targetResolution);
                 _uvRepackShader.SetInt("_IslandCount", islandCount);
 
-                // 1. Clear coverage map to 0xFFFFFFFF sentinel & reset island valid flags
+                // 1. Clear coverage map to 0xFFFFFFFF sentinel & reset island valid flags (2D 8x8 dispatch <= 256 groups/axis!)
+                int groups2D = DivCeil(targetResolution, 8);
                 _uvRepackShader.SetBuffer(_kUvClear, "_OwnerInit", ownerInitBuf);
                 _uvRepackShader.SetBuffer(_kUvClear, "_IslandHasValid", islandHasValidBuf);
-                _uvRepackShader.Dispatch(_kUvClear, DivCeil(Math.Max(totalPix, islandCount), 64), 1, 1);
+                _uvRepackShader.Dispatch(_kUvClear, groups2D, groups2D, 1);
 
                 // 2. Rasterize all <= 32x32 triangle tiles with deterministic InterlockedMin ownership
                 if (triangles != null && triangles.Length > 0 && triTiles != null && triTiles.Length > 0)
@@ -1238,7 +1239,7 @@ namespace KitWorks.TexZero.Editor
                     _uvRepackShader.SetBuffer(_kUvRasterTiles, "_TriTiles", tilesBuf);
                     _uvRepackShader.SetBuffer(_kUvRasterTiles, "_OwnerInit", ownerInitBuf);
                     _uvRepackShader.SetBuffer(_kUvRasterTiles, "_IslandHasValid", islandHasValidBuf);
-                    _uvRepackShader.Dispatch(_kUvRasterTiles, DivCeil(triTiles.Length, 64), 1, 1);
+                    _uvRepackShader.Dispatch(_kUvRasterTiles, DivCeil(triTiles.Length, 256), 1, 1);
                 }
 
                 // 3. Fallback rect fill for degenerate/sub-pixel islands with 0 rasterized centers

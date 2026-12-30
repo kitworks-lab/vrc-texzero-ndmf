@@ -117,16 +117,17 @@ float4 SampleSrcBilinear(float u, float v)
 
 // =========================================================================================
 // Kernel 1: Clear initial coverage map to 0xFFFFFFFF (empty sentinel) and island valid flags
+// Uses 2D (8x8) dispatch so 2048x2048 = 256x256 groups (strictly <= D3D11 65535 limit!)
 // =========================================================================================
-[numthreads(64, 1, 1)]
+[numthreads(8, 8, 1)]
 void UvClearCoverage(uint3 tid : SV_DispatchThreadID)
 {
-    uint idx = tid.x;
-    uint totalPix = _Res * _Res;
-    if (idx < totalPix)
-    {
-        _OwnerInit[idx] = 0xFFFFFFFFu;
-    }
+    uint px = tid.x;
+    uint py = tid.y;
+    if (px >= _Res || py >= _Res) return;
+
+    uint idx = py * _Res + px;
+    _OwnerInit[idx] = 0xFFFFFFFFu;
     if (idx < _IslandCount)
     {
         _IslandHasValid[idx] = 0u;
@@ -136,7 +137,7 @@ void UvClearCoverage(uint3 tid : SV_DispatchThreadID)
 // =========================================================================================
 // Kernel 2: Rasterize <= 32x32 triangle tiles with deterministic InterlockedMin ownership
 // =========================================================================================
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void UvRasterizeTriTiles(uint3 tid : SV_DispatchThreadID)
 {
     uint idx = tid.x;
