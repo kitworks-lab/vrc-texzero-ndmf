@@ -158,7 +158,7 @@ void AvqAssignD4Exact(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex
         meanB *= (1.0f / 16.0f);
     }
 
-    float bestErr = 1e30f;
+    float bestErr = 1e9f;
     uint bestKey = 0xFFFFFFFFu;
     uint symCount = (_UseD4 != 0u) ? 8u : 1u;
 
@@ -386,8 +386,8 @@ void AvqEncodeDictBc1AndDecode(uint3 tid : SV_DispatchThreadID)
                 axis = nxt / nl;
             }
 
-            float minProj = 1e30f;
-            float maxProj = -1e30f;
+            float minProj = 1e9f;
+            float maxProj = -1e9f;
             uint minIdx = 0u;
             uint maxIdx = 0u;
             [unroll]
@@ -572,7 +572,7 @@ void AvqBoundaryRefineCheckerboard(uint3 tid : SV_DispatchThreadID, uint gtid : 
     float3 targetWLeft[4];
     bool hasTop = false;
     bool hasLeft = false;
-    float bestCost = 1e30f;
+    float bestCost = 1e9f;
     uint bestKey = curKey;
 
     if (doRefine)

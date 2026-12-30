@@ -636,7 +636,7 @@ namespace KitWorks.TexZero.Core
                 if (tryGpu)
                 {
                     int targetShapes = Math.Min(shapeCap, totalBlocks);
-                    int maxSeed = Math.Max(targetShapes * 32, 8192);
+                    int maxSeed = Math.Max(targetShapes * 12, 3072);
                     int seedStep = totalBlocks > maxSeed ? Math.Max(1, totalBlocks / maxSeed) : 1;
                     int seedCount = (totalBlocks + seedStep - 1) / seedStep;
 

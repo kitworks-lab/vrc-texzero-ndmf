@@ -749,9 +749,9 @@ namespace KitWorks.TexZero.Core
                         }
                     }
 
-                    // Fast deterministic strided TSVQ seeding (<= 16,384 canonical blocks) to initialize D well-spread centroids
+                    // Fast deterministic strided TSVQ seeding (<= 6,144 canonical blocks; GPU LBG refines over 100% of all blocks!)
                     int targetDict = Math.Min(dictCap, totalBlocks);
-                    int maxSeedBlocks = Math.Max(targetDict * 16, 16384);
+                    int maxSeedBlocks = Math.Max(targetDict * 6, 3072);
                     int seedStep = totalBlocks > maxSeedBlocks ? Math.Max(1, totalBlocks / maxSeedBlocks) : 1;
                     int seedCount = (totalBlocks + seedStep - 1) / seedStep;
                     var seedRgb = new float[seedCount * 48];

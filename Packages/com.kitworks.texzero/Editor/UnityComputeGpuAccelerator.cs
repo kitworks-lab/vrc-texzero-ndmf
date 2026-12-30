@@ -593,7 +593,7 @@ namespace KitWorks.TexZero.Editor
                 anySoftShrunkBuf.GetData(anyShrunkArr);
                 bool anySoftShrunk = anyShrunkArr[0] != 0u;
 
-                int maxSeedG = Math.Max(maxGainDict * 32, 8192);
+                int maxSeedG = Math.Max(maxGainDict * 12, 3072);
                 int gStep = totalBlocks > maxSeedG ? Math.Max(1, totalBlocks / maxSeedG) : 1;
                 int gSeedCount = (totalBlocks + gStep - 1) / gStep;
                 var seedGains = new float[gSeedCount * 3];

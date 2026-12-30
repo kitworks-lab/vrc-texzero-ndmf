@@ -3155,5 +3155,389 @@ namespace KitWorks.TexZero.Core.Tests
             Assert.Contains("#define LIL_FEATURE_MainGradationTex", genGrad.ShaderSource);
             Assert.Contains("#define LIL_FEATURE_MainColorAdjustMask", genGrad.ShaderSource);
         }
+
+        private sealed class StubGpuAccelerator : ITexZeroGpuAccelerator
+        {
+            public bool IsAvailable { get; set; }
+            public string BackendDisplayName { get; set; } = "GPU Compute (Mock RTX)";
+            public string UnavailableReason { get; set; } = "No GPU in headless test";
+            public bool ReturnSuccess { get; set; }
+            public int AvqCalls, YCoCgCalls, Bc5Calls, Bc1Calls;
+
+            public bool TryRefineAndAssignAdaptiveVqBc1(
+                float[] rawWeightedBlockRgb, float[] rawBlockAlpha, int totalBlocks,
+                float[] centroids, int dictSize, bool useD4Symmetry, bool hasPunchthrough,
+                int lbgIterations, float boundaryContinuityWeight, GpuBlockBoundaryMeta[] boundaryMeta,
+                uint[] outDictWords, int[] outBlockToDict, byte[] outBlockSym)
+            {
+                AvqCalls++;
+                if (!ReturnSuccess) return false;
+                // Deterministic exact D x 8 reference search
+                int symCount = useD4Symmetry ? 8 : 1;
+                float iswR = 1f / (float)Math.Sqrt(1.2), iswG = 1f / (float)Math.Sqrt(2.0), iswB = 1f / (float)Math.Sqrt(0.8);
+                var rBuf = new float[16]; var gBuf = new float[16]; var bBuf = new float[16]; var aBuf = new float[16];
+                for (int k = 0; k < 16; k++) aBuf[k] = 1f;
+                for (int c = 0; c < dictSize; c++)
+                {
+                    int off = c * 48;
+                    for (int k = 0; k < 16; k++)
+                    {
+                        rBuf[k] = centroids[off + k * 3] * iswR;
+                        gBuf[k] = centroids[off + k * 3 + 1] * iswG;
+                        bBuf[k] = centroids[off + k * 3 + 2] * iswB;
+                    }
+                    BlockBC1Encoder.EncodeBlock(rBuf, gBuf, bBuf, aBuf, hasPunchthrough, out uint w0, out uint w1);
+                    outDictWords[c * 2] = w0;
+                    outDictWords[c * 2 + 1] = w1;
+                }
+                for (int b = 0; b < totalBlocks; b++)
+                {
+                    int bOff = b * 48;
+                    float bestErr = float.MaxValue;
+                    uint bestKey = uint.MaxValue;
+                    for (int c = 0; c < dictSize; c++)
+                    {
+                        int cOff = c * 48;
+                        for (int sym = 0; sym < symCount; sym++)
+                        {
+                            float err = 0f;
+                            for (int pk = 0; pk < 16; pk++)
+                            {
+                                int ck = useD4Symmetry ? YCoCgResidualEncoder.D4ForwardMap[sym, pk] : pk;
+                                float dr = rawWeightedBlockRgb[bOff + pk * 3] - centroids[cOff + ck * 3];
+                                float dg = rawWeightedBlockRgb[bOff + pk * 3 + 1] - centroids[cOff + ck * 3 + 1];
+                                float db = rawWeightedBlockRgb[bOff + pk * 3 + 2] - centroids[cOff + ck * 3 + 2];
+                                err += dr * dr + dg * dg + db * db;
+                            }
+                            uint key = ((uint)c << 3) | (uint)sym;
+                            if (err < bestErr || (err == bestErr && key < bestKey))
+                            {
+                                bestErr = err;
+                                bestKey = key;
+                            }
+                        }
+                    }
+                    outBlockToDict[b] = (int)(bestKey >> 3);
+                    if (useD4Symmetry && outBlockSym != null) outBlockSym[b] = (byte)(bestKey & 7u);
+                }
+                return true;
+            }
+
+            public bool TryEncodeYCoCgResidualBlocks(
+                float[] blockResidRgb, int totalBlocks, float[] initShapeCentroids, int shapeDictSize,
+                int maxGainDict, float residualSoftShrink, float boundaryContinuityWeight,
+                bool adaptiveHighContrastPrecision, GpuBlockBoundaryMeta[] boundaryMeta,
+                out uint[] outShapeDictWords, out int outActualShapeDict,
+                out uint[] outGainDictWords, out int outActualGainDict,
+                out int[] outBlockShapeIdx, out byte[] outBlockSym, out byte[] outBlockSign, out int[] outBlockGainIdx)
+            {
+                YCoCgCalls++;
+                outShapeDictWords = null; outActualShapeDict = 0;
+                outGainDictWords = null; outActualGainDict = 0;
+                outBlockShapeIdx = null; outBlockSym = null; outBlockSign = null; outBlockGainIdx = null;
+                if (!ReturnSuccess) return false;
+
+                // Deterministic exact S x 8 reference path
+                outActualShapeDict = shapeDictSize;
+                outShapeDictWords = new uint[shapeDictSize * 2];
+                var qShapes = new float[shapeDictSize * 16];
+                var qNormSq = new float[shapeDictSize];
+                for (int s = 0; s < shapeDictSize; s++)
+                {
+                    uint w0 = 0u, w1 = 0u;
+                    float n2 = 0f;
+                    for (int k = 0; k < 16; k++)
+                    {
+                        float v = Math.Max(-1f, Math.Min(1f, initShapeCentroids[s * 16 + k]));
+                        int qs = Math.Max(-7, Math.Min(7, (int)Math.Round(v * 7f)));
+                        uint st = (uint)(qs + 7);
+                        if (k < 8) w0 |= (st << (k * 4)); else w1 |= (st << ((k - 8) * 4));
+                        float dq = qs * (1f / 7f);
+                        qShapes[s * 16 + k] = dq;
+                        n2 += dq * dq;
+                    }
+                    outShapeDictWords[s * 2] = w0;
+                    outShapeDictWords[s * 2 + 1] = w1;
+                    qNormSq[s] = n2;
+                }
+
+                // Simple 3D gain codebook from block projections
+                var gains = new float[totalBlocks * 3];
+                var gW = new float[totalBlocks];
+                outBlockShapeIdx = new int[totalBlocks];
+                outBlockSym = new byte[totalBlocks];
+                outBlockSign = new byte[totalBlocks];
+                outBlockGainIdx = new int[totalBlocks];
+
+                for (int b = 0; b < totalBlocks; b++)
+                {
+                    int rOff = b * 48;
+                    float bestScore = float.MaxValue;
+                    int bS = 0; byte bSym = 0;
+                    float bGr = 0f, bGg = 0f, bGb = 0f;
+                    for (int s = 0; s < shapeDictSize; s++)
+                    {
+                        float n2 = qNormSq[s];
+                        if (n2 < 1e-6f) continue;
+                        for (int sym = 0; sym < 8; sym++)
+                        {
+                            float dr = 0f, dg = 0f, db = 0f;
+                            for (int pk = 0; pk < 16; pk++)
+                            {
+                                float sv = qShapes[s * 16 + YCoCgResidualEncoder.D4ForwardMap[sym, pk]];
+                                dr += blockResidRgb[rOff + pk * 3] * sv;
+                                dg += blockResidRgb[rOff + pk * 3 + 1] * sv;
+                                db += blockResidRgb[rOff + pk * 3 + 2] * sv;
+                            }
+                            float score = -(1.2f * dr * dr + 2.0f * dg * dg + 0.8f * db * db) / n2;
+                            if (score < bestScore)
+                            {
+                                bestScore = score; bS = s; bSym = (byte)sym;
+                                bGr = dr / n2; bGg = dg / n2; bGb = db / n2;
+                            }
+                        }
+                    }
+                    outBlockShapeIdx[b] = bS;
+                    outBlockSym[b] = bSym;
+                    float luma = 0.299f * bGr + 0.587f * bGg + 0.114f * bGb;
+                    if (luma < 0f) { bGr = -bGr; bGg = -bGg; bGb = -bGb; outBlockSign[b] = 1; }
+                    gains[b * 3] = bGr; gains[b * 3 + 1] = bGg; gains[b * 3 + 2] = bGb;
+                    gW[b] = Math.Max(0.05f, qNormSq[bS]);
+                }
+
+                float[] gCen = YCoCgResidualEncoder.BuildInitialWeightedCodebookFlat(gains, gW, totalBlocks, 3, maxGainDict, out outActualGainDict);
+                outGainDictWords = new uint[outActualGainDict];
+                var qG = new float[outActualGainDict * 3];
+                for (int g = 0; g < outActualGainDict; g++)
+                {
+                    outGainDictWords[g] = YCoCgResidualEncoder.PackGain101010(gCen[g * 3], gCen[g * 3 + 1], gCen[g * 3 + 2]);
+                    YCoCgResidualEncoder.UnpackGain101010(outGainDictWords[g], out qG[g * 3], out qG[g * 3 + 1], out qG[g * 3 + 2]);
+                }
+                for (int b = 0; b < totalBlocks; b++)
+                {
+                    float gr = gains[b * 3], gg = gains[b * 3 + 1], gb = gains[b * 3 + 2];
+                    float bestD = float.MaxValue;
+                    int bestG = 0;
+                    for (int g = 0; g < outActualGainDict; g++)
+                    {
+                        float dr = gr - qG[g * 3], dg = gg - qG[g * 3 + 1], db = gb - qG[g * 3 + 2];
+                        float d = dr * dr + dg * dg + db * db;
+                        if (d < bestD) { bestD = d; bestG = g; }
+                    }
+                    outBlockGainIdx[b] = bestG;
+                }
+                return true;
+            }
+
+            public bool TryRefineAndEncodeNormalBc5(
+                float[] blockXy, int blockCount, bool isVq, float[] centroids, int dictSize,
+                int refineIters, uint[] outBlockWords, int[] outAssignments)
+            {
+                Bc5Calls++;
+                if (!ReturnSuccess) return false;
+                int encodeCount = isVq ? dictSize : blockCount;
+                float[] src = isVq ? centroids : blockXy;
+                Span<float> xs = stackalloc float[16];
+                Span<float> ys = stackalloc float[16];
+                for (int i = 0; i < encodeCount; i++)
+                {
+                    for (int k = 0; k < 16; k++) { xs[k] = src[i * 32 + k * 2]; ys[k] = src[i * 32 + k * 2 + 1]; }
+                    SecondarySlotEncoder.EncodeBc5Block96(xs, ys, out outBlockWords[i * 3], out outBlockWords[i * 3 + 1], out outBlockWords[i * 3 + 2]);
+                }
+                if (isVq && outAssignments != null)
+                {
+                    for (int b = 0; b < blockCount; b++)
+                    {
+                        float bestD = float.MaxValue; int bestC = 0;
+                        for (int c = 0; c < dictSize; c++)
+                        {
+                            float d = 0f;
+                            for (int k = 0; k < 32; k++) { float df = blockXy[b * 32 + k] - centroids[c * 32 + k]; d += df * df; }
+                            if (d < bestD) { bestD = d; bestC = c; }
+                        }
+                        outAssignments[b] = bestC;
+                    }
+                }
+                return true;
+            }
+
+            public bool TryEncodeBc1Blocks(float[] blockRgba, int blockCount, bool allowPunchthroughAlpha, uint[] outBlockWords)
+            {
+                Bc1Calls++;
+                if (!ReturnSuccess) return false;
+                var r = new float[16]; var g = new float[16]; var b = new float[16]; var a = new float[16];
+                for (int i = 0; i < blockCount; i++)
+                {
+                    int off = i * 64;
+                    for (int k = 0; k < 16; k++)
+                    {
+                        r[k] = blockRgba[off + k * 4]; g[k] = blockRgba[off + k * 4 + 1];
+                        b[k] = blockRgba[off + k * 4 + 2]; a[k] = blockRgba[off + k * 4 + 3];
+                    }
+                    BlockBC1Encoder.EncodeBlock(r, g, b, a, allowPunchthroughAlpha, out outBlockWords[i * 2], out outBlockWords[i * 2 + 1]);
+                }
+                return true;
+            }
+        }
+
+        [Fact]
+        public void Phase18_GpuAcceleratorRegistry_ResolvesAutoGpuCpuAndFallbackWarnings()
+        {
+            var avail = new StubGpuAccelerator { IsAvailable = true, BackendDisplayName = "GPU Compute (Test RTX 3090 Ti)" };
+            var unavail = new StubGpuAccelerator { IsAvailable = false, UnavailableReason = "Headless -nographics" };
+
+            // Auto + available -> GPU, no warning
+            TexZeroResolvedBackend r1 = TexZeroGpuAcceleratorRegistry.Resolve(TexZeroEncodingBackend.Auto, avail);
+            Assert.True(r1.UseGpu);
+            Assert.Same(avail, r1.Accelerator);
+            Assert.Equal("gpu", r1.CacheTag);
+            Assert.Null(r1.WarningMessage);
+            Assert.Equal("GPU Compute (Test RTX 3090 Ti)", r1.DisplayName);
+
+            // Auto + unavailable -> silent CPU fallback
+            TexZeroResolvedBackend r2 = TexZeroGpuAcceleratorRegistry.Resolve(TexZeroEncodingBackend.Auto, unavail);
+            Assert.False(r2.UseGpu);
+            Assert.Null(r2.Accelerator);
+            Assert.Equal("cpu", r2.CacheTag);
+            Assert.Null(r2.WarningMessage);
+            Assert.Equal(TexZeroGpuAcceleratorRegistry.CpuBackendDisplayName, r2.DisplayName);
+
+            // GpuCompute + unavailable -> CPU fallback WITH explicit warning
+            TexZeroResolvedBackend r3 = TexZeroGpuAcceleratorRegistry.Resolve(TexZeroEncodingBackend.GpuCompute, unavail);
+            Assert.False(r3.UseGpu);
+            Assert.Null(r3.Accelerator);
+            Assert.NotNull(r3.WarningMessage);
+            Assert.Contains("Headless -nographics", r3.WarningMessage);
+
+            // CpuDeterministic + available -> forces CPU even when GPU is ready
+            TexZeroResolvedBackend r4 = TexZeroGpuAcceleratorRegistry.Resolve(TexZeroEncodingBackend.CpuDeterministic, avail);
+            Assert.False(r4.UseGpu);
+            Assert.Null(r4.Accelerator);
+            Assert.Equal("cpu", r4.CacheTag);
+            Assert.Null(r4.WarningMessage);
+        }
+
+        [Fact]
+        public void Phase18_BoundaryMeta_HasGloballyConsistentOppositeCheckerboardParityAcrossTiles()
+        {
+            var tileLevel = new byte[1024];
+            int totalBlocks = 0;
+            for (int ty = 0; ty < 32; ty++)
+            {
+                for (int tx = 0; tx < 32; tx++)
+                {
+                    int t = ty * 32 + tx;
+                    byte lvl = (byte)((ty < 8) ? 3 : ((ty < 16) ? 2 : ((ty < 24) ? 1 : 0)));
+                    if (tx == 15 && ty == 10) lvl = 0; // insert solid hole to test cross-level boundary
+                    tileLevel[t] = lvl;
+                    if (lvl > 0) totalBlocks += (lvl == 3) ? 256 : ((lvl == 2) ? 64 : 16);
+                }
+            }
+
+            GpuBlockBoundaryMeta[] meta = TexZeroGpuBoundaryHelper.BuildBlockBoundaryMeta(tileLevel, totalBlocks);
+            Assert.Equal(totalBlocks, meta.Length);
+
+            int checkedTop = 0, checkedLeft = 0;
+            for (int b = 0; b < totalBlocks; b++)
+            {
+                uint myParity = meta[b].ParityAndFlags & 1u;
+                if (meta[b].TopNeighborIdx >= 0)
+                {
+                    Assert.InRange(meta[b].TopNeighborIdx, 0, totalBlocks - 1);
+                    Assert.NotEqual(myParity, meta[meta[b].TopNeighborIdx].ParityAndFlags & 1u);
+                    checkedTop++;
+                }
+                if (meta[b].LeftNeighborIdx >= 0)
+                {
+                    Assert.InRange(meta[b].LeftNeighborIdx, 0, totalBlocks - 1);
+                    Assert.NotEqual(myParity, meta[meta[b].LeftNeighborIdx].ParityAndFlags & 1u);
+                    checkedLeft++;
+                }
+            }
+            Assert.True(checkedTop > totalBlocks / 2, $"Expected >50% blocks with valid top neighbor, got {checkedTop}/{totalBlocks}");
+            Assert.True(checkedLeft > totalBlocks / 2, $"Expected >50% blocks with valid left neighbor, got {checkedLeft}/{totalBlocks}");
+        }
+
+        [Fact]
+        public void Phase18_Encoders_TransparentFallback_BitIdenticalToCpuWhenAcceleratorFails()
+        {
+            RgbaImage img = ProceduralTextureFactory.CreateAnimeCostumePattern(256);
+            var normImg = new RgbaImage(128, 128);
+            for (int y = 0; y < 128; y++)
+                for (int x = 0; x < 128; x++)
+                    normImg.SetPixel(x, y, new Float4(0.5f + 0.35f * (float)Math.Sin(x * 0.2), 0.5f + 0.35f * (float)Math.Cos(y * 0.2), 1f, 1f));
+
+            var failingGpu = new StubGpuAccelerator { IsAvailable = true, ReturnSuccess = false };
+
+            // 1. AdaptiveVqBc1 fallback -> 100% bit-identical to CPU
+            AdaptiveVqBc1Result avqCpu = AdaptiveVqBc1Encoder.Encode(img, 256, 61440);
+            AdaptiveVqBc1Result avqFb = AdaptiveVqBc1Encoder.Encode(img, 256, 61440, gpuAccelerator: failingGpu);
+            Assert.Equal(1, failingGpu.AvqCalls);
+            Assert.Equal(avqCpu.TileHeaderWords, avqFb.TileHeaderWords);
+            Assert.Equal(avqCpu.DictBlockWords, avqFb.DictBlockWords);
+            Assert.Equal(avqCpu.PackedIndexWords, avqFb.PackedIndexWords);
+
+            // 2. YCoCgResidual fallback -> 100% bit-identical to CPU
+            YCoCgResidualResult yCpu = YCoCgResidualEncoder.Encode(img, 64, 64, 64, 61440);
+            YCoCgResidualResult yFb = YCoCgResidualEncoder.Encode(img, 64, 64, 64, 61440, gpuAccelerator: failingGpu);
+            Assert.Equal(1, failingGpu.YCoCgCalls);
+            Assert.Equal(yCpu.TileHeaderWords, yFb.TileHeaderWords);
+            Assert.Equal(yCpu.ShapeDictWords, yFb.ShapeDictWords);
+            Assert.Equal(yCpu.GainDictWords, yFb.GainDictWords);
+            Assert.Equal(yCpu.PackedBlockWords, yFb.PackedBlockWords);
+
+            // 3. Secondary BC5 fallback -> 100% bit-identical to CPU
+            PackedNormalBc5Result bc5Cpu = SecondarySlotEncoder.EncodeNormalBc5(normImg, 128, 320);
+            PackedNormalBc5Result bc5Fb = SecondarySlotEncoder.EncodeNormalBc5(normImg, 128, 320, gpuAccelerator: failingGpu);
+            Assert.Equal(1, failingGpu.Bc5Calls);
+            Assert.Equal(bc5Cpu.BlockWords, bc5Fb.BlockWords);
+            Assert.Equal(bc5Cpu.PackedIndexWords, bc5Fb.PackedIndexWords);
+
+            // 4. Secondary BlockBC1 fallback -> 100% bit-identical to CPU
+            BlockBC1Result bc1Cpu = BlockBC1Encoder.Encode(img, 64, 4096);
+            BlockBC1Result bc1Fb = BlockBC1Encoder.Encode(img, 64, 4096, gpuAccelerator: failingGpu);
+            Assert.Equal(1, failingGpu.Bc1Calls);
+            Assert.Equal(bc1Cpu.BlockWords, bc1Fb.BlockWords);
+        }
+
+        [Fact]
+        public void Phase18_ReferenceExactD4Accelerator_ProducesValidDeterministicResultsForAll4Encoders()
+        {
+            RgbaImage img = ProceduralTextureFactory.CreatePlaidPattern(256);
+            var normImg = new RgbaImage(128, 128);
+            for (int y = 0; y < 128; y++)
+                for (int x = 0; x < 128; x++)
+                    normImg.SetPixel(x, y, new Float4(0.5f + 0.3f * (float)Math.Sin((x + y) * 0.15), 0.5f + 0.3f * (float)Math.Cos((x - y) * 0.15), 1f, 1f));
+
+            var refAcc = new StubGpuAccelerator { IsAvailable = true, ReturnSuccess = true };
+
+            // AVQ deterministic across 2 runs + high quality
+            AdaptiveVqBc1Result a1 = AdaptiveVqBc1Encoder.Encode(img, 256, 61440, gpuAccelerator: refAcc);
+            AdaptiveVqBc1Result a2 = AdaptiveVqBc1Encoder.Encode(img, 256, 61440, gpuAccelerator: refAcc);
+            Assert.Equal(a1.DictBlockWords, a2.DictBlockWords);
+            Assert.Equal(a1.PackedIndexWords, a2.PackedIndexWords);
+            QualityMetrics qa = ImageMetrics.Compute(img, AdaptiveVqBc1Encoder.Decode(a1, 256, 256));
+            Assert.True(qa.PsnrRgbDb > 24.0, $"Expected AVQ mock GPU PSNR > 24 dB, got {qa.PsnrRgbDb:F2}");
+
+            // YCoCg deterministic across 2 runs + high quality
+            YCoCgResidualResult y1 = YCoCgResidualEncoder.Encode(img, 64, 64, 64, 61440, gpuAccelerator: refAcc);
+            YCoCgResidualResult y2 = YCoCgResidualEncoder.Encode(img, 64, 64, 64, 61440, gpuAccelerator: refAcc);
+            Assert.Equal(y1.ShapeDictWords, y2.ShapeDictWords);
+            Assert.Equal(y1.GainDictWords, y2.GainDictWords);
+            Assert.Equal(y1.PackedBlockWords, y2.PackedBlockWords);
+            QualityMetrics qy = ImageMetrics.Compute(img, YCoCgResidualEncoder.Decode(y1, 256, 256));
+            Assert.True(qy.PsnrRgbDb > 22.0, $"Expected YCoCg mock GPU PSNR > 22 dB, got {qy.PsnrRgbDb:F2}");
+
+            // BC5 (VQ + Direct) & BC1 deterministic
+            PackedNormalBc5Result n1 = SecondarySlotEncoder.EncodeNormalBc5(normImg, 128, 320, gpuAccelerator: refAcc);
+            PackedNormalBc5Result n2 = SecondarySlotEncoder.EncodeNormalBc5(normImg, 128, 320, gpuAccelerator: refAcc);
+            Assert.Equal(n1.BlockWords, n2.BlockWords);
+            Assert.Equal(n1.PackedIndexWords, n2.PackedIndexWords);
+
+            BlockBC1Result b1 = BlockBC1Encoder.Encode(img, 64, 4096, gpuAccelerator: refAcc);
+            BlockBC1Result b2 = BlockBC1Encoder.Encode(img, 64, 4096, gpuAccelerator: refAcc);
+            Assert.Equal(b1.BlockWords, b2.BlockWords);
+            Assert.True(refAcc.AvqCalls == 2 && refAcc.YCoCgCalls == 2 && refAcc.Bc5Calls == 2 && refAcc.Bc1Calls == 2);
+        }
     }
 }

@@ -3661,6 +3661,7 @@ namespace KitWorks.TexZero.Tests
                 optBaked.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
                 optBaked.CrispEdgeStrength = 0.85f;
                 optBaked.CrispEdgeThreshold = 0.12f;
+                optBaked.EncodingBackend = TexZeroEncodingBackend.CpuDeterministic;
                 optBaked.PreBakeOutputFolder = TempAssetDir + "/P14ParityCache_" + c.tag;
 
                 TexZeroEncodingCache.Clear();
@@ -3690,6 +3691,7 @@ namespace KitWorks.TexZero.Tests
                 optDt.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
                 optDt.CrispEdgeStrength = 0.85f;
                 optDt.CrispEdgeThreshold = 0.12f;
+                optDt.EncodingBackend = TexZeroEncodingBackend.CpuDeterministic;
 
                 TexZeroEncodingCache.Clear();
                 AvatarProcessor.ProcessAvatar(avDt);
@@ -5239,6 +5241,330 @@ namespace KitWorks.TexZero.Tests
                 TexZeroShaderVariantStripper.Enabled = prevStrip;
                 TexZeroShaderVariantStripper.StripLowPriorityAddVariants = prevLow;
                 if (Directory.Exists(outDir)) { try { Directory.Delete(outDir, true); } catch { } }
+            }
+        }
+
+        // =========================================================================================
+        // Phase 18: Pure Unity HLSL ComputeShader GPU Encoder Tests (Determinism, Parity, Fallback, Leak=0)
+        // =========================================================================================
+
+        private static void AssertComputeShaderZeroErrorsAndWarnings(string assetPath, string[] expectedKernels)
+        {
+            ComputeShader cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(assetPath);
+            Assert.IsNotNull(cs, $"ComputeShader not found at '{assetPath}'");
+
+            // Inspect Unity's ShaderUtil compute shader compiler messages via reflection (compatible with Unity 2022.3)
+            var shaderUtilType = typeof(ShaderUtil);
+            var getCount = shaderUtilType.GetMethod("GetComputeShaderMessageCount",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            var getMsg = shaderUtilType.GetMethod("GetComputeShaderMessage",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            var getSev = shaderUtilType.GetMethod("GetComputeShaderMessageSeverity",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+
+            if (getCount != null)
+            {
+                int msgCount = (int)getCount.Invoke(null, new object[] { cs });
+                var msgs = new List<string>();
+                for (int i = 0; i < msgCount; i++)
+                {
+                    string m = getMsg != null ? (string)getMsg.Invoke(null, new object[] { cs, i }) : "unknown";
+                    object sev = getSev != null ? getSev.Invoke(null, new object[] { cs, i }) : "msg";
+                    msgs.Add($"[{sev}] {m}");
+                }
+                Assert.AreEqual(0, msgCount, $"ComputeShader '{assetPath}' has {msgCount} error/warning(s):\n" + string.Join("\n", msgs));
+            }
+
+            if (SystemInfo.supportsComputeShaders && SystemInfo.graphicsDeviceType != UnityEngine.Rendering.GraphicsDeviceType.Null)
+            {
+                for (int i = 0; i < expectedKernels.Length; i++)
+                {
+                    int k = cs.FindKernel(expectedKernels[i]);
+                    Assert.GreaterOrEqual(k, 0, $"Kernel '{expectedKernels[i]}' not found in '{assetPath}'");
+                    Assert.IsTrue(cs.IsSupported(k), $"Kernel '{expectedKernels[i]}' in '{assetPath}' is not supported on {SystemInfo.graphicsDeviceName}");
+                }
+            }
+        }
+
+        [Test]
+        public void Phase18_AllThreeComputeShaders_CompileZeroErrorsZeroWarnings_AndAllKernelsSupported()
+        {
+            AssertComputeShaderZeroErrorsAndWarnings(
+                UnityComputeGpuAccelerator.AvqComputeShaderPath,
+                new[]
+                {
+                    "AvqComputeCentroidMeans",
+                    "AvqClearAccum",
+                    "AvqAssignD4Exact",
+                    "AvqFinalizeCentroids",
+                    "AvqEncodeDictBc1AndDecode",
+                    "AvqBoundaryRefineCheckerboard"
+                });
+
+            AssertComputeShaderZeroErrorsAndWarnings(
+                UnityComputeGpuAccelerator.YCoCgComputeShaderPath,
+                new[]
+                {
+                    "YCoCgDecomposeRank1",
+                    "YCoCgClearShapeAccum",
+                    "YCoCgShapeAssignD4Exact",
+                    "YCoCgFinalizeShapes",
+                    "YCoCgQuantizeShapes",
+                    "YCoCgComputeOptimalGains",
+                    "YCoCgClearGainAccum",
+                    "YCoCgGainAssign",
+                    "YCoCgFinalizeGains",
+                    "YCoCgJointAssignD4Exact",
+                    "YCoCgBoundaryRefineCheckerboard"
+                });
+
+            AssertComputeShaderZeroErrorsAndWarnings(
+                UnityComputeGpuAccelerator.SecondaryComputeShaderPath,
+                new[]
+                {
+                    "Bc5ComputeMeans",
+                    "Bc5ClearAccum",
+                    "Bc5VqAssignExact",
+                    "Bc5FinalizeCentroids",
+                    "EncodeBc5Blocks96",
+                    "EncodeBc1Blocks64"
+                });
+
+            if (SystemInfo.supportsComputeShaders && SystemInfo.graphicsDeviceType != UnityEngine.Rendering.GraphicsDeviceType.Null)
+            {
+                Assert.IsTrue(UnityComputeGpuAccelerator.Instance.IsAvailable,
+                    $"Expected UnityComputeGpuAccelerator.IsAvailable on {SystemInfo.graphicsDeviceName}, reason: {UnityComputeGpuAccelerator.Instance.UnavailableReason}");
+                Debug.Log($"[Phase18 Compute Check] All 3 ComputeShaders (23 kernels) 0 err / 0 warn on {UnityComputeGpuAccelerator.Instance.BackendDisplayName}");
+            }
+        }
+
+        [Test]
+        public void Phase18_GpuCompute_AvqYCoCgBc5Bc1_100PercentBitDeterministic_AndQualityParityWithCpu()
+        {
+            if (!UnityComputeGpuAccelerator.Instance.IsAvailable)
+            {
+                Debug.Log($"[Phase18 GPU Parity] Skipping real-GPU assertion in headless mode ({UnityComputeGpuAccelerator.Instance.UnavailableReason}).");
+                return;
+            }
+
+            ITexZeroGpuAccelerator gpu = UnityComputeGpuAccelerator.Instance;
+            RgbaImage plaid = ProceduralTextureFactory.CreatePlaidPattern(512);
+            RgbaImage anime = ProceduralTextureFactory.CreateAnimeCostumePattern(512);
+            RgbaImage normImg = CreateNormalImage(160);
+
+            // 1. AdaptiveVqBc1 (Full D x 8 exact D4 + 2-pass checkerboard boundary refine)
+            AdaptiveVqBc1Result avqCpu = AdaptiveVqBc1Encoder.Encode(plaid, 512, 131072, allowExtendedBudget: true);
+            AdaptiveVqBc1Result avqGpu1 = AdaptiveVqBc1Encoder.Encode(plaid, 512, 131072, allowExtendedBudget: true, gpuAccelerator: gpu);
+            AdaptiveVqBc1Result avqGpu2 = AdaptiveVqBc1Encoder.Encode(plaid, 512, 131072, allowExtendedBudget: true, gpuAccelerator: gpu);
+
+            // 100% bit-exact determinism across two consecutive GPU runs
+            Assert.AreEqual(avqGpu1.TileHeaderWords, avqGpu2.TileHeaderWords);
+            Assert.AreEqual(avqGpu1.DictBlockWords, avqGpu2.DictBlockWords);
+            Assert.AreEqual(avqGpu1.PackedIndexWords, avqGpu2.PackedIndexWords);
+
+            QualityMetrics qAvqCpu = ImageMetrics.Compute(plaid, AdaptiveVqBc1Encoder.Decode(avqCpu, 512, 512));
+            QualityMetrics qAvqGpu = ImageMetrics.Compute(plaid, AdaptiveVqBc1Encoder.Decode(avqGpu1, 512, 512));
+            Debug.Log($"[Phase18 AVQ GPU vs CPU] CPU={qAvqCpu.PsnrRgbDb:F2}dB ({avqCpu.EncodeTimeMs:F1}ms) | GPU={qAvqGpu.PsnrRgbDb:F2}dB ({avqGpu1.EncodeTimeMs:F1}ms) | diff={qAvqGpu.PsnrRgbDb - qAvqCpu.PsnrRgbDb:+0.00;-0.00}dB");
+            Assert.GreaterOrEqual(qAvqGpu.PsnrRgbDb, qAvqCpu.PsnrRgbDb - 0.5,
+                $"AVQ GPU PSNR ({qAvqGpu.PsnrRgbDb:F2}dB) dropped unexpectedly below CPU ({qAvqCpu.PsnrRgbDb:F2}dB)");
+
+            // 2. YCoCgResidual (Full S x 8 x 2 x G exact joint + 2-pass checkerboard boundary refine)
+            YCoCgResidualResult yCpu = YCoCgResidualEncoder.Encode(anime, 96, 128, 128, 131072, allowExtendedBudget: true);
+            YCoCgResidualResult yGpu1 = YCoCgResidualEncoder.Encode(anime, 96, 128, 128, 131072, allowExtendedBudget: true, gpuAccelerator: gpu);
+            YCoCgResidualResult yGpu2 = YCoCgResidualEncoder.Encode(anime, 96, 128, 128, 131072, allowExtendedBudget: true, gpuAccelerator: gpu);
+
+            Assert.AreEqual(yGpu1.TileHeaderWords, yGpu2.TileHeaderWords);
+            Assert.AreEqual(yGpu1.ShapeDictWords, yGpu2.ShapeDictWords);
+            Assert.AreEqual(yGpu1.GainDictWords, yGpu2.GainDictWords);
+            Assert.AreEqual(yGpu1.PackedBlockWords, yGpu2.PackedBlockWords);
+
+            QualityMetrics qYCpu = ImageMetrics.Compute(anime, YCoCgResidualEncoder.Decode(yCpu, 512, 512));
+            QualityMetrics qYGpu = ImageMetrics.Compute(anime, YCoCgResidualEncoder.Decode(yGpu1, 512, 512));
+            Debug.Log($"[Phase18 YCoCg GPU vs CPU] CPU={qYCpu.PsnrRgbDb:F2}dB ({yCpu.EncodeTimeMs:F1}ms) | GPU={qYGpu.PsnrRgbDb:F2}dB ({yGpu1.EncodeTimeMs:F1}ms) | diff={qYGpu.PsnrRgbDb - qYCpu.PsnrRgbDb:+0.00;-0.00}dB");
+            Assert.GreaterOrEqual(qYGpu.PsnrRgbDb, qYCpu.PsnrRgbDb - 0.5,
+                $"YCoCg GPU PSNR ({qYGpu.PsnrRgbDb:F2}dB) dropped unexpectedly below CPU ({qYCpu.PsnrRgbDb:F2}dB)");
+
+            // 3. Secondary Normal VQ-BC5 & Direct BC5
+            PackedNormalBc5Result nVqCpu = SecondarySlotEncoder.EncodeNormalBc5(normImg, 160, 420);
+            PackedNormalBc5Result nVqGpu1 = SecondarySlotEncoder.EncodeNormalBc5(normImg, 160, 420, gpuAccelerator: gpu);
+            PackedNormalBc5Result nVqGpu2 = SecondarySlotEncoder.EncodeNormalBc5(normImg, 160, 420, gpuAccelerator: gpu);
+            Assert.IsTrue(nVqGpu1.IsVq);
+            Assert.AreEqual(nVqGpu1.BlockWords, nVqGpu2.BlockWords);
+            Assert.AreEqual(nVqGpu1.PackedIndexWords, nVqGpu2.PackedIndexWords);
+
+            PackedNormalBc5Result nDirCpu = SecondarySlotEncoder.EncodeNormalBc5(normImg, 64, 512);
+            PackedNormalBc5Result nDirGpu1 = SecondarySlotEncoder.EncodeNormalBc5(normImg, 64, 512, gpuAccelerator: gpu);
+            PackedNormalBc5Result nDirGpu2 = SecondarySlotEncoder.EncodeNormalBc5(normImg, 64, 512, gpuAccelerator: gpu);
+            Assert.IsFalse(nDirGpu1.IsVq);
+            Assert.AreEqual(nDirGpu1.BlockWords, nDirGpu2.BlockWords);
+            Assert.AreEqual(nDirCpu.BlockWords, nDirGpu1.BlockWords);
+
+            // 4. Secondary BlockBC1
+            BlockBC1Result bc1Cpu = BlockBC1Encoder.Encode(anime, 128, 16384);
+            BlockBC1Result bc1Gpu1 = BlockBC1Encoder.Encode(anime, 128, 16384, gpuAccelerator: gpu);
+            BlockBC1Result bc1Gpu2 = BlockBC1Encoder.Encode(anime, 128, 16384, gpuAccelerator: gpu);
+            Assert.AreEqual(bc1Gpu1.BlockWords, bc1Gpu2.BlockWords);
+            QualityMetrics qBc1Cpu = ImageMetrics.Compute(anime, BlockBC1Encoder.Decode(bc1Cpu, 512, 512));
+            QualityMetrics qBc1Gpu = ImageMetrics.Compute(anime, BlockBC1Encoder.Decode(bc1Gpu1, 512, 512));
+            Assert.GreaterOrEqual(qBc1Gpu.PsnrRgbDb, qBc1Cpu.PsnrRgbDb - 0.15,
+                $"BC1 GPU PSNR ({qBc1Gpu.PsnrRgbDb:F2}dB) diverged from CPU ({qBc1Cpu.PsnrRgbDb:F2}dB)");
+        }
+
+        [Test]
+        public void Phase18_GpuCompute_ZeroComputeBufferLeaks_BackendSwitching_AndAutomaticCpuFallback()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            Texture2D texPlaid = CreateTexture(ProceduralTextureFactory.CreatePlaidPattern(512), "P18LeakPlaid");
+            Texture2D texAnime = CreateTexture(ProceduralTextureFactory.CreateAnimeCostumePattern(512), "P18LeakAnime");
+            Texture2D texNorm = CreateNormalTexture(128, "P18LeakNorm");
+            Mesh quad = CreateUnityQuadMesh(8, "P18LeakQuad");
+
+            var leakLogs = new List<string>();
+            Application.LogCallback onLog = (cond, stack, type) =>
+            {
+                if (!string.IsNullOrEmpty(cond) &&
+                    (cond.IndexOf("ComputeBuffer", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     cond.IndexOf("garbage collection", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    leakLogs.Add($"[{type}] {cond}");
+                }
+            };
+
+            Application.logMessageReceived += onLog;
+            try
+            {
+                GameObject BuildTestAvatar(string name, TexZeroEncodingBackend backend)
+                {
+                    var go = new GameObject(name);
+                    _createdObjects.Add(go);
+                    Material m1 = CreateLilMaterial(lilOpaque, name + "_AvqMat", texPlaid);
+                    m1.SetFloat("_UseBumpMap", 1f);
+                    m1.SetTexture("_BumpMap", texNorm);
+                    Material m2 = CreateLilMaterial(lilOpaque, name + "_ResMat", texAnime);
+                    AddQuadChild(go, "Part1", quad, m1);
+                    AddQuadChild(go, "Part2", quad, m2);
+
+                    var opt = go.AddComponent<TexZeroAvatarOptimizer>();
+                    opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                    opt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+                    opt.DataTexBudget = TexZeroDataTexBudget.Budget128KB;
+                    opt.EncodingBackend = backend;
+                    return go;
+                }
+
+                // 1. Run GPU Auto build + verify BuildReport backend name & breakdown
+                TexZeroEncodingCache.Clear();
+                GameObject avGpu1 = BuildTestAvatar("P18AvGpu1", TexZeroEncodingBackend.Auto);
+                AvatarProcessor.ProcessAvatar(avGpu1);
+                TexZeroBuildReport repGpu1 = TexZeroPlugin.LastBuildReport;
+                Assert.IsNotNull(repGpu1);
+                Assert.AreEqual(2, repGpu1.ConvertedMaterials);
+                Assert.Greater(repGpu1.TotalEncodeBreakdown.TotalEncodeMs, 0.0);
+
+                if (UnityComputeGpuAccelerator.Instance.IsAvailable)
+                {
+                    Assert.IsTrue(repGpu1.UsedGpuCompute);
+                    Assert.IsTrue(repGpu1.EncodingBackendName.StartsWith("GPU Compute", StringComparison.Ordinal));
+
+                    // Run a second cold GPU build and assert 100% byte-identical DataTextures
+                    TexZeroEncodingCache.Clear();
+                    GameObject avGpu2 = BuildTestAvatar("P18AvGpu2", TexZeroEncodingBackend.GpuCompute);
+                    AvatarProcessor.ProcessAvatar(avGpu2);
+
+                    var r1 = avGpu1.GetComponentsInChildren<Renderer>();
+                    var r2 = avGpu2.GetComponentsInChildren<Renderer>();
+                    for (int i = 0; i < r1.Length; i++)
+                    {
+                        var dt1 = r1[i].sharedMaterial.GetTexture("_TZ_DataTex") as Texture2D;
+                        var dt2 = r2[i].sharedMaterial.GetTexture("_TZ_DataTex") as Texture2D;
+                        Assert.IsNotNull(dt1);
+                        Assert.IsNotNull(dt2);
+                        Assert.AreEqual(dt1.GetRawTextureData(), dt2.GetRawTextureData(),
+                            $"DataTex #{i} was not 100% byte-identical across 2 consecutive GPU runs!");
+                    }
+
+                    // 2. Switch to CpuDeterministic WITHOUT clearing cache -> must NOT serve stale GPU blob!
+                    GameObject avCpu = BuildTestAvatar("P18AvCpu", TexZeroEncodingBackend.CpuDeterministic);
+                    AvatarProcessor.ProcessAvatar(avCpu);
+                    TexZeroBuildReport repCpu = TexZeroPlugin.LastBuildReport;
+                    Assert.IsFalse(repCpu.UsedGpuCompute);
+                    Assert.AreEqual(TexZeroGpuAcceleratorRegistry.CpuBackendDisplayName, repCpu.EncodingBackendName);
+                }
+
+                // 3. Simulate unavailable GPU (like -nographics): Auto falls back silently, GpuCompute logs warning & falls back safely!
+                UnityComputeGpuAccelerator.DiagnosticForceUnavailable = true;
+                try
+                {
+                    TexZeroEncodingCache.Clear();
+                    GameObject avAutoFb = BuildTestAvatar("P18AutoFallback", TexZeroEncodingBackend.Auto);
+                    AvatarProcessor.ProcessAvatar(avAutoFb);
+                    Assert.IsFalse(TexZeroPlugin.LastBuildReport.UsedGpuCompute);
+                    Assert.AreEqual(TexZeroGpuAcceleratorRegistry.CpuBackendDisplayName, TexZeroPlugin.LastBuildReport.EncodingBackendName);
+                    Assert.AreEqual(2, TexZeroPlugin.LastBuildReport.ConvertedMaterials);
+
+                    TexZeroEncodingCache.Clear();
+                    LogAssert.Expect(LogType.Warning, new System.Text.RegularExpressions.Regex("EncodingBackend=GpuCompute.*falling back"));
+                    GameObject avForceFb = BuildTestAvatar("P18GpuFallback", TexZeroEncodingBackend.GpuCompute);
+                    AvatarProcessor.ProcessAvatar(avForceFb);
+                    Assert.IsFalse(TexZeroPlugin.LastBuildReport.UsedGpuCompute);
+                    Assert.AreEqual(TexZeroGpuAcceleratorRegistry.CpuBackendDisplayName, TexZeroPlugin.LastBuildReport.EncodingBackendName);
+                    Assert.AreEqual(2, TexZeroPlugin.LastBuildReport.ConvertedMaterials);
+                }
+                finally
+                {
+                    UnityComputeGpuAccelerator.DiagnosticForceUnavailable = false;
+                }
+
+                // Force GC to surface any unreleased ComputeBuffer finalizer warnings!
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                Assert.AreEqual(0, leakLogs.Count, "Detected ComputeBuffer / GC leak warnings:\n" + string.Join("\n", leakLogs));
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
+            }
+        }
+
+        [Test]
+        public void Phase18_PrefabSerialization_AndPreviewSignature_PreserveEncodingBackend()
+        {
+            var go = new GameObject("P18PrefabSer");
+            _createdObjects.Add(go);
+            var opt = go.AddComponent<TexZeroAvatarOptimizer>();
+            opt.EncodingBackend = TexZeroEncodingBackend.GpuCompute;
+
+            string prefabPath = TempAssetDir + "/P18EncodingBackendPrefab.prefab";
+            Directory.CreateDirectory(TempAssetDir);
+            PrefabUtility.SaveAsPrefabAsset(go, prefabPath);
+            try
+            {
+                GameObject loaded = AssetDatabase.LoadAssetAtPath<GameObject>(prefabPath);
+                Assert.IsNotNull(loaded);
+                var optLoaded = loaded.GetComponent<TexZeroAvatarOptimizer>();
+                Assert.IsNotNull(optLoaded);
+                Assert.AreEqual(TexZeroEncodingBackend.GpuCompute, optLoaded.EncodingBackend);
+
+                // Verify TexZeroPreviewFilter detects EncodingBackend changes via BuildOptimizerConfigSignature
+                var sigMethod = typeof(TexZeroPreviewFilter).GetMethod(
+                    "BuildOptimizerConfigSignature",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                Assert.IsNotNull(sigMethod);
+                opt.EncodingBackend = TexZeroEncodingBackend.Auto;
+                string sAuto = (string)sigMethod.Invoke(null, new object[] { opt });
+                opt.EncodingBackend = TexZeroEncodingBackend.GpuCompute;
+                string sGpu = (string)sigMethod.Invoke(null, new object[] { opt });
+                opt.EncodingBackend = TexZeroEncodingBackend.CpuDeterministic;
+                string sCpu = (string)sigMethod.Invoke(null, new object[] { opt });
+                Assert.AreNotEqual(sAuto, sGpu);
+                Assert.AreNotEqual(sGpu, sCpu);
+            }
+            finally
+            {
+                AssetDatabase.DeleteAsset(prefabPath);
             }
         }
     }
