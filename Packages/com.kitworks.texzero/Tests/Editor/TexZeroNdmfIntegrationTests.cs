@@ -3692,6 +3692,7 @@ namespace KitWorks.TexZero.Tests
                 optDt.CrispEdgeStrength = 0.85f;
                 optDt.CrispEdgeThreshold = 0.12f;
                 optDt.EncodingBackend = TexZeroEncodingBackend.CpuDeterministic;
+                optDt.RuntimeLodOptimization = false; // Exact legacy Baked 60KB 0-Diff parity mode
 
                 TexZeroEncodingCache.Clear();
                 AvatarProcessor.ProcessAvatar(avDt);
@@ -3822,7 +3823,7 @@ namespace KitWorks.TexZero.Tests
             Assert.AreEqual(0, TexZeroPlugin.LastBuildReport.FallbackMaterials);
             Assert.AreEqual("TexZero/lilToon", smrFace.sharedMaterial.shader.name);
             Assert.AreEqual(TexZeroShaderModeId.Tex2DCrispEdge, Mathf.RoundToInt(smrFace.sharedMaterial.GetFloat("_TZ_Mode")));
-            Assert.AreEqual("TexZero/lilToonDataTex", rBody.sharedMaterial.shader.name);
+            AssertIsDataTexCoreShader(rBody.sharedMaterial.shader.name, LilToonRenderVariant.Opaque);
             Assert.IsNotNull(rBody.sharedMaterial.GetTexture("_TZ_DataTex"));
         }
 
@@ -3918,7 +3919,7 @@ namespace KitWorks.TexZero.Tests
 #if UNITY_2022_1_OR_NEWER
             Assert.IsFalse(outPc.isVariant);
 #endif
-            Assert.AreEqual("TexZero/lilToonDataTexOutline", outPc.shader.name);
+            AssertIsDataTexCoreShader(outPc.shader.name, LilToonRenderVariant.OpaqueOutline);
             Assert.IsNotNull(outPc.GetTexture("_TZ_DataTex"));
             Assert.IsNull(outPc.GetTexture("_MainTex"));
             Assert.AreEqual(1f, outPc.GetFloat("_UseMain2ndTex"), 1e-4f);
@@ -4079,12 +4080,12 @@ namespace KitWorks.TexZero.Tests
 
             TexZeroBuildReport rep = TexZeroPlugin.LastBuildReport;
             Assert.IsNotNull(rep);
-            Assert.AreEqual("TexZero/lilToonDataTex", rStd.sharedMaterial.shader.name);
+            AssertIsDataTexCoreShader(rStd.sharedMaterial.shader.name, LilToonRenderVariant.Opaque);
             Assert.IsNotNull(rStd.sharedMaterial.GetTexture("_TZ_DataTex"));
 
             if (rMultiStd != null)
             {
-                Assert.AreEqual("TexZero/lilToonDataTexOutline", rMultiStd.sharedMaterial.shader.name);
+                AssertIsDataTexCoreShader(rMultiStd.sharedMaterial.shader.name, LilToonRenderVariant.OpaqueOutline);
                 AssertUntouchedByTexZero(matMultiFur, rMultiFur.sharedMaterial);
                 AssertUntouchedByTexZero(matMultiRef, rMultiRef.sharedMaterial);
                 AssertUntouchedByTexZero(matMultiGem, rMultiGem.sharedMaterial);
@@ -4180,9 +4181,9 @@ namespace KitWorks.TexZero.Tests
             Material tzEye = rEye.sharedMaterial;
             Material tzAura = rAura.sharedMaterial;
 
-            Assert.AreEqual("TexZero/lilToonDataTex", tzBangs.shader.name);
-            Assert.AreEqual("TexZero/lilToonDataTexTransparent", tzEye.shader.name);
-            Assert.AreEqual("TexZero/lilToonDataTexTransparent", tzAura.shader.name);
+            AssertIsDataTexCoreShader(tzBangs.shader.name, LilToonRenderVariant.Opaque);
+            AssertIsDataTexCoreShader(tzEye.shader.name, LilToonRenderVariant.Transparent);
+            AssertIsDataTexCoreShader(tzAura.shader.name, LilToonRenderVariant.Transparent);
 
             // Verify every Stencil, Blend, Cull, ZWrite, ZTest, and RenderQueue property is 100% preserved!
             Assert.AreEqual(17, Mathf.RoundToInt(tzBangs.GetFloat("_StencilRef")));
@@ -4390,11 +4391,11 @@ namespace KitWorks.TexZero.Tests
             Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matParallax && x.SkipCode == "SkippedUnsupportedLilFeature(Parallax)"));
             Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.Material == matAniso && x.SkipCode == "SkippedUnsupportedLilFeature(Anisotropy)"));
 
-            // Opt-in override converted cleanly
-            Assert.AreEqual("TexZero/lilToonDataTex", rParallaxForce.sharedMaterial.shader.name);
+            // Opt-in override converted cleanly (no Full-only feature -> Core shader)
+            AssertIsDataTexCoreShader(rParallaxForce.sharedMaterial.shader.name, LilToonRenderVariant.Opaque);
 
             // Supported UV Scroll converted WITHOUT UV Repack / Crop
-            Assert.AreEqual("TexZero/lilToonDataTex", rScroll.sharedMaterial.shader.name);
+            AssertIsDataTexCoreShader(rScroll.sharedMaterial.shader.name, LilToonRenderVariant.Opaque);
             Assert.AreEqual(0.5f, rScroll.sharedMaterial.GetVector("_MainTex_ScrollRotate").x, 1e-4f);
             TexZeroMaterialReportEntry scrollEntry = rep.Entries.Find(e => e.MaterialName.StartsWith("Mat_UvScroll", StringComparison.Ordinal));
             Assert.IsNotNull(scrollEntry);
@@ -4402,7 +4403,7 @@ namespace KitWorks.TexZero.Tests
             Assert.IsFalse(scrollEntry.UsedActiveUvCrop, "UV Scroll material MUST NOT use Active-UV Crop!");
 
             // Supported Main2nd UV3 converted WITHOUT UV3 collision
-            Assert.AreEqual("TexZero/lilToonDataTex", rUv3.sharedMaterial.shader.name);
+            AssertIsDataTexCoreShader(rUv3.sharedMaterial.shader.name, LilToonRenderVariant.Opaque);
             TexZeroMaterialReportEntry uv3Entry = rep.Entries.Find(e => e.MaterialName.StartsWith("Mat_Main2ndUv3", StringComparison.Ordinal));
             Assert.IsNotNull(uv3Entry);
             Assert.IsFalse(uv3Entry.UsedUvRepack, "UV3-occupied material with active UV0 Main2nd MUST disable UV Repack!");
@@ -4515,10 +4516,10 @@ namespace KitWorks.TexZero.Tests
             Assert.IsTrue(rep.SkippedMaterials.Exists(x => x.SkipCode == "SkippedEffectRenderer(LineRenderer)"));
 
             // Eligible mesh renderers (including Body that shared matShared, handheld prop, and inactive alt outfit) MUST convert!
-            Assert.AreEqual("TexZero/lilToonDataTex", bodySmr.sharedMaterial.shader.name);
+            AssertIsDataTexCoreShader(bodySmr.sharedMaterial.shader.name, LilToonRenderVariant.Opaque);
             Assert.AreNotSame(psSharedRend.sharedMaterial, bodySmr.sharedMaterial);
-            Assert.AreEqual("TexZero/lilToonDataTex", rProp.sharedMaterial.shader.name);
-            Assert.AreEqual("TexZero/lilToonDataTex", altSmr.sharedMaterial.shader.name);
+            AssertIsDataTexCoreShader(rProp.sharedMaterial.shader.name, LilToonRenderVariant.Opaque);
+            AssertIsDataTexCoreShader(altSmr.sharedMaterial.shader.name, LilToonRenderVariant.Opaque);
             Assert.IsFalse(altOutfitGo.activeSelf, "Inactive outfit active state must remain preserved!");
 
             // Animator material-swapped shirt MUST remain protected!
@@ -4574,7 +4575,7 @@ namespace KitWorks.TexZero.Tests
             Assert.AreEqual(1, rep.Entries.Count);
             Assert.AreEqual(TexZeroMode.YCoCgResidualDataTex, rep.Entries[0].AppliedMode,
                 $"Expected pastel porcelain face to route to YCoCgResidualDataTex, got {rep.Entries[0].AppliedMode} ({rep.Entries[0].Note})");
-            Assert.AreEqual("TexZero/lilToonDataTex", rFace.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexYCoCg", rFace.sharedMaterial.shader.name);
         }
 
         private static void AssertUntouchedByTexZero(Material original, Material actual)
@@ -5017,7 +5018,7 @@ namespace KitWorks.TexZero.Tests
             TexZeroEncodingCache.Clear();
             AvatarProcessor.ProcessAvatar(avDt);
 
-            Assert.AreEqual("TexZero/lilToonDataTex", rDt.sharedMaterial.shader.name);
+            AssertIsDataTexCoreShader(rDt.sharedMaterial.shader.name, LilToonRenderVariant.Opaque);
             Assert.IsNotNull(rDt.sharedMaterial.GetTexture("_MainColorAdjustMask"), "_MainColorAdjustMask MUST be preserved!");
 
             RgbaImage imgRef = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, refMat, 256);
@@ -5078,7 +5079,7 @@ namespace KitWorks.TexZero.Tests
                 AvatarProcessor.ProcessAvatar(av);
 
                 Material conv = r.sharedMaterial;
-                Assert.AreEqual("TexZero/lilToonDataTex", conv.shader.name);
+                AssertIsDataTexCoreShader(conv.shader.name, LilToonRenderVariant.Opaque);
                 AssertZeroShaderErrorsAndWarnings(conv.shader);
                 var dtTex = conv.GetTexture("_TZ_DataTex") as Texture2D;
                 Assert.IsNotNull(dtTex, $"{tag}: _TZ_DataTex must be assigned!");
@@ -5849,6 +5850,319 @@ namespace KitWorks.TexZero.Tests
             finally
             {
                 UnityComputeGpuAccelerator.DiagnosticForceUnavailable = false;
+            }
+        }
+
+        private static void AssertIsDataTexCoreShader(string actualShaderName, LilToonRenderVariant expectedVariant)
+        {
+            string expectedAvq = TexZeroLilToonPolicy.GetDataTexShaderName(expectedVariant, DataTexShaderTier.AvqCore);
+            string expectedYcocg = TexZeroLilToonPolicy.GetDataTexShaderName(expectedVariant, DataTexShaderTier.YCoCgCore);
+            Assert.IsTrue(
+                string.Equals(actualShaderName, expectedAvq, StringComparison.Ordinal) ||
+                string.Equals(actualShaderName, expectedYcocg, StringComparison.Ordinal),
+                $"Expected Core DataTex shader '{expectedAvq}' or '{expectedYcocg}', got '{actualShaderName}'");
+        }
+
+        [Test]
+        public void Phase20_All24FixedShaders_ExistZeroErrorsZeroWarnings_68Variants_AndFastWarmFxc()
+        {
+            LilToonRenderVariant[] variants =
+            {
+                LilToonRenderVariant.Opaque,
+                LilToonRenderVariant.OpaqueOutline,
+                LilToonRenderVariant.Cutout,
+                LilToonRenderVariant.CutoutOutline,
+                LilToonRenderVariant.Transparent,
+                LilToonRenderVariant.TransparentOutline
+            };
+            DataTexShaderTier[] tiers = { DataTexShaderTier.Full, DataTexShaderTier.AvqCore, DataTexShaderTier.YCoCgCore };
+
+            // 1. All 6 Fixed + 18 DataTex (6 Full + 6 AvqCore + 6 YCoCgCore) = 24 fixed shaders exist with 0 error / 0 warning!
+            int checkedCount = 0;
+            foreach (LilToonRenderVariant v in variants)
+            {
+                Shader fixedSh = TexZeroShaderResolver.FindFixedShader(v);
+                Assert.IsNotNull(fixedSh, $"Missing Fixed shader for {v}");
+                AssertZeroShaderErrorsAndWarnings(fixedSh);
+                checkedCount++;
+            }
+            foreach (DataTexShaderTier tier in tiers)
+            {
+                foreach (LilToonRenderVariant v in variants)
+                {
+                    Shader dtSh = TexZeroShaderResolver.FindDataTexShader(v, tier);
+                    Assert.IsNotNull(dtSh, $"Missing DataTex shader for {tier}/{v}");
+                    Assert.AreEqual(TexZeroLilToonPolicy.GetDataTexShaderName(v, tier), dtSh.name);
+                    AssertZeroShaderErrorsAndWarnings(dtSh);
+                    checkedCount++;
+                }
+            }
+            Assert.AreEqual(24, checkedCount);
+
+            // 2. Verify 68 stripped variants (+0) and fast Warm FXC (< 3.0s) for AvqCore & YCoCgCore TransparentOutline
+            DataTexShaderTier[] bundleTiers = { DataTexShaderTier.AvqCore, DataTexShaderTier.YCoCgCore, DataTexShaderTier.Full };
+            bool prevStrip = TexZeroShaderVariantStripper.Enabled;
+            bool prevLowAdd = TexZeroShaderVariantStripper.StripLowPriorityAddVariants;
+            string tempOut = Path.Combine(Path.GetTempPath(), "TexZeroP20FxcTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempOut);
+            try
+            {
+                TexZeroShaderVariantStripper.Enabled = true;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = true;
+
+                foreach (DataTexShaderTier tier in bundleTiers)
+                {
+                    Shader sh = TexZeroShaderResolver.FindDataTexShader(LilToonRenderVariant.TransparentOutline, tier);
+                    string path = AssetDatabase.GetAssetPath(sh);
+                    Assert.IsFalse(string.IsNullOrEmpty(path));
+
+                    // Warm once then time warm FXC build
+                    for (int pass = 0; pass < 2; pass++)
+                    {
+                        TexZeroShaderVariantStripper.ResetStats();
+                        string abName = $"p20_{tier.ToString().ToLowerInvariant()}_p{pass}.ab";
+                        var builds = new[] { new AssetBundleBuild { assetBundleName = abName, assetNames = new[] { path } } };
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        BuildPipeline.BuildAssetBundles(
+                            tempOut, builds,
+                            BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle,
+                            EditorUserBuildSettings.activeBuildTarget);
+                        sw.Stop();
+
+                        if (pass == 1)
+                        {
+                            long abBytes = new FileInfo(Path.Combine(tempOut, abName)).Length;
+                            int remVars = TexZeroShaderVariantStripper.LastBuildRemainingVariants;
+                            Debug.Log($"[Phase20 ShaderAB] {sh.name}: WarmFXC={sw.Elapsed.TotalSeconds:F2}s | Variants={remVars} | AB(LZ4)={abBytes / 1024.0:F1} KB");
+                            Assert.AreEqual(68, remVars, $"{sh.name} must keep exact 68 stripped variants (+0), got {remVars}");
+                            Assert.Less(sw.Elapsed.TotalSeconds, 3.0, $"{sh.name} Warm FXC must stay < 3.0s, took {sw.Elapsed.TotalSeconds:F2}s");
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                TexZeroShaderVariantStripper.Enabled = prevStrip;
+                TexZeroShaderVariantStripper.StripLowPriorityAddVariants = prevLowAdd;
+                if (Directory.Exists(tempOut)) Directory.Delete(tempOut, true);
+            }
+        }
+
+        [Test]
+        public void Phase20_CoreFullAutoRouting_PromotesSpecialAndAnimatedFeaturesToFull_AndCoreForPlainMaterials()
+        {
+            Shader lilOut = Shader.Find("Hidden/lilToonOutline");
+            Shader lilTransOut = Shader.Find("Hidden/lilToonTransparentOutline");
+            Assert.IsNotNull(lilOut);
+            Assert.IsNotNull(lilTransOut);
+
+            Texture2D gradTex = CreateTexture(ProceduralTextureFactory.CreateSmoothGradient(256), "P20Grad");
+            Texture2D plaidTex = CreateTexture(ProceduralTextureFactory.CreatePlaidPattern(256), "P20Plaid");
+            Texture2D maskTex = CreateTexture(CreateSolidRgba(32, new Float4(0.5f, 0.5f, 0.5f, 1f)), "P20Mask");
+            Mesh quad = CreateUnityQuadMesh(4, "P20RouteQuad");
+
+            var av = new GameObject("P20RouteAvatar");
+            _createdObjects.Add(av);
+
+            // Plain YCoCg & AVQ -> Core
+            Material mPlainY = CreateLilMaterial(lilOut, "P20PlainY", gradTex);
+            Material mPlainA = CreateLilMaterial(lilTransOut, "P20PlainA", plaidTex);
+
+            // Special / 2nd-layer active -> Full
+            Material mGlitter = CreateLilMaterial(lilTransOut, "P20Glitter", plaidTex);
+            mGlitter.SetFloat("_UseGlitter", 1f);
+
+            Material mDissolve = CreateLilMaterial(lilOut, "P20Dissolve", plaidTex);
+            mDissolve.SetVector("_DissolveParams", new Vector4(1f, 0f, 0.5f, 0.1f));
+
+            Material mLayerDis = CreateLilMaterial(lilOut, "P20LayerDis", gradTex);
+            mLayerDis.SetFloat("_UseMain2ndTex", 1f);
+            mLayerDis.SetTexture("_Main2ndTex", maskTex);
+            mLayerDis.SetVector("_Main2ndDissolveParams", new Vector4(1f, 0f, 0.5f, 0.1f));
+
+            Material mAudio = CreateLilMaterial(lilOut, "P20Audio", gradTex);
+            mAudio.SetFloat("_UseAudioLink", 1f);
+
+            Material mBump2 = CreateLilMaterial(lilOut, "P20Bump2", plaidTex);
+            mBump2.SetFloat("_UseBump2ndMap", 1f);
+            mBump2.SetTexture("_Bump2ndMap", maskTex);
+
+            Material mMc2 = CreateLilMaterial(lilOut, "P20MatCap2", gradTex);
+            mMc2.SetFloat("_UseMatCap2nd", 1f);
+            mMc2.SetTexture("_MatCap2ndTex", maskTex);
+
+            Material mEmi2 = CreateLilMaterial(lilOut, "P20Emi2", gradTex);
+            mEmi2.SetFloat("_UseEmission2nd", 1f);
+            mEmi2.SetTexture("_Emission2ndMap", maskTex);
+
+            // Animated Glitter (off in material, toggled by FX Animator!) -> Full
+            Material mAnimGlit = CreateLilMaterial(lilOut, "P20AnimGlit", plaidTex);
+            mAnimGlit.SetFloat("_UseGlitter", 0f);
+
+            Renderer rPlainY = AddQuadChild(av, "PlainY", quad, mPlainY);
+            Renderer rPlainA = AddQuadChild(av, "PlainA", quad, mPlainA);
+            Renderer rGlitter = AddQuadChild(av, "Glitter", quad, mGlitter);
+            Renderer rDissolve = AddQuadChild(av, "Dissolve", quad, mDissolve);
+            Renderer rLayerDis = AddQuadChild(av, "LayerDis", quad, mLayerDis);
+            Renderer rAudio = AddQuadChild(av, "Audio", quad, mAudio);
+            Renderer rBump2 = AddQuadChild(av, "Bump2", quad, mBump2);
+            Renderer rMc2 = AddQuadChild(av, "Mc2", quad, mMc2);
+            Renderer rEmi2 = AddQuadChild(av, "Emi2", quad, mEmi2);
+            Renderer rAnimGlit = AddQuadChild(av, "AnimGlit", quad, mAnimGlit);
+
+            // Attach FX Animator clip animating material._UseGlitter on AnimGlit
+            var clip = new AnimationClip { name = "P20GlitterToggleClip" };
+            var curve = AnimationCurve.Linear(0f, 0f, 1f, 1f);
+            clip.SetCurve("AnimGlit", typeof(MeshRenderer), "material._UseGlitter", curve);
+            _createdObjects.Add(clip);
+            var ctrl = new UnityEditor.Animations.AnimatorController { name = "P20Ctrl" };
+            ctrl.AddLayer("Base");
+            var state = ctrl.layers[0].stateMachine.AddState("Toggle");
+            state.motion = clip;
+            _createdObjects.Add(ctrl);
+            var anim = av.AddComponent<Animator>();
+            anim.runtimeAnimatorController = ctrl;
+
+            var opt = av.AddComponent<TexZeroAvatarOptimizer>();
+            opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            opt.DefaultMainTexMode = TexZeroMode.AutoHybridDataTex;
+            opt.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+            opt.RuntimeLodOptimization = true;
+
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(av);
+
+            Assert.AreEqual("TexZero/lilToonDataTexYCoCgOutline", rPlainY.sharedMaterial.shader.name);
+            Assert.AreEqual(1f, rPlainY.sharedMaterial.GetFloat("_TZ_RuntimeLodOpt"), 1e-4f);
+            Assert.AreEqual("TexZero/lilToonDataTexAvqTransparentOutline", rPlainA.sharedMaterial.shader.name);
+            Assert.AreEqual(1f, rPlainA.sharedMaterial.GetFloat("_TZ_RuntimeLodOpt"), 1e-4f);
+
+            Assert.AreEqual("TexZero/lilToonDataTexTransparentOutline", rGlitter.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexOutline", rDissolve.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexOutline", rLayerDis.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexOutline", rAudio.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexOutline", rBump2.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexOutline", rMc2.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexOutline", rEmi2.sharedMaterial.shader.name);
+            Assert.AreEqual("TexZero/lilToonDataTexOutline", rAnimGlit.sharedMaterial.shader.name);
+
+            // RuntimeLodOptimization = false routes plain materials to Full shader with _TZ_RuntimeLodOpt = 0!
+            var avOff = new GameObject("P20LodOffAvatar");
+            _createdObjects.Add(avOff);
+            Renderer rOff = AddQuadChild(avOff, "PlainOff", quad, CreateLilMaterial(lilOut, "P20PlainOff", plaidTex));
+            var optOff = avOff.AddComponent<TexZeroAvatarOptimizer>();
+            optOff.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+            optOff.DefaultMainTexMode = TexZeroMode.AdaptiveVqBc1DataTex;
+            optOff.DataTexBudget = TexZeroDataTexBudget.Budget60KB;
+            optOff.RuntimeLodOptimization = false;
+            TexZeroEncodingCache.Clear();
+            AvatarProcessor.ProcessAvatar(avOff);
+
+            Assert.AreEqual("TexZero/lilToonDataTexOutline", rOff.sharedMaterial.shader.name);
+            Assert.AreEqual(0f, rOff.sharedMaterial.GetFloat("_TZ_RuntimeLodOpt"), 1e-4f);
+        }
+
+        [Test]
+        public void Phase20_FarDistanceLod_PreservesCloseupQuality_ImprovesFarMinification_AndZeroLeaks()
+        {
+            Shader lilOpaque = Shader.Find("lilToon");
+            Assert.IsNotNull(lilOpaque);
+
+            var leakLogs = new List<string>();
+            Application.LogCallback onLog = (cond, stack, type) =>
+            {
+                if (cond != null && (cond.IndexOf("GarbageCollector disposing of ComputeBuffer", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     cond.IndexOf("Releasing render texture", StringComparison.OrdinalIgnoreCase) >= 0))
+                    leakLogs.Add(cond);
+            };
+            Application.logMessageReceived += onLog;
+            try
+            {
+                RgbaImage srcImg = ProceduralTextureFactory.CreatePlaidPattern(1024);
+                Texture2D srcTex = CreateTexture(srcImg, "P20LodPlaid1024");
+                // Real VRChat reference texture with hardware mipmaps + trilinear filtering!
+                var refMipTex = new Texture2D(srcImg.Width, srcImg.Height, TextureFormat.RGBA32, true, false)
+                {
+                    name = "P20LodRefMip1024",
+                    filterMode = FilterMode.Trilinear,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                var refCols = new Color[srcImg.Width * srcImg.Height];
+                for (int i = 0; i < refCols.Length; i++)
+                {
+                    int o = i * 4;
+                    refCols[i] = new Color(srcImg.Pixels[o], srcImg.Pixels[o + 1], srcImg.Pixels[o + 2], srcImg.Pixels[o + 3]);
+                }
+                refMipTex.SetPixels(refCols);
+                refMipTex.Apply(true, false);
+                _createdObjects.Add(refMipTex);
+
+                Mesh quad = CreateUnityQuadMesh(4, "P20LodQuad");
+
+                Material refMat = CreateLilMaterial(lilOpaque, "P20LodRef", refMipTex);
+                refMat.SetFloat("_AsUnlit", 1f);
+                // Hardware-mipmapped 1/8x far minification (128px) and 4x close-up (256px window = 1/4 UV)
+                RgbaImage refClose = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, refMat, 256, Vector2.zero, 0.25f);
+                RgbaImage refFar = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, refMat, 128);
+
+                var modes = new (string tag, TexZeroMode mode, string expectedCore)[]
+                {
+                    ("YCoCg", TexZeroMode.YCoCgResidualDataTex, "TexZero/lilToonDataTexYCoCg"),
+                    ("AVQ",   TexZeroMode.AdaptiveVqBc1DataTex, "TexZero/lilToonDataTexAvq")
+                };
+
+                foreach (var m in modes)
+                {
+                    Material BuildMat(bool lodOn)
+                    {
+                        var av = new GameObject($"P20Lod_{m.tag}_{lodOn}");
+                        _createdObjects.Add(av);
+                        Material mat = CreateLilMaterial(lilOpaque, $"P20LodMat_{m.tag}_{lodOn}", srcTex);
+                        mat.SetFloat("_AsUnlit", 1f);
+                        Renderer r = AddQuadChild(av, "Q", quad, mat);
+                        var opt = av.AddComponent<TexZeroAvatarOptimizer>();
+                        opt.ApplyProfileDefaultsToCustomFields(TexZeroOptimizationProfile.ExtremeZeroTex);
+                        opt.DefaultMainTexMode = m.mode;
+                        opt.DataTexBudget = TexZeroDataTexBudget.Budget256KB;
+                        opt.DefaultBlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA;
+                        opt.EnableImportanceUvRepack = false;
+                        opt.GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad;
+                        opt.EnableCrispColorBoundary = true;
+                        opt.CrispBoundaryVersion = TexZeroCrispBoundaryVersion.V2_DualDiagLineart;
+                        opt.RuntimeLodOptimization = lodOn;
+                        TexZeroEncodingCache.Clear();
+                        AvatarProcessor.ProcessAvatar(av);
+                        return r.sharedMaterial;
+                    }
+
+                    Material matOff = BuildMat(false);
+                    Material matOn = BuildMat(true);
+                    Assert.AreEqual("TexZero/lilToonDataTex", matOff.shader.name);
+                    Assert.AreEqual(m.expectedCore, matOn.shader.name);
+
+                    RgbaImage offClose = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, matOff, 256, Vector2.zero, 0.25f);
+                    RgbaImage onClose = TexZeroBenchmarkRunner.RenderMeshWithMaterialZoom(quad, matOn, 256, Vector2.zero, 0.25f);
+                    RgbaImage offFar = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, matOff, 128);
+                    RgbaImage onFar = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, matOn, 128);
+
+                    double psnrOffClose = ImageMetrics.Compute(refClose, offClose).PsnrRgbDb;
+                    double psnrOnClose = ImageMetrics.Compute(refClose, onClose).PsnrRgbDb;
+                    double psnrOffFar = ImageMetrics.Compute(refFar, offFar).PsnrRgbDb;
+                    double psnrOnFar = ImageMetrics.Compute(refFar, onFar).PsnrRgbDb;
+
+                    Debug.Log($"[Phase20 Far-LOD {m.tag}] Close4x: OFF={psnrOffClose:F2}dB -> ON={psnrOnClose:F2}dB ({psnrOnClose - psnrOffClose:+0.00;-0.00}dB) | Far128px: OFF={psnrOffFar:F2}dB -> ON={psnrOnFar:F2}dB ({psnrOnFar - psnrOffFar:+0.00;-0.00}dB)");
+                    Assert.GreaterOrEqual(psnrOnClose, psnrOffClose - 0.25, $"{m.tag} close-up PSNR degraded! OFF={psnrOffClose:F2} ON={psnrOnClose:F2}");
+                    Assert.Greater(psnrOnFar, psnrOffFar + 1.0, $"{m.tag} far-distance 128px minification PSNR must improve with Phase 20 Far-LOD! OFF={psnrOffFar:F2} ON={psnrOnFar:F2}");
+                }
+
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                Assert.AreEqual(0, leakLogs.Count, "Detected GPU resource leaks:\n" + string.Join("\n", leakLogs));
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
             }
         }
     }

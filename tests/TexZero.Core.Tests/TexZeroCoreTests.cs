@@ -3793,5 +3793,152 @@ namespace KitWorks.TexZero.Core.Tests
                 }
             }
         }
+
+        [Fact]
+        public void Phase20_DataTexShaderTier_AutoRoutesCoreForPlainMaterials_AndFullForSpecialFeatures()
+        {
+            // 1. Plain material (Core lilToon features: Shadow, Rim, MatCap 1st, Emission 1st, Main2nd/3rd, ScrollRotate, Stencil) -> Core tier
+            var plain = new TexZeroLilToonFeatureSnapshot
+            {
+                HasMainTexScrollRotate = true,
+                HasCustomStencil = true,
+                HasCustomBlendOrCull = true
+            };
+            Assert.False(TexZeroLilToonPolicy.RequiresFullDataTexTier(plain));
+            Assert.Equal(DataTexShaderTier.YCoCgCore, TexZeroLilToonPolicy.ResolveDataTexShaderTier(DataTexMainKind.YCoCgResidual1024, plain));
+            Assert.Equal(DataTexShaderTier.AvqCore, TexZeroLilToonPolicy.ResolveDataTexShaderTier(DataTexMainKind.AdaptiveVqBc1_1024, plain));
+            Assert.Equal(DataTexShaderTier.Full, TexZeroLilToonPolicy.ResolveDataTexShaderTier(DataTexMainKind.None, plain));
+
+            // 2. Every special or 2nd-layer feature (active OR Animator-controlled) promotes to Full tier!
+            var fullTriggers = new Action<TexZeroLilToonFeatureSnapshot>[]
+            {
+                s => s.UseGlitter = true,
+                s => s.GlitterAnimated = true,
+                s => s.UseDissolve = true,
+                s => s.DissolveAnimated = true,
+                s => s.UseMain2ndDissolve = true,
+                s => s.UseMain3rdDissolve = true,
+                s => s.UseAudioLink = true,
+                s => s.AudioLinkAnimated = true,
+                s => s.UseBump2ndMap = true,
+                s => s.Bump2ndAnimated = true,
+                s => s.UseMatCap2nd = true,
+                s => s.MatCap2ndAnimated = true,
+                s => s.UseEmission2nd = true,
+                s => s.Emission2ndAnimated = true
+            };
+            foreach (Action<TexZeroLilToonFeatureSnapshot> trigger in fullTriggers)
+            {
+                var snap = new TexZeroLilToonFeatureSnapshot();
+                trigger(snap);
+                Assert.True(TexZeroLilToonPolicy.RequiresFullDataTexTier(snap));
+                Assert.Equal(DataTexShaderTier.Full, TexZeroLilToonPolicy.ResolveDataTexShaderTier(DataTexMainKind.YCoCgResidual1024, snap));
+                Assert.Equal(DataTexShaderTier.Full, TexZeroLilToonPolicy.ResolveDataTexShaderTier(DataTexMainKind.AdaptiveVqBc1_1024, snap));
+            }
+
+            // 3. All 6 RenderVariants x 3 Tiers = 18 DataTex shader names are unique and pass shader eligibility!
+            var seenNames = new HashSet<string>(StringComparer.Ordinal);
+            LilToonRenderVariant[] allVariants =
+            {
+                LilToonRenderVariant.Opaque,
+                LilToonRenderVariant.OpaqueOutline,
+                LilToonRenderVariant.Cutout,
+                LilToonRenderVariant.CutoutOutline,
+                LilToonRenderVariant.Transparent,
+                LilToonRenderVariant.TransparentOutline
+            };
+            DataTexShaderTier[] allTiers = { DataTexShaderTier.Full, DataTexShaderTier.AvqCore, DataTexShaderTier.YCoCgCore };
+            foreach (DataTexShaderTier tier in allTiers)
+            {
+                foreach (LilToonRenderVariant v in allVariants)
+                {
+                    string name = TexZeroLilToonPolicy.GetDataTexShaderName(v, tier);
+                    Assert.True(seenNames.Add(name), $"Duplicate DataTex shader name: {name}");
+                    TexZeroShaderEligibilityResult elig = TexZeroLilToonPolicy.EvaluateShaderEligibility(name);
+                    Assert.True(elig.IsEligible, $"Expected '{name}' to be eligible!");
+                    Assert.Equal(v, elig.RenderVariant);
+                }
+            }
+            Assert.Equal(18, seenNames.Count);
+        }
+
+        [Fact]
+        public void Phase20_AvqFarMipAreaBox_PacksDeterministicallyIntoMain2_WithoutAffectingPointDecodeParity()
+        {
+            RgbaImage plaid = ProceduralTextureFactory.CreatePlaidPattern(512);
+
+            // 1. Area-box downscale preserves global mean RGB accurately (true anti-aliased pre-filter!)
+            RgbaImage mip64 = plaid.CropAndResizeAreaBox(UvCropRect.Full, 64, 64);
+            Assert.Equal(64, mip64.Width);
+            Assert.Equal(64, mip64.Height);
+            double origMeanR = 0, origMeanG = 0, origMeanB = 0;
+            int origCount = plaid.Width * plaid.Height;
+            for (int i = 0; i < origCount; i++)
+            {
+                origMeanR += plaid.Pixels[i * 4 + 0];
+                origMeanG += plaid.Pixels[i * 4 + 1];
+                origMeanB += plaid.Pixels[i * 4 + 2];
+            }
+            origMeanR /= origCount; origMeanG /= origCount; origMeanB /= origCount;
+
+            double mipMeanR = 0, mipMeanG = 0, mipMeanB = 0;
+            int mipCount = mip64.Width * mip64.Height;
+            for (int i = 0; i < mipCount; i++)
+            {
+                mipMeanR += mip64.Pixels[i * 4 + 0];
+                mipMeanG += mip64.Pixels[i * 4 + 1];
+                mipMeanB += mip64.Pixels[i * 4 + 2];
+            }
+            mipMeanR /= mipCount; mipMeanG /= mipCount; mipMeanB /= mipCount;
+            Assert.True(Math.Abs(origMeanR - mipMeanR) < 1e-4 && Math.Abs(origMeanG - mipMeanG) < 1e-4 && Math.Abs(origMeanB - mipMeanB) < 1e-4,
+                $"Area-box mip must preserve exact global mean! Orig=({origMeanR:F4},{origMeanG:F4},{origMeanB:F4}) Mip=({mipMeanR:F4},{mipMeanG:F4},{mipMeanB:F4})");
+
+            // 2. BuildAvqFarMip -> deterministic packing into blob.Main2 + bit-exact point decode parity
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(plaid, 512, maxConstantBytes: 56000, useD4Symmetry: true);
+            BlockBC1Result farMip1 = TexZeroDataTexturePacker.BuildAvqFarMip(plaid, UvCropRect.Full, 64);
+            BlockBC1Result farMip2 = TexZeroDataTexturePacker.BuildAvqFarMip(plaid, UvCropRect.Full, 64);
+            Assert.Equal(64, farMip1.Width);
+            Assert.Equal(64, farMip1.Height);
+            Assert.Equal(16, farMip1.BlocksX);
+            Assert.Equal(farMip1.BlockWords, farMip2.BlockWords);
+
+            var payload = new BakedShaderPayload
+            {
+                CompositeKey = "p20_avq_farmip",
+                Variant = LilToonRenderVariant.OpaqueOutline,
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avq,
+                AvqFarMipBc1 = farMip1,
+                BlockFilter = TexZeroBlockFilter.EdgeAdaptiveAA,
+                GpuPerfTier = TexZeroGpuPerfTier.UltraFastQuad
+            };
+
+            TexZeroDataTextureBlob blob1 = TexZeroDataTexturePacker.Pack(payload);
+            TexZeroDataTextureBlob blob2 = TexZeroDataTexturePacker.Pack(payload);
+            Assert.Equal(blob1.Words, blob2.Words);
+            Assert.Equal(blob1.Rgba32Bytes, blob2.Rgba32Bytes);
+            Assert.True(blob1.Main2.X > 0f, "Main2.X must hold non-zero AVQ FarMip word offset");
+            Assert.Equal(64f, blob1.Main2.Y);
+            Assert.Equal(64f, blob1.Main2.Z);
+            Assert.Equal(16f, blob1.Main2.W);
+
+            // Point decode parity remains bit-exact (<= 1e-5) with FarMip appended!
+            float maxErr = 0f;
+            for (int y = 0; y < 32; y++)
+            {
+                float v = (y + 0.5f) / 32f;
+                for (int x = 0; x < 32; x++)
+                {
+                    float u = (x + 0.5f) / 32f;
+                    Float4 a = AdaptiveVqBc1Encoder.Evaluate(avq, u, v, bilinear: false);
+                    Float4 b = TexZeroDataTexturePacker.EvaluateMainPointFromRgba32(blob1, u, v);
+                    maxErr = Math.Max(maxErr, Math.Abs(a.X - b.X));
+                    maxErr = Math.Max(maxErr, Math.Abs(a.Y - b.Y));
+                    maxErr = Math.Max(maxErr, Math.Abs(a.Z - b.Z));
+                    maxErr = Math.Max(maxErr, Math.Abs(a.W - b.W));
+                }
+            }
+            Assert.True(maxErr <= 1e-5f, $"AVQ + FarMip DataTex CPU parity mismatch: maxErr={maxErr}");
+        }
     }
 }
