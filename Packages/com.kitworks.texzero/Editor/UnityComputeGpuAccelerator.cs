@@ -18,6 +18,7 @@ namespace KitWorks.TexZero.Editor
         public const string AvqComputeShaderPath = "Packages/com.kitworks.texzero/Shaders/Compute/TexZeroVqBc1Encode.compute";
         public const string YCoCgComputeShaderPath = "Packages/com.kitworks.texzero/Shaders/Compute/TexZeroYCoCgResidualEncode.compute";
         public const string SecondaryComputeShaderPath = "Packages/com.kitworks.texzero/Shaders/Compute/TexZeroSecondaryEncode.compute";
+        public const string UvRepackComputeShaderPath = "Packages/com.kitworks.texzero/Shaders/Compute/TexZeroUvRepack.compute";
 
         public static readonly UnityComputeGpuAccelerator Instance = new UnityComputeGpuAccelerator();
 
@@ -27,6 +28,7 @@ namespace KitWorks.TexZero.Editor
         private ComputeShader _avqShader;
         private ComputeShader _ycocgShader;
         private ComputeShader _secondaryShader;
+        private ComputeShader _uvRepackShader;
 
         private int _kAvqMeans = -1;
         private int _kAvqClear = -1;
@@ -60,10 +62,20 @@ namespace KitWorks.TexZero.Editor
         private int _kBc5Encode = -1;
         private int _kBc1Encode = -1;
 
+        private int _kUvClear = -1;
+        private int _kUvRasterTiles = -1;
+        private int _kUvFillDegen = -1;
+        private int _kUvSample = -1;
+        private int _kUvDilate = -1;
+        private int _kUvAccumMean = -1;
+        private int _kUvFillEmpty = -1;
+        private int _kUvDownsample = -1;
+
         private bool _initialized;
         private bool _avqReady;
         private bool _ycocgReady;
         private bool _secondaryReady;
+        private bool _uvRepackReady;
         private string _unavailableReason = string.Empty;
 
         static UnityComputeGpuAccelerator()
@@ -81,7 +93,7 @@ namespace KitWorks.TexZero.Editor
             {
                 if (DiagnosticForceUnavailable) return false;
                 EnsureInitialized();
-                return _avqReady && _ycocgReady && _secondaryReady;
+                return _avqReady && _ycocgReady && _secondaryReady && _uvRepackReady;
             }
         }
 
@@ -106,9 +118,11 @@ namespace KitWorks.TexZero.Editor
             _avqReady = false;
             _ycocgReady = false;
             _secondaryReady = false;
+            _uvRepackReady = false;
             _avqShader = null;
             _ycocgShader = null;
             _secondaryShader = null;
+            _uvRepackShader = null;
             _unavailableReason = string.Empty;
         }
 
@@ -253,12 +267,54 @@ namespace KitWorks.TexZero.Editor
                     return;
                 }
                 _secondaryReady = true;
-                _unavailableReason = string.Empty;
             }
             catch (Exception ex)
             {
                 _unavailableReason = $"Failed to initialize Secondary ComputeShader: {ex.Message}";
                 _secondaryReady = false;
+                return;
+            }
+
+            _uvRepackShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(UvRepackComputeShaderPath);
+            if (_uvRepackShader == null)
+            {
+                _unavailableReason = $"ComputeShader not found at '{UvRepackComputeShaderPath}'";
+                _uvRepackReady = false;
+                return;
+            }
+
+            try
+            {
+                _kUvClear = _uvRepackShader.FindKernel("UvClearCoverage");
+                _kUvRasterTiles = _uvRepackShader.FindKernel("UvRasterizeTriTiles");
+                _kUvFillDegen = _uvRepackShader.FindKernel("UvFillDegenerateIslands");
+                _kUvSample = _uvRepackShader.FindKernel("UvSampleRepacked");
+                _kUvDilate = _uvRepackShader.FindKernel("UvDilateStep");
+                _kUvAccumMean = _uvRepackShader.FindKernel("UvAccumValidMean");
+                _kUvFillEmpty = _uvRepackShader.FindKernel("UvFillEmpty");
+                _kUvDownsample = _uvRepackShader.FindKernel("UvDownsampleRgba8");
+
+                bool allUvSupported = _uvRepackShader.IsSupported(_kUvClear)
+                                   && _uvRepackShader.IsSupported(_kUvRasterTiles)
+                                   && _uvRepackShader.IsSupported(_kUvFillDegen)
+                                   && _uvRepackShader.IsSupported(_kUvSample)
+                                   && _uvRepackShader.IsSupported(_kUvDilate)
+                                   && _uvRepackShader.IsSupported(_kUvAccumMean)
+                                   && _uvRepackShader.IsSupported(_kUvFillEmpty)
+                                   && _uvRepackShader.IsSupported(_kUvDownsample);
+                if (!allUvSupported)
+                {
+                    _unavailableReason = "One or more UV Repack ComputeShader kernels are not supported on current GPU.";
+                    _uvRepackReady = false;
+                    return;
+                }
+                _uvRepackReady = true;
+                _unavailableReason = string.Empty;
+            }
+            catch (Exception ex)
+            {
+                _unavailableReason = $"Failed to initialize UV Repack ComputeShader: {ex.Message}";
+                _uvRepackReady = false;
             }
         }
 
@@ -1130,7 +1186,281 @@ namespace KitWorks.TexZero.Editor
             out ITexZeroGpuUvRepackContext context)
         {
             context = null;
-            return false;
+            if (!IsAvailable || !_uvRepackReady || _uvRepackShader == null) return false;
+            if (islands == null || islands.Length == 0 || targetResolution <= 0) return false;
+
+            int islandCount = islands.Length;
+            int totalPix = targetResolution * targetResolution;
+
+            ComputeBuffer islandsBuf = null;
+            ComputeBuffer ownerInitBuf = null;
+            ComputeBuffer colorA = null;
+            ComputeBuffer ownerA = null;
+            ComputeBuffer colorB = null;
+            ComputeBuffer ownerB = null;
+            ComputeBuffer meanAccumBuf = null;
+
+            ComputeBuffer trisBuf = null;
+            ComputeBuffer tilesBuf = null;
+            ComputeBuffer islandHasValidBuf = null;
+
+            try
+            {
+                islandsBuf = new ComputeBuffer(islandCount, Marshal.SizeOf<GpuUvRepackIsland>());
+                islandsBuf.SetData(islands);
+
+                ownerInitBuf = new ComputeBuffer(totalPix, sizeof(uint));
+                colorA = new ComputeBuffer(totalPix, sizeof(uint));
+                ownerA = new ComputeBuffer(totalPix, sizeof(uint));
+                colorB = new ComputeBuffer(totalPix, sizeof(uint));
+                ownerB = new ComputeBuffer(totalPix, sizeof(uint));
+                meanAccumBuf = new ComputeBuffer(4, sizeof(uint));
+                islandHasValidBuf = new ComputeBuffer(islandCount, sizeof(uint));
+
+                _uvRepackShader.SetInt("_Res", targetResolution);
+                _uvRepackShader.SetInt("_IslandCount", islandCount);
+
+                // 1. Clear coverage map to 0xFFFFFFFF sentinel & reset island valid flags
+                _uvRepackShader.SetBuffer(_kUvClear, "_OwnerInit", ownerInitBuf);
+                _uvRepackShader.SetBuffer(_kUvClear, "_IslandHasValid", islandHasValidBuf);
+                _uvRepackShader.Dispatch(_kUvClear, DivCeil(Math.Max(totalPix, islandCount), 64), 1, 1);
+
+                // 2. Rasterize all <= 32x32 triangle tiles with deterministic InterlockedMin ownership
+                if (triangles != null && triangles.Length > 0 && triTiles != null && triTiles.Length > 0)
+                {
+                    trisBuf = new ComputeBuffer(triangles.Length, Marshal.SizeOf<GpuUvRepackTriangle>());
+                    trisBuf.SetData(triangles);
+                    tilesBuf = new ComputeBuffer(triTiles.Length, Marshal.SizeOf<GpuUvRepackTriTile>());
+                    tilesBuf.SetData(triTiles);
+
+                    _uvRepackShader.SetInt("_TileCount", triTiles.Length);
+                    _uvRepackShader.SetBuffer(_kUvRasterTiles, "_Triangles", trisBuf);
+                    _uvRepackShader.SetBuffer(_kUvRasterTiles, "_TriTiles", tilesBuf);
+                    _uvRepackShader.SetBuffer(_kUvRasterTiles, "_OwnerInit", ownerInitBuf);
+                    _uvRepackShader.SetBuffer(_kUvRasterTiles, "_IslandHasValid", islandHasValidBuf);
+                    _uvRepackShader.Dispatch(_kUvRasterTiles, DivCeil(triTiles.Length, 64), 1, 1);
+                }
+
+                // 3. Fallback rect fill for degenerate/sub-pixel islands with 0 rasterized centers
+                _uvRepackShader.SetBuffer(_kUvFillDegen, "_Islands", islandsBuf);
+                _uvRepackShader.SetBuffer(_kUvFillDegen, "_OwnerInit", ownerInitBuf);
+                _uvRepackShader.SetBuffer(_kUvFillDegen, "_IslandHasValid", islandHasValidBuf);
+                _uvRepackShader.Dispatch(_kUvFillDegen, DivCeil(islandCount, 64), 1, 1);
+
+                context = new UnityGpuUvRepackContext(
+                    _uvRepackShader,
+                    _kUvSample,
+                    _kUvDilate,
+                    _kUvAccumMean,
+                    _kUvFillEmpty,
+                    _kUvDownsample,
+                    targetResolution,
+                    islandCount,
+                    islandsBuf,
+                    ownerInitBuf,
+                    colorA,
+                    ownerA,
+                    colorB,
+                    ownerB,
+                    meanAccumBuf);
+                // Ownership transferred to context
+                islandsBuf = null;
+                ownerInitBuf = null;
+                colorA = null;
+                ownerA = null;
+                colorB = null;
+                ownerB = null;
+                meanAccumBuf = null;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[TexZero GPU] UV Repack context creation failed ({ex.Message}); falling back to CPU Single-Threaded.");
+                SafeRelease(ref islandsBuf);
+                SafeRelease(ref ownerInitBuf);
+                SafeRelease(ref colorA);
+                SafeRelease(ref ownerA);
+                SafeRelease(ref colorB);
+                SafeRelease(ref ownerB);
+                SafeRelease(ref meanAccumBuf);
+                return false;
+            }
+            finally
+            {
+                SafeRelease(ref trisBuf);
+                SafeRelease(ref tilesBuf);
+                SafeRelease(ref islandHasValidBuf);
+            }
+        }
+
+        private sealed class UnityGpuUvRepackContext : ITexZeroGpuUvRepackContext
+        {
+            private static readonly uint[] Zero4 = { 0u, 0u, 0u, 0u };
+
+            private readonly ComputeShader _shader;
+            private readonly int _kSample;
+            private readonly int _kDilate;
+            private readonly int _kAccumMean;
+            private readonly int _kFillEmpty;
+            private readonly int _kDownsample;
+            private readonly int _res;
+            private readonly int _islandCount;
+
+            private ComputeBuffer _islandsBuf;
+            private ComputeBuffer _ownerInitBuf;
+            private ComputeBuffer _colorA;
+            private ComputeBuffer _ownerA;
+            private ComputeBuffer _colorB;
+            private ComputeBuffer _ownerB;
+            private ComputeBuffer _meanAccumBuf;
+            private bool _disposed;
+
+            public int TargetResolution => _res;
+            public int ResampleCallCount { get; private set; }
+
+            public UnityGpuUvRepackContext(
+                ComputeShader shader,
+                int kSample,
+                int kDilate,
+                int kAccumMean,
+                int kFillEmpty,
+                int kDownsample,
+                int res,
+                int islandCount,
+                ComputeBuffer islandsBuf,
+                ComputeBuffer ownerInitBuf,
+                ComputeBuffer colorA,
+                ComputeBuffer ownerA,
+                ComputeBuffer colorB,
+                ComputeBuffer ownerB,
+                ComputeBuffer meanAccumBuf)
+            {
+                _shader = shader;
+                _kSample = kSample;
+                _kDilate = kDilate;
+                _kAccumMean = kAccumMean;
+                _kFillEmpty = kFillEmpty;
+                _kDownsample = kDownsample;
+                _res = res;
+                _islandCount = islandCount;
+                _islandsBuf = islandsBuf;
+                _ownerInitBuf = ownerInitBuf;
+                _colorA = colorA;
+                _ownerA = ownerA;
+                _colorB = colorB;
+                _ownerB = ownerB;
+                _meanAccumBuf = meanAccumBuf;
+            }
+
+            public bool TryResampleAndDilateSlot(
+                uint[] srcRgba8,
+                int srcWidth,
+                int srcHeight,
+                int dilatePasses,
+                int outputResolution,
+                uint[] outRgba8)
+            {
+                if (_disposed || _shader == null || _ownerInitBuf == null) return false;
+                if (srcRgba8 == null || outRgba8 == null || srcWidth <= 0 || srcHeight <= 0) return false;
+                int effOutRes = (outputResolution > 0 && outputResolution < _res) ? outputResolution : _res;
+                if (outRgba8.Length < effOutRes * effOutRes) return false;
+
+                ComputeBuffer srcPixelsBuf = null;
+                ComputeBuffer downsampledBuf = null;
+                try
+                {
+                    int srcCount = srcWidth * srcHeight;
+                    srcPixelsBuf = new ComputeBuffer(srcCount, sizeof(uint));
+                    srcPixelsBuf.SetData(srcRgba8, 0, 0, srcCount);
+
+                    int groups2D = DivCeil(_res, 8);
+                    _shader.SetInt("_Res", _res);
+                    _shader.SetInt("_SrcW", srcWidth);
+                    _shader.SetInt("_SrcH", srcHeight);
+                    _shader.SetInt("_IslandCount", _islandCount);
+
+                    // 1. Sample full-res source texture for every triangle-covered pixel into (A)
+                    _shader.SetBuffer(_kSample, "_SrcPixels", srcPixelsBuf);
+                    _shader.SetBuffer(_kSample, "_Islands", _islandsBuf);
+                    _shader.SetBuffer(_kSample, "_OwnerInitRead", _ownerInitBuf);
+                    _shader.SetBuffer(_kSample, "_OutColor", _colorA);
+                    _shader.SetBuffer(_kSample, "_OutOwner", _ownerA);
+                    _shader.Dispatch(_kSample, groups2D, groups2D, 1);
+
+                    // 2. Deterministic ping-pong 8-neighbor gutter dilation
+                    ComputeBuffer curColor = _colorA;
+                    ComputeBuffer curOwner = _ownerA;
+                    ComputeBuffer nxtColor = _colorB;
+                    ComputeBuffer nxtOwner = _ownerB;
+
+                    int passes = Math.Max(0, dilatePasses);
+                    for (int p = 0; p < passes; p++)
+                    {
+                        _shader.SetBuffer(_kDilate, "_InColor", curColor);
+                        _shader.SetBuffer(_kDilate, "_InOwner", curOwner);
+                        _shader.SetBuffer(_kDilate, "_OutColor", nxtColor);
+                        _shader.SetBuffer(_kDilate, "_OutOwner", nxtOwner);
+                        _shader.Dispatch(_kDilate, groups2D, groups2D, 1);
+
+                        ComputeBuffer tc = curColor; curColor = nxtColor; nxtColor = tc;
+                        ComputeBuffer to = curOwner; curOwner = nxtOwner; nxtOwner = to;
+                    }
+
+                    // 3. Deterministic integer neutral-mean accumulation + empty gutter fill
+                    _meanAccumBuf.SetData(Zero4);
+                    _shader.SetBuffer(_kAccumMean, "_InColor", curColor);
+                    _shader.SetBuffer(_kAccumMean, "_InOwner", curOwner);
+                    _shader.SetBuffer(_kAccumMean, "_MeanAccum", _meanAccumBuf);
+                    _shader.Dispatch(_kAccumMean, groups2D, groups2D, 1);
+
+                    _shader.SetBuffer(_kFillEmpty, "_InOwner", curOwner);
+                    _shader.SetBuffer(_kFillEmpty, "_MeanAccumRead", _meanAccumBuf);
+                    _shader.SetBuffer(_kFillEmpty, "_OutColor", curColor);
+                    _shader.Dispatch(_kFillEmpty, groups2D, groups2D, 1);
+
+                    // 4. Optional GPU downsample (e.g. 2048 -> 256 for secondary slots) + packed uint RGBA8 readback (4 B/px)
+                    if (effOutRes < _res)
+                    {
+                        downsampledBuf = new ComputeBuffer(effOutRes * effOutRes, sizeof(uint));
+                        int outGroups = DivCeil(effOutRes, 8);
+                        _shader.SetInt("_OutRes", effOutRes);
+                        _shader.SetBuffer(_kDownsample, "_InColor", curColor);
+                        _shader.SetBuffer(_kDownsample, "_OutDownsampled", downsampledBuf);
+                        _shader.Dispatch(_kDownsample, outGroups, outGroups, 1);
+                        downsampledBuf.GetData(outRgba8, 0, 0, effOutRes * effOutRes);
+                    }
+                    else
+                    {
+                        curColor.GetData(outRgba8, 0, 0, _res * _res);
+                    }
+
+                    ResampleCallCount++;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[TexZero GPU] UV Repack slot dispatch failed ({ex.Message}); falling back to CPU Single-Threaded.");
+                    return false;
+                }
+                finally
+                {
+                    SafeRelease(ref srcPixelsBuf);
+                    SafeRelease(ref downsampledBuf);
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                SafeRelease(ref _islandsBuf);
+                SafeRelease(ref _ownerInitBuf);
+                SafeRelease(ref _colorA);
+                SafeRelease(ref _ownerA);
+                SafeRelease(ref _colorB);
+                SafeRelease(ref _ownerB);
+                SafeRelease(ref _meanAccumBuf);
+            }
         }
     }
 }

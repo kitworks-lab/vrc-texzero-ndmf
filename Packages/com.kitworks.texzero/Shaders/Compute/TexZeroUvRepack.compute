@@ -1,0 +1,479 @@
+// TexZero NDMF Phase 19: 100% Bit-Deterministic GPU ComputeShader for UV Importance Repacking
+// - Conservative triangle coverage rasterization via <= 32x32 tile jobs + InterlockedMin (order-independent, 0 race)
+// - Degenerate/sub-pixel island rect fallback matching CPU UvImportanceRepacker
+// - Parallel bilinear & 3x3 supersampled island resampling from packed RGBA8 uint source (4 B/px)
+// - Deterministic 8-neighbor row-major same-island ping-pong gutter dilation (zero dark seam bleed)
+// - Associative uint neutral-mean empty-gutter fill + optional GPU area-box/bilinear secondary downsample
+// - Strictly <= 2 UAVs per kernel (D3D11.0 compliant, 0 errors, 0 warnings)
+
+#pragma kernel UvClearCoverage
+#pragma kernel UvRasterizeTriTiles
+#pragma kernel UvFillDegenerateIslands
+#pragma kernel UvSampleRepacked
+#pragma kernel UvDilateStep
+#pragma kernel UvAccumValidMean
+#pragma kernel UvFillEmpty
+#pragma kernel UvDownsampleRgba8
+
+struct GpuUvRepackIsland
+{
+    float OrigMinU;
+    float OrigMinV;
+    float OrigWidth;
+    float OrigHeight;
+    int DstX;
+    int DstY;
+    int DstW;
+    int DstH;
+};
+
+struct GpuUvRepackTriangle
+{
+    float X0;
+    float Y0;
+    float X1;
+    float Y1;
+    float X2;
+    float Y2;
+    int IslandIndex;
+    int Reserved;
+};
+
+struct GpuUvRepackTriTile
+{
+    int TriIndex;
+    int MinX;
+    int MinY;
+    int MaxX;
+    int MaxY;
+    int Reserved;
+};
+
+uint _Res;
+uint _OutRes;
+uint _SrcW;
+uint _SrcH;
+uint _IslandCount;
+uint _TileCount;
+
+StructuredBuffer<GpuUvRepackIsland> _Islands;
+StructuredBuffer<GpuUvRepackTriangle> _Triangles;
+StructuredBuffer<GpuUvRepackTriTile> _TriTiles;
+StructuredBuffer<uint> _SrcPixels;
+StructuredBuffer<uint> _OwnerInitRead;
+StructuredBuffer<uint> _InColor;
+StructuredBuffer<uint> _InOwner;
+StructuredBuffer<uint> _MeanAccumRead;
+
+RWStructuredBuffer<uint> _OwnerInit;
+RWStructuredBuffer<uint> _IslandHasValid;
+RWStructuredBuffer<uint> _OutColor;
+RWStructuredBuffer<uint> _OutOwner;
+RWStructuredBuffer<uint> _MeanAccum;
+RWStructuredBuffer<uint> _OutDownsampled;
+
+float4 UnpackRgba8(uint p)
+{
+    return float4(
+        (float)(p & 255u) * (1.0f / 255.0f),
+        (float)((p >> 8u) & 255u) * (1.0f / 255.0f),
+        (float)((p >> 16u) & 255u) * (1.0f / 255.0f),
+        (float)((p >> 24u) & 255u) * (1.0f / 255.0f));
+}
+
+uint PackRgba8(float4 c)
+{
+    uint r = (uint)clamp(floor(saturate(c.x) * 255.0f + 0.5f), 0.0f, 255.0f);
+    uint g = (uint)clamp(floor(saturate(c.y) * 255.0f + 0.5f), 0.0f, 255.0f);
+    uint b = (uint)clamp(floor(saturate(c.z) * 255.0f + 0.5f), 0.0f, 255.0f);
+    uint a = (uint)clamp(floor(saturate(c.w) * 255.0f + 0.5f), 0.0f, 255.0f);
+    return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+float4 SampleSrcBilinear(float u, float v)
+{
+    float cu = saturate(u);
+    float cv = saturate(v);
+    float fx = cu * (float)_SrcW - 0.5f;
+    float fy = cv * (float)_SrcH - 0.5f;
+    int x0 = (int)floor(fx);
+    int y0 = (int)floor(fy);
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    int maxX = (int)_SrcW - 1;
+    int maxY = (int)_SrcH - 1;
+    uint ix0 = (uint)clamp(x0, 0, maxX);
+    uint ix1 = (uint)clamp(x0 + 1, 0, maxX);
+    uint iy0 = (uint)clamp(y0, 0, maxY);
+    uint iy1 = (uint)clamp(y0 + 1, 0, maxY);
+    uint r0 = iy0 * _SrcW;
+    uint r1 = iy1 * _SrcW;
+    float4 c00 = UnpackRgba8(_SrcPixels[r0 + ix0]);
+    float4 c10 = UnpackRgba8(_SrcPixels[r0 + ix1]);
+    float4 c01 = UnpackRgba8(_SrcPixels[r1 + ix0]);
+    float4 c11 = UnpackRgba8(_SrcPixels[r1 + ix1]);
+    return lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
+}
+
+// =========================================================================================
+// Kernel 1: Clear initial coverage map to 0xFFFFFFFF (empty sentinel) and island valid flags
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void UvClearCoverage(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    uint totalPix = _Res * _Res;
+    if (idx < totalPix)
+    {
+        _OwnerInit[idx] = 0xFFFFFFFFu;
+    }
+    if (idx < _IslandCount)
+    {
+        _IslandHasValid[idx] = 0u;
+    }
+}
+
+// =========================================================================================
+// Kernel 2: Rasterize <= 32x32 triangle tiles with deterministic InterlockedMin ownership
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void UvRasterizeTriTiles(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    if (idx >= _TileCount) return;
+
+    GpuUvRepackTriTile tile = _TriTiles[idx];
+    GpuUvRepackTriangle tri = _Triangles[(uint)tile.TriIndex];
+
+    float x0 = tri.X0; float y0 = tri.Y0;
+    float x1 = tri.X1; float y1 = tri.Y1;
+    float x2 = tri.X2; float y2 = tri.Y2;
+
+    float denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+    uint islandTag = (uint)(tri.IslandIndex + 1);
+    bool wroteAny = false;
+
+    if (abs(denom) < 1e-6f)
+    {
+        [loop]
+        for (int py = tile.MinY; py <= tile.MaxY; py++)
+        {
+            uint rowOff = (uint)py * _Res;
+            [loop]
+            for (int px = tile.MinX; px <= tile.MaxX; px++)
+            {
+                InterlockedMin(_OwnerInit[rowOff + (uint)px], islandTag);
+                wroteAny = true;
+            }
+        }
+    }
+    else
+    {
+        float invDenom = 1.0f / denom;
+        float edgeTol = 0.75f / max(1.0f, sqrt(abs(denom)));
+        float tol = min(0.18f, edgeTol);
+
+        [loop]
+        for (int py = tile.MinY; py <= tile.MaxY; py++)
+        {
+            float cy = (float)py + 0.5f;
+            uint rowOff = (uint)py * _Res;
+            [loop]
+            for (int px = tile.MinX; px <= tile.MaxX; px++)
+            {
+                float cx = (float)px + 0.5f;
+                float w0 = ((y1 - y2) * (cx - x2) + (x2 - x1) * (cy - y2)) * invDenom;
+                float w1 = ((y2 - y0) * (cx - x2) + (x0 - x2) * (cy - y2)) * invDenom;
+                float w2 = 1.0f - w0 - w1;
+                if (w0 >= -tol && w1 >= -tol && w2 >= -tol)
+                {
+                    InterlockedMin(_OwnerInit[rowOff + (uint)px], islandTag);
+                    wroteAny = true;
+                }
+            }
+        }
+    }
+
+    if (wroteAny && tri.IslandIndex >= 0 && (uint)tri.IslandIndex < _IslandCount)
+    {
+        InterlockedMax(_IslandHasValid[(uint)tri.IslandIndex], 1u);
+    }
+}
+
+// =========================================================================================
+// Kernel 3: Degenerate/sub-pixel island rect fallback (exact match to CPU fallback)
+// =========================================================================================
+[numthreads(64, 1, 1)]
+void UvFillDegenerateIslands(uint3 tid : SV_DispatchThreadID)
+{
+    uint islIdx = tid.x;
+    if (islIdx >= _IslandCount) return;
+    if (_IslandHasValid[islIdx] != 0u) return;
+
+    GpuUvRepackIsland isl = _Islands[islIdx];
+    int x0 = max(0, isl.DstX);
+    int x1 = min((int)_Res, isl.DstX + isl.DstW);
+    int y0 = max(0, isl.DstY);
+    int y1 = min((int)_Res, isl.DstY + isl.DstH);
+    uint tag = islIdx + 1u;
+
+    [loop]
+    for (int py = y0; py < y1; py++)
+    {
+        uint rowOff = (uint)py * _Res;
+        [loop]
+        for (int px = x0; px < x1; px++)
+        {
+            InterlockedMin(_OwnerInit[rowOff + (uint)px], tag);
+        }
+    }
+}
+
+// =========================================================================================
+// Kernel 4: Resample full-res source texture for every covered pixel (bilinear / 3x3 SS)
+// =========================================================================================
+[numthreads(8, 8, 1)]
+void UvSampleRepacked(uint3 tid : SV_DispatchThreadID)
+{
+    uint px = tid.x;
+    uint py = tid.y;
+    if (px >= _Res || py >= _Res) return;
+
+    uint idx = py * _Res + px;
+    uint tag = _OwnerInitRead[idx];
+    if (tag == 0u || tag == 0xFFFFFFFFu || tag > _IslandCount)
+    {
+        _OutColor[idx] = 0u;
+        _OutOwner[idx] = 0u;
+        return;
+    }
+
+    GpuUvRepackIsland isl = _Islands[tag - 1u];
+    float invDstW = 1.0f / max(1.0f, (float)isl.DstW);
+    float invDstH = 1.0f / max(1.0f, (float)isl.DstH);
+    float srcTexelsX = (isl.OrigWidth * (float)_SrcW) * invDstW;
+    float srcTexelsY = (isl.OrigHeight * (float)_SrcH) * invDstH;
+
+    float4 col;
+    if (max(srcTexelsX, srcTexelsY) >= 2.0f)
+    {
+        float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float invSs = 1.0f / 3.0f;
+        [unroll]
+        for (uint sy = 0u; sy < 3u; sy++)
+        {
+            float ly = saturate(((float)py + ((float)sy + 0.5f) * invSs - (float)isl.DstY) * invDstH);
+            float v = isl.OrigMinV + ly * isl.OrigHeight;
+            [unroll]
+            for (uint sx = 0u; sx < 3u; sx++)
+            {
+                float lx = saturate(((float)px + ((float)sx + 0.5f) * invSs - (float)isl.DstX) * invDstW);
+                float u = isl.OrigMinU + lx * isl.OrigWidth;
+                sum += SampleSrcBilinear(u, v);
+            }
+        }
+        col = sum * (1.0f / 9.0f);
+    }
+    else
+    {
+        float u = isl.OrigMinU + (((float)px + 0.5f - (float)isl.DstX) * invDstW) * isl.OrigWidth;
+        float v = isl.OrigMinV + (((float)py + 0.5f - (float)isl.DstY) * invDstH) * isl.OrigHeight;
+        col = SampleSrcBilinear(u, v);
+    }
+
+    _OutColor[idx] = PackRgba8(col);
+    _OutOwner[idx] = tag;
+}
+
+// =========================================================================================
+// Kernel 5: Deterministic 8-neighbor row-major same-island ping-pong gutter dilation
+// =========================================================================================
+[numthreads(8, 8, 1)]
+void UvDilateStep(uint3 tid : SV_DispatchThreadID)
+{
+    uint px = tid.x;
+    uint py = tid.y;
+    if (px >= _Res || py >= _Res) return;
+
+    uint idx = py * _Res + px;
+    uint own = _InOwner[idx];
+    if (own != 0u)
+    {
+        _OutColor[idx] = _InColor[idx];
+        _OutOwner[idx] = own;
+        return;
+    }
+
+    int ipx = (int)px;
+    int ipy = (int)py;
+    int maxC = (int)_Res - 1;
+    int ny0 = max(0, ipy - 1);
+    int ny1 = min(maxC, ipy + 1);
+    int nx0 = max(0, ipx - 1);
+    int nx1 = min(maxC, ipx + 1);
+
+    float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint cnt = 0u;
+    uint firstOwner = 0u;
+
+    [loop]
+    for (int ny = ny0; ny <= ny1; ny++)
+    {
+        uint nRow = (uint)ny * _Res;
+        [loop]
+        for (int nx = nx0; nx <= nx1; nx++)
+        {
+            if (nx == ipx && ny == ipy) continue;
+            uint nIdx = nRow + (uint)nx;
+            uint nOwn = _InOwner[nIdx];
+            if (nOwn == 0u) continue;
+            if (firstOwner == 0u) firstOwner = nOwn;
+            if (nOwn != firstOwner) continue;
+            sum += UnpackRgba8(_InColor[nIdx]);
+            cnt++;
+        }
+    }
+
+    if (cnt > 0u)
+    {
+        _OutColor[idx] = PackRgba8(sum / (float)cnt);
+        _OutOwner[idx] = firstOwner;
+    }
+    else
+    {
+        _OutColor[idx] = 0u;
+        _OutOwner[idx] = 0u;
+    }
+}
+
+// =========================================================================================
+// Kernel 6: Deterministic integer reduction of valid pixels for neutral-mean empty fill
+// =========================================================================================
+groupshared uint gs_sumR[64];
+groupshared uint gs_sumG[64];
+groupshared uint gs_sumB[64];
+groupshared uint gs_cnt[64];
+
+[numthreads(8, 8, 1)]
+void UvAccumValidMean(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
+{
+    uint r = 0u, g = 0u, b = 0u, c = 0u;
+    if (tid.x < _Res && tid.y < _Res)
+    {
+        uint idx = tid.y * _Res + tid.x;
+        if (_InOwner[idx] != 0u)
+        {
+            uint p = _InColor[idx];
+            r = p & 255u;
+            g = (p >> 8u) & 255u;
+            b = (p >> 16u) & 255u;
+            c = 1u;
+        }
+    }
+
+    gs_sumR[gtid] = r;
+    gs_sumG[gtid] = g;
+    gs_sumB[gtid] = b;
+    gs_cnt[gtid] = c;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    {
+        if (gtid < stride)
+        {
+            gs_sumR[gtid] += gs_sumR[gtid + stride];
+            gs_sumG[gtid] += gs_sumG[gtid + stride];
+            gs_sumB[gtid] += gs_sumB[gtid + stride];
+            gs_cnt[gtid] += gs_cnt[gtid + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (gtid == 0u && gs_cnt[0] > 0u)
+    {
+        InterlockedAdd(_MeanAccum[0], gs_sumR[0]);
+        InterlockedAdd(_MeanAccum[1], gs_sumG[0]);
+        InterlockedAdd(_MeanAccum[2], gs_sumB[0]);
+        InterlockedAdd(_MeanAccum[3], gs_cnt[0]);
+    }
+}
+
+// =========================================================================================
+// Kernel 7: Fill remaining empty gutter with neutral mean of valid pixels
+// =========================================================================================
+[numthreads(8, 8, 1)]
+void UvFillEmpty(uint3 tid : SV_DispatchThreadID)
+{
+    uint px = tid.x;
+    uint py = tid.y;
+    if (px >= _Res || py >= _Res) return;
+
+    uint idx = py * _Res + px;
+    if (_InOwner[idx] != 0u) return;
+
+    uint cnt = _MeanAccumRead[3];
+    if (cnt == 0u) return;
+
+    float invCnt = 1.0f / (float)cnt;
+    uint mr = (uint)clamp(floor((float)_MeanAccumRead[0] * invCnt + 0.5f), 0.0f, 255.0f);
+    uint mg = (uint)clamp(floor((float)_MeanAccumRead[1] * invCnt + 0.5f), 0.0f, 255.0f);
+    uint mb = (uint)clamp(floor((float)_MeanAccumRead[2] * invCnt + 0.5f), 0.0f, 255.0f);
+    _OutColor[idx] = mr | (mg << 8u) | (mb << 16u) | (255u << 24u);
+}
+
+// =========================================================================================
+// Kernel 8: Optional GPU area-box / bilinear downsample for compact secondary slot readback
+// =========================================================================================
+[numthreads(8, 8, 1)]
+void UvDownsampleRgba8(uint3 tid : SV_DispatchThreadID)
+{
+    uint dx = tid.x;
+    uint dy = tid.y;
+    if (dx >= _OutRes || dy >= _OutRes) return;
+
+    float4 col;
+    if ((_Res % _OutRes) == 0u && (_Res / _OutRes) >= 2u)
+    {
+        uint scale = _Res / _OutRes;
+        uint sx0 = dx * scale;
+        uint sy0 = dy * scale;
+        float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        [loop]
+        for (uint oy = 0u; oy < scale; oy++)
+        {
+            uint row = (sy0 + oy) * _Res + sx0;
+            [loop]
+            for (uint ox = 0u; ox < scale; ox++)
+            {
+                sum += UnpackRgba8(_InColor[row + ox]);
+            }
+        }
+        col = sum / (float)(scale * scale);
+    }
+    else
+    {
+        float u = ((float)dx + 0.5f) / (float)_OutRes;
+        float v = ((float)dy + 0.5f) / (float)_OutRes;
+        float fx = u * (float)_Res - 0.5f;
+        float fy = v * (float)_Res - 0.5f;
+        int x0 = (int)floor(fx);
+        int y0 = (int)floor(fy);
+        float tx = fx - (float)x0;
+        float ty = fy - (float)y0;
+        int maxC = (int)_Res - 1;
+        uint ix0 = (uint)clamp(x0, 0, maxC);
+        uint ix1 = (uint)clamp(x0 + 1, 0, maxC);
+        uint iy0 = (uint)clamp(y0, 0, maxC);
+        uint iy1 = (uint)clamp(y0 + 1, 0, maxC);
+        uint r0 = iy0 * _Res;
+        uint r1 = iy1 * _Res;
+        float4 c00 = UnpackRgba8(_InColor[r0 + ix0]);
+        float4 c10 = UnpackRgba8(_InColor[r0 + ix1]);
+        float4 c01 = UnpackRgba8(_InColor[r1 + ix0]);
+        float4 c11 = UnpackRgba8(_InColor[r1 + ix1]);
+        col = lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
+    }
+
+    _OutDownsampled[dy * _OutRes + dx] = PackRgba8(col);
+}
