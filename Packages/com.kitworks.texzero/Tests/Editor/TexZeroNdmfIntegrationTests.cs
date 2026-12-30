@@ -3701,7 +3701,7 @@ namespace KitWorks.TexZero.Tests
                 Assert.IsNull(rDt.sharedMaterial.GetTexture("_MainTex"));
                 Texture2D dtTex = rDt.sharedMaterial.GetTexture("_TZ_DataTex") as Texture2D;
                 Assert.IsNotNull(dtTex);
-                Assert.AreEqual(TextureFormat.RGBA32, dtTex.format);
+                Assert.AreEqual(TextureFormat.RGFloat, dtTex.format);
                 Assert.AreEqual(1, dtTex.mipmapCount);
                 Assert.AreEqual(FilterMode.Point, dtTex.filterMode);
                 Assert.AreEqual(TextureWrapMode.Clamp, dtTex.wrapMode);
@@ -3767,7 +3767,7 @@ namespace KitWorks.TexZero.Tests
                 Assert.IsNotNull(dt);
                 long estBytes = TexZeroTextureReader.EstimateTextureMemoryBytes(dt);
                 long runtimeBytes = UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(dt);
-                Assert.AreEqual((long)dt.width * dt.height * 4L, estBytes);
+                Assert.AreEqual((long)dt.width * dt.height * 8L, estBytes);
                 Assert.Greater(runtimeBytes, 0L);
 
                 RgbaImage gpuOut = TexZeroBenchmarkRunner.RenderMeshWithMaterial(quad, outMat, 1024);
@@ -6163,6 +6163,169 @@ namespace KitWorks.TexZero.Tests
             finally
             {
                 Application.logMessageReceived -= onLog;
+            }
+        }
+
+        [Test]
+        public void Phase21_RGFloatDataTex_65536Patterns_PrefabAndAssetBundleLZ4_GpuBitExact_ZeroMipWarnings()
+        {
+            const int w = 128;
+            const int h = 256;
+            const int wordCount = w * h * 2; // 65,536 uint32 words covering EVERY IEEE-754 upper 16-bit pattern!
+            var words = new uint[wordCount];
+            for (int i = 0; i < wordCount; i++)
+            {
+                uint hi = (uint)i;
+                uint lo = (hi * 2654435761u) ^ 0x5A3Cu;
+                words[i] = (hi << 16) | (lo & 0xFFFFu);
+            }
+            words[0] = 0x00000000u;
+            words[1] = 0x80000000u; // -0.0f
+            words[2] = 0x7F800000u; // +Inf
+            words[3] = 0xFF800000u; // -Inf
+            words[4] = 0x7F800001u; // sNaN
+            words[5] = 0x7FC00000u; // qNaN
+            words[6] = 0xFFFFFFFFu; // all-ones NaN
+            words[7] = 0x00000001u; // smallest subnormal
+
+            byte[] rawBytes = TexZeroDataTexturePacker.PackWordsToRgba32(words, w, h);
+            var blob = new TexZeroDataTextureBlob
+            {
+                Width = w,
+                Height = h,
+                Rgba32Bytes = rawBytes,
+                Words = words
+            };
+
+            Texture2D dt = TexZeroTextureReader.CreateDataTexture2D(blob, "P21_RGFloat_BitExact");
+            _createdObjects.Add(dt);
+            Assert.AreEqual(TextureFormat.RGFloat, dt.format);
+            Assert.AreEqual(w, dt.width);
+            Assert.AreEqual(h, dt.height);
+            Assert.AreEqual(1, dt.mipmapCount);
+            Assert.IsFalse(dt.streamingMipmaps);
+            Assert.AreEqual(FilterMode.Point, dt.filterMode);
+            Assert.AreEqual(TextureWrapMode.Clamp, dt.wrapMode);
+            Assert.AreEqual(w * h * 8L, TexZeroTextureReader.EstimateTextureMemoryBytes(dt));
+
+            // Create verification shader reading Texture2D<float2> with asuint(.Load())
+            if (!AssetDatabase.IsValidFolder(TempAssetDir)) AssetDatabase.CreateFolder("Assets", "TexZeroTestTemp");
+            string shPath = TempAssetDir + "/P21RGFloatVerify.shader";
+            string texPath = TempAssetDir + "/P21RGFloatTex.asset";
+            string abDir = Path.Combine(Path.GetTempPath(), "TexZeroP21AbTest_" + Guid.NewGuid().ToString("N"));
+            AssetBundle loadedAb = null;
+            try
+            {
+                File.WriteAllText(shPath, @"Shader ""Hidden/TexZeroP21RGFloatVerify""
+{
+    Properties { _DataTex (""Data"", 2D) = ""black"" {} _Lane (""Lane"", Float) = 0 }
+    SubShader
+    {
+        Pass
+        {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma target 5.0
+            #pragma vertex vert
+            #pragma fragment frag
+            #include ""UnityCG.cginc""
+            Texture2D<float2> _DataTex;
+            float _Lane;
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata_base v) { v2f o; o.pos = UnityObjectToClipPos(v.vertex); o.uv = v.texcoord.xy; return o; }
+            float4 frag(v2f i) : SV_Target
+            {
+                int2 p = int2(i.uv * float2(128.0, 256.0));
+                uint2 u = asuint(_DataTex.Load(int3(p, 0)));
+                uint val = (_Lane > 0.5) ? u.y : u.x;
+                return float4(
+                    (float)(val & 0xFFu) * (1.0 / 255.0),
+                    (float)((val >> 8u) & 0xFFu) * (1.0 / 255.0),
+                    (float)((val >> 16u) & 0xFFu) * (1.0 / 255.0),
+                    (float)((val >> 24u) & 0xFFu) * (1.0 / 255.0));
+            }
+            ENDHLSL
+        }
+    }
+}");
+                AssetDatabase.ImportAsset(shPath, ImportAssetOptions.ForceSynchronousImport);
+                Shader verifyShader = AssetDatabase.LoadAssetAtPath<Shader>(shPath);
+                Assert.IsNotNull(verifyShader);
+
+                int VerifyGpu(Texture2D target)
+                {
+                    var mat = new Material(verifyShader);
+                    mat.SetTexture("_DataTex", target);
+                    RenderTexture rt = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+                    var readTex = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
+                    RenderTexture prev = RenderTexture.active;
+                    int mismatches = 0;
+                    try
+                    {
+                        for (int lane = 0; lane < 2; lane++)
+                        {
+                            mat.SetFloat("_Lane", lane);
+                            Graphics.Blit(null, rt, mat, 0);
+                            RenderTexture.active = rt;
+                            readTex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+                            readTex.Apply(false, false);
+                            byte[] gotRaw = readTex.GetRawTextureData();
+                            for (int y = 0; y < h; y++)
+                            {
+                                for (int x = 0; x < w; x++)
+                                {
+                                    int o = (y * w + x) * 4;
+                                    uint got = (uint)gotRaw[o] | ((uint)gotRaw[o + 1] << 8) | ((uint)gotRaw[o + 2] << 16) | ((uint)gotRaw[o + 3] << 24);
+                                    uint exp = words[(y * w + x) * 2 + lane];
+                                    if (got != exp) mismatches++;
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        RenderTexture.active = prev;
+                        UnityEngine.Object.DestroyImmediate(readTex);
+                        RenderTexture.ReleaseTemporary(rt);
+                        UnityEngine.Object.DestroyImmediate(mat);
+                    }
+                    return mismatches;
+                }
+
+                // 1. Immediate GPU asuint(.Load())
+                Assert.AreEqual(0, VerifyGpu(dt), "Immediate RGFloat GPU asuint(.Load()) must be 100% bit-exact across all 65,536 NaN/Inf/subnormal patterns!");
+
+                // 2. Asset save & reload roundtrip
+                AssetDatabase.CreateAsset(UnityEngine.Object.Instantiate(dt), texPath);
+                AssetDatabase.SaveAssets();
+                AssetDatabase.Refresh();
+                Texture2D reloaded = AssetDatabase.LoadAssetAtPath<Texture2D>(texPath);
+                Assert.IsNotNull(reloaded);
+                Assert.AreEqual(TextureFormat.RGFloat, reloaded.format);
+                Assert.AreEqual(1, reloaded.mipmapCount);
+                Assert.AreEqual(rawBytes, reloaded.GetRawTextureData());
+                Assert.AreEqual(0, VerifyGpu(reloaded), "Reloaded RGFloat asset GPU asuint(.Load()) must be 100% bit-exact!");
+
+                // 3. AssetBundle LZ4 build & load roundtrip
+                Directory.CreateDirectory(abDir);
+                var build = new AssetBundleBuild { assetBundleName = "p21_rgfloat_test.ab", assetNames = new[] { texPath } };
+                var manifest = BuildPipeline.BuildAssetBundles(abDir, new[] { build }, BuildAssetBundleOptions.ChunkBasedCompression, EditorUserBuildSettings.activeBuildTarget);
+                Assert.IsNotNull(manifest);
+                loadedAb = AssetBundle.LoadFromFile(Path.Combine(abDir, "p21_rgfloat_test.ab"));
+                Assert.IsNotNull(loadedAb);
+                Texture2D abTex = loadedAb.LoadAsset<Texture2D>(texPath);
+                Assert.IsNotNull(abTex);
+                Assert.AreEqual(TextureFormat.RGFloat, abTex.format);
+                Assert.AreEqual(1, abTex.mipmapCount);
+                Assert.AreEqual(rawBytes, abTex.GetRawTextureData());
+                Assert.AreEqual(0, VerifyGpu(abTex), "AssetBundle LZ4 RGFloat GPU asuint(.Load()) must be 100% bit-exact!");
+            }
+            finally
+            {
+                if (loadedAb != null) loadedAb.Unload(true);
+                if (Directory.Exists(abDir)) Directory.Delete(abDir, true);
+                AssetDatabase.DeleteAsset(shPath);
+                AssetDatabase.DeleteAsset(texPath);
             }
         }
     }

@@ -2312,10 +2312,10 @@ namespace KitWorks.TexZero.Core.Tests
                 words[i] = rng;
             }
 
-            int h = (words.Length + TexZeroDataTexturePacker.TextureWidth - 1) / TexZeroDataTexturePacker.TextureWidth;
+            int h = (words.Length + TexZeroDataTexturePacker.WordsPerRow - 1) / TexZeroDataTexturePacker.WordsPerRow;
             Assert.Equal(60, h);
             byte[] rgba = TexZeroDataTexturePacker.PackWordsToRgba32(words, TexZeroDataTexturePacker.TextureWidth, h);
-            Assert.Equal(TexZeroDataTexturePacker.TextureWidth * h * 4, rgba.Length);
+            Assert.Equal(TexZeroDataTexturePacker.TextureWidth * h * TexZeroDataTexturePacker.BytesPerTexel, rgba.Length);
 
             uint[] unpacked = TexZeroDataTexturePacker.UnpackRgba32ToWords(rgba);
             for (int i = 0; i < words.Length; i++)
@@ -3939,6 +3939,71 @@ namespace KitWorks.TexZero.Core.Tests
                 }
             }
             Assert.True(maxErr <= 1e-5f, $"AVQ + FarMip DataTex CPU parity mismatch: maxErr={maxErr}");
+        }
+
+        [Fact]
+        public void Phase21_DataTexturePacker_RGFloat8BAlignment_AndAllNaNInfSubnormalBitExact()
+        {
+            // 1. RGFloat physical geometry & VRAM byte parity with legacy RGBA32 256xH
+            Assert.Equal(128, TexZeroDataTexturePacker.TextureWidth);
+            Assert.Equal(2, TexZeroDataTexturePacker.WordsPerTexel);
+            Assert.Equal(8, TexZeroDataTexturePacker.BytesPerTexel);
+            Assert.Equal(256, TexZeroDataTexturePacker.WordsPerRow);
+            Assert.Equal(256 * 4, TexZeroDataTexturePacker.TextureWidth * TexZeroDataTexturePacker.BytesPerTexel);
+            Assert.Equal(128L * 512L * 8L, VramEstimator.EstimateTextureBytes(128, 512, TextureMemoryFormat.RGFloat_8Bpp, mipMaps: false));
+
+            // 2. Exhaustive 65,536 IEEE-754 upper-16-bit patterns (subnormals, -0.0, +/-Inf, sNaN, qNaN, 0xFFFFFFFF)
+            var words = new uint[65536];
+            for (int i = 0; i < words.Length; i++)
+            {
+                uint hi = (uint)i;
+                uint lo = (hi * 2654435761u) ^ 0x5A3Cu;
+                words[i] = (hi << 16) | (lo & 0xFFFFu);
+            }
+            words[0] = 0x00000000u;
+            words[1] = 0x80000000u; // -0.0f
+            words[2] = 0x7F800000u; // +Inf
+            words[3] = 0xFF800000u; // -Inf
+            words[4] = 0x7F800001u; // sNaN
+            words[5] = 0x7FC00000u; // qNaN
+            words[6] = 0xFFFFFFFFu; // all-ones NaN
+            words[7] = 0x00000001u; // smallest subnormal
+
+            int h = words.Length / TexZeroDataTexturePacker.WordsPerRow;
+            byte[] raw = TexZeroDataTexturePacker.PackWordsToRgba32(words, TexZeroDataTexturePacker.TextureWidth, h);
+            Assert.Equal(TexZeroDataTexturePacker.TextureWidth * h * TexZeroDataTexturePacker.BytesPerTexel, raw.Length);
+            uint[] unpacked = TexZeroDataTexturePacker.UnpackRgba32ToWords(raw);
+            for (int i = 0; i < words.Length; i++)
+            {
+                Assert.Equal(words[i], unpacked[i]);
+                Assert.Equal(words[i], TexZeroDataTexturePacker.ReadWordSimulatedHlsl(raw, TexZeroDataTexturePacker.TextureWidth, i));
+            }
+
+            // 3. 2-word (8-byte) alignment of BC1 dict, YCoCg shape, FarMip, and Secondary sections for 1-Load RGFloat
+            RgbaImage plaid = ProceduralTextureFactory.CreatePlaidPattern(512);
+            YCoCgResidualResult ycocg = YCoCgResidualEncoder.Encode(plaid, 512, maxConstantBytes: 56000);
+            AdaptiveVqBc1Result avq = AdaptiveVqBc1Encoder.Encode(plaid, 512, maxConstantBytes: 56000, useD4Symmetry: true);
+            BlockBC1Result farMip = TexZeroDataTexturePacker.BuildAvqFarMip(plaid, UvCropRect.Full, 64);
+
+            TexZeroDataTextureBlob blobY = TexZeroDataTexturePacker.Pack(new BakedShaderPayload
+            {
+                CompositeKey = "p21_align_y",
+                MainKind = BakedMainEncodingKind.YCoCgResidual1024,
+                MainYCoCgResidual = ycocg,
+                EmissionMap = farMip
+            });
+            Assert.Equal(0, ((int)Math.Round(blobY.Main1.X)) & 1); // Shape table 8B aligned
+            Assert.Equal(0, ((int)Math.Round(blobY.SecEmi.X)) & 1); // Secondary BC1 8B aligned
+
+            TexZeroDataTextureBlob blobA = TexZeroDataTexturePacker.Pack(new BakedShaderPayload
+            {
+                CompositeKey = "p21_align_a",
+                MainKind = BakedMainEncodingKind.AdaptiveVqBc1_1024,
+                MainAdaptiveVqBc1 = avq,
+                AvqFarMipBc1 = farMip
+            });
+            Assert.Equal(0, ((int)Math.Round(blobA.Main0.Y)) & 1); // AVQ BC1 dict 8B aligned
+            Assert.Equal(0, ((int)Math.Round(blobA.Main2.X)) & 1); // FarMip BC1 8B aligned
         }
     }
 }
